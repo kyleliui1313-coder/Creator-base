@@ -15,6 +15,12 @@ from creator_base.geometry.mesh_io import make_brick_mesh
 from creator_base.inference.engine import Creator2AssemblyEngine
 from creator_base.models.creator2 import Creator2Model
 from creator_base.models.mesh2token import Mesh2TokenStage0AuxHeads
+from creator_base.train.stage0b import (
+    Stage0BConfig,
+    Stage0BContactTrainer,
+    Stage0BDataset,
+    prepare_stage0b_dataset,
+)
 from creator_base.train.stages import Stage0Mesh2TokenTrainer
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab
 
@@ -36,7 +42,71 @@ def cmd_smoke_stage0(steps: int) -> None:
     for step in range(1, steps + 1):
         batch = trainer.make_synthetic_batch(batch_size=2, seed=step)
         bd = trainer.train_step(batch)
-        print(f"[Stage 0 step {step}/{steps}] {json.dumps(bd.terms)}")
+        print(f"[Stage 0A step {step}/{steps}] {json.dumps(bd.terms)}")
+
+
+def cmd_smoke_stage0b(steps: int) -> None:
+    cfg = Creator2Config()
+    model = Creator2Model(cfg)
+    aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    trainer = Stage0BContactTrainer(model.mesh2token, aux, Stage0BConfig(device="cpu"))
+    for step in range(1, steps + 1):
+        batch = trainer.make_synthetic_stage0b_batch(batch_size=2, num_occ_queries=32, seed=step)
+        bd = trainer.train_step(batch)
+        metrics = trainer.evaluate_batch(batch)
+        print(f"[Stage 0B step {step}/{steps}] loss={json.dumps(bd.terms)} metrics={json.dumps(metrics)}")
+
+
+def cmd_prep_stage0b(args: argparse.Namespace) -> None:
+    meta = prepare_stage0b_dataset(
+        ldraw_dir=args.ldraw_dir,
+        omr_dir=args.omr_dir,
+        out_dir=args.out_dir,
+        splits_lock_path=args.splits_lock,
+        num_replay_queries=args.num_replay_queries,
+        voxel_resolution=args.voxel_resolution,
+        neg_ratio=args.neg_ratio,
+        max_pairs_per_set=args.max_pairs_per_set,
+        max_sets=args.max_sets,
+    )
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
+def cmd_train_stage0b(args: argparse.Namespace) -> None:
+    from torch.utils.data import DataLoader
+
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    s0b_cfg = Stage0BConfig(
+        device=args.device,
+        fp16=args.fp16,
+        lr=args.lr,
+        occ_replay_weight=args.occ_replay_weight,
+        udf_replay_weight=args.udf_replay_weight,
+    )
+    trainer = Stage0BContactTrainer(model.mesh2token, aux, s0b_cfg)
+    if args.init_stage0a:
+        rep = trainer.load_stage0a_checkpoint(args.init_stage0a)
+        print(f"Loaded Stage 0A checkpoint: {json.dumps(rep)}")
+
+    train_ds = Stage0BDataset(args.data_dir, split="train", num_replay_queries=args.num_replay_queries)
+    val_ds = Stage0BDataset(args.data_dir, split="val", num_replay_queries=args.num_replay_queries)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=(args.device.startswith("cuda")),
+    )
+    val_loader = (
+        DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+        if len(val_ds) > 0
+        else None
+    )
+    history = trainer.fit(train_loader, val_loader=val_loader, epochs=args.epochs, out_dir=args.out_dir)
+    for row in history:
+        print(json.dumps(row))
 
 
 def cmd_demo_assemble(steps: int, out_jsonl: str | None) -> None:
@@ -74,8 +144,37 @@ def main() -> None:
     p_audit = sub.add_parser("audit", help="Print exact module parameter budget breakdown")
     p_audit.add_argument("--config", type=str, default=None)
 
-    p_s0 = sub.add_parser("smoke-stage0", help="Run synthetic Stage 0 Mesh2Token smoke training")
+    p_s0 = sub.add_parser("smoke-stage0", help="Run synthetic Stage 0A Mesh2Token smoke training")
     p_s0.add_argument("--steps", type=int, default=3)
+
+    p_s0b = sub.add_parser("smoke-stage0b", help="Run synthetic Stage 0B anchor & contact smoke training")
+    p_s0b.add_argument("--steps", type=int, default=3)
+
+    p_prep = sub.add_parser("prep-stage0b", help="Prepare Stage 0B cached parts, anchors & OMR contact pairs")
+    p_prep.add_argument("--ldraw-dir", type=str, required=True)
+    p_prep.add_argument("--omr-dir", type=str, required=True)
+    p_prep.add_argument("--out-dir", type=str, required=True)
+    p_prep.add_argument("--splits-lock", type=str, default=None)
+    p_prep.add_argument("--num-replay-queries", type=int, default=512)
+    p_prep.add_argument("--voxel-resolution", type=int, default=64)
+    p_prep.add_argument("--neg-ratio", type=float, default=0.5)
+    p_prep.add_argument("--max-pairs-per-set", type=int, default=512)
+    p_prep.add_argument("--max-sets", type=int, default=None)
+
+    p_tr = sub.add_parser("train-stage0b", help="Train Stage 0B anchors + 16x16 contact manifold")
+    p_tr.add_argument("--data-dir", type=str, required=True)
+    p_tr.add_argument("--out-dir", type=str, required=True)
+    p_tr.add_argument("--init-stage0a", type=str, default=None)
+    p_tr.add_argument("--config", type=str, default=None)
+    p_tr.add_argument("--epochs", type=int, default=15)
+    p_tr.add_argument("--batch-size", type=int, default=32)
+    p_tr.add_argument("--lr", type=float, default=3e-4)
+    p_tr.add_argument("--device", type=str, default="cuda")
+    p_tr.add_argument("--fp16", action="store_true")
+    p_tr.add_argument("--num-workers", type=int, default=0)
+    p_tr.add_argument("--num-replay-queries", type=int, default=256)
+    p_tr.add_argument("--occ-replay-weight", type=float, default=0.25)
+    p_tr.add_argument("--udf-replay-weight", type=float, default=0.5)
 
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
@@ -90,6 +189,12 @@ def main() -> None:
         cmd_audit(args.config)
     elif args.command == "smoke-stage0":
         cmd_smoke_stage0(args.steps)
+    elif args.command == "smoke-stage0b":
+        cmd_smoke_stage0b(args.steps)
+    elif args.command == "prep-stage0b":
+        cmd_prep_stage0b(args)
+    elif args.command == "train-stage0b":
+        cmd_train_stage0b(args)
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":
