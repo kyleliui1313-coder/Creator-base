@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import copy
+import json
 import random
+from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable
+from pathlib import Path
+from typing import Any, Callable
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from creator_base.config import Creator2Config
 from creator_base.context.multiscale_window import AssemblyPartState
 from creator_base.geometry.mesh_io import make_brick_mesh, sample_part_surface
 from creator_base.models.creator2 import Creator2Model
@@ -27,13 +29,83 @@ from creator_base.train.muon import MuonAdamW
 from creator_base.verifier.physics_verifier import PhysicsVerifier
 
 
+def _to_device(obj: Any, device: torch.device) -> Any:
+    """Recursively move tensors and nested dicts/lists to target device (CUDA-safe)."""
+    if obj is None:
+        return None
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, dict):
+        return {k: _to_device(v, device) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_device(v, device) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_device(v, device) for v in obj)
+    return obj
+
+
+def _make_autocast(device: torch.device, enabled: bool):
+    if not enabled:
+        return nullcontext()
+    dev_type = "cuda" if device.type == "cuda" else "cpu"
+    dtype = torch.float16 if dev_type == "cuda" else torch.bfloat16
+    return torch.amp.autocast(device_type=dev_type, dtype=dtype)
+
+
+def _resolve_live_vocab(model: Creator2Model, batch: dict[str, Any], device: torch.device) -> torch.Tensor:
+    """Use live Mesh2Token forward if raw `vocab_points` are provided, else use precomputed `e_vocab`."""
+    if "vocab_points" in batch and "vocab_global_feat" in batch:
+        v_out = model.mesh2token(
+            _to_device(batch["vocab_points"], device),
+            _to_device(batch["vocab_global_feat"], device),
+        )
+        return v_out.e_part
+    return _to_device(batch["e_vocab"], device)
+
+
+class ZeroLeakageFilter:
+    """Read-only training-data blacklist synced with Creator-Benchmark `splits_lock.json`."""
+
+    def __init__(self, lock_data: dict[str, Any]) -> None:
+        self.excluded_ldraw_part_ids: set[str] = {
+            str(x).lower() for x in lock_data.get("excluded_ldraw_part_ids", [])
+        }
+        self.heldout_omr_set_ids: set[str] = {
+            str(x).lower() for x in lock_data.get("heldout_omr_set_ids", [])
+        }
+        self.heldout_real_world_image_hashes: set[str] = {
+            str(x).lower() for x in lock_data.get("heldout_real_world_image_hashes", [])
+        }
+        self.excluded_external_mesh_hashes: set[str] = {
+            str(x).lower() for x in lock_data.get("excluded_external_mesh_hashes", [])
+        }
+
+    @classmethod
+    def from_lock_file(cls, path: str | Path) -> ZeroLeakageFilter:
+        with open(path, "r", encoding="utf-8") as f:
+            return cls(json.load(f))
+
+    def is_part_allowed(self, part_id: str | None = None, mesh_sha256: str | None = None) -> bool:
+        if part_id is not None and part_id.lower() in self.excluded_ldraw_part_ids:
+            return False
+        if mesh_sha256 is not None and mesh_sha256.lower() in self.excluded_external_mesh_hashes:
+            return False
+        return True
+
+    def is_omr_set_allowed(self, set_id: str) -> bool:
+        return set_id.lower() not in self.heldout_omr_set_ids
+
+    def is_image_allowed(self, image_sha256: str) -> bool:
+        return image_sha256.lower() not in self.heldout_real_world_image_hashes
+
+
 @dataclass
 class StageTrainConfig:
     """Common training hyperparameters tailored to 12GB main GPU + 3GB aux GPU."""
 
     device: str = "cpu"
     batch_size: int = 8
-    grad_accum_steps: int = 4
+    grad_accum_steps: int = 1
     fp16: bool = False
     gradient_checkpointing: bool = False
     muon_lr: float = 1e-2
@@ -68,36 +140,31 @@ class Stage0Mesh2TokenTrainer:
         self.aux_heads.train()
         self.optimizer.zero_grad(set_to_none=True)
 
-        pts_a = batch["points_a"].to(self.device)
-        gf_a = batch["global_feat_a"].to(self.device)
+        pts_a = _to_device(batch["points_a"], self.device)
+        gf_a = _to_device(batch["global_feat_a"], self.device)
         out_a = self.encoder(pts_a, gf_a)
 
         occ_logits = self.aux_heads.predict_occupancy(
-            out_a.global_latent, batch["occ_query_xyz"].to(self.device)
+            out_a.global_latent, _to_device(batch["occ_query_xyz"], self.device)
         )
 
         contact_logits = None
         contact_targets = None
         if "points_b" in batch and "contact_heatmap_targets" in batch:
             out_b = self.encoder(
-                batch["points_b"].to(self.device), batch["global_feat_b"].to(self.device)
+                _to_device(batch["points_b"], self.device),
+                _to_device(batch["global_feat_b"], self.device),
             )
             contact_logits = self.aux_heads.predict_contact_heatmap(out_a, out_b)
-            contact_targets = batch["contact_heatmap_targets"].to(self.device)
+            contact_targets = _to_device(batch["contact_heatmap_targets"], self.device)
 
         bd = stage0_mesh2token_loss(
             out_a=out_a,
             occ_logits=occ_logits,
-            occ_targets=batch["occ_targets"].to(self.device),
-            target_anchor_pos_mm=batch.get("anchor_pos_mm", None).to(self.device)
-            if "anchor_pos_mm" in batch
-            else None,
-            target_anchor_normal=batch.get("anchor_normal", None).to(self.device)
-            if "anchor_normal" in batch
-            else None,
-            target_anchor_type=batch.get("anchor_type", None).to(self.device)
-            if "anchor_type" in batch
-            else None,
+            occ_targets=_to_device(batch["occ_targets"], self.device),
+            target_anchor_pos_mm=_to_device(batch.get("anchor_pos_mm"), self.device),
+            target_anchor_normal=_to_device(batch.get("anchor_normal"), self.device),
+            target_anchor_type=_to_device(batch.get("anchor_type"), self.device),
             contact_heatmap_logits=contact_logits,
             contact_heatmap_targets=contact_targets,
         )
@@ -144,15 +211,15 @@ class Stage0Mesh2TokenTrainer:
 class Stage1MicrostructureTrainer:
     """Stage 1: Vision-free general 3D microstructure physical grammar (~29.8M, Muon + AdamW).
 
-    Trains Mesh2Token + Backbone + Heads on procedural arbitrary-angle structures,
-    OMR multi-scale BFS subgraph slices (randomly narrowing K_local to train macro-blocks),
-    and structural simplification / smoothing primitives.
+    Trains Mesh2Token + Backbone + Heads with FP16 AMP & gradient accumulation support.
     """
 
     def __init__(self, model: Creator2Model, cfg: StageTrainConfig | None = None) -> None:
         self.cfg = cfg or StageTrainConfig()
         self.device = torch.device(self.cfg.device)
         self.model = model.to(self.device)
+        for p in self.model.parameters():
+            p.requires_grad = True
         # Stage 1 freezes VisionStem so capacity (~29.8M) focuses on 3D physical grammar
         for p in self.model.vision_stem.parameters():
             p.requires_grad = False
@@ -162,49 +229,72 @@ class Stage1MicrostructureTrainer:
             adamw_lr=self.cfg.adamw_lr,
             weight_decay=self.cfg.weight_decay,
         )
-
-    def train_step(self, batch: dict[str, torch.Tensor], num_loops: int = 2) -> LossBreakdown:
-        self.model.train()
+        use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
+        self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        self._accum_step = 0
         self.optimizer.zero_grad()
 
-        step_out = self.model.forward_step(
-            macro_e_part=batch["macro_e_part"].to(self.device),
-            macro_meta=batch["macro_meta"].to(self.device),
-            macro_mask=batch["macro_mask"].to(self.device),
-            local_e_part=batch["local_e_part"].to(self.device),
-            local_meta=batch["local_meta"].to(self.device),
-            local_pos_mm=batch["local_pos_mm"].to(self.device),
-            local_quat_xyzw=batch["local_quat_xyzw"].to(self.device),
-            local_mask=batch["local_mask"].to(self.device),
-            local_contact_types=batch.get("local_contact_types", None),
-            e_vocab=batch["e_vocab"].to(self.device),
-            images=None,  # vision-free microstructure pretraining
-            num_loops=num_loops,
-            focus_index=batch["target_focus_idx"].to(self.device),
-            parent_anchors=batch.get("parent_anchors"),
-            child_anchors=batch.get("child_anchors"),
-            gradient_checkpointing=self.cfg.gradient_checkpointing,
-        )
+    def train_step(self, batch: dict[str, Any], num_loops: int = 2) -> LossBreakdown:
+        self.model.train()
+        accum = max(1, int(self.cfg.grad_accum_steps))
+        local_mask = _to_device(batch["local_mask"], self.device)
 
-        bd = assembly_decision_loss(
-            actions=step_out.actions,
-            target_focus_idx=batch["target_focus_idx"].to(self.device),
-            target_op=batch["target_op"].to(self.device),
-            target_vocab_idx=batch.get("target_vocab_idx"),
-            target_color_role=batch.get("target_color_role"),
-            target_pair_flat_idx=batch.get("target_pair_flat_idx"),
-            target_cos_sin=batch.get("target_cos_sin"),
-            target_delta_mm=batch.get("target_delta_mm"),
-            target_valid=batch.get("target_valid"),
-            target_critic=batch.get("target_critic"),
-            target_mtp_ops=batch.get("target_mtp_ops"),
-        )
-        bd.total.backward()
-        torch.nn.utils.clip_grad_norm_(
-            [p for p in self.model.parameters() if p.requires_grad],
-            self.cfg.max_grad_norm,
-        )
-        self.optimizer.step()
+        with _make_autocast(self.device, self.cfg.fp16):
+            e_vocab = _resolve_live_vocab(self.model, batch, self.device)
+            step_out = self.model.forward_step(
+                macro_e_part=_to_device(batch["macro_e_part"], self.device),
+                macro_meta=_to_device(batch["macro_meta"], self.device),
+                macro_mask=_to_device(batch["macro_mask"], self.device),
+                local_e_part=_to_device(batch["local_e_part"], self.device),
+                local_meta=_to_device(batch["local_meta"], self.device),
+                local_pos_mm=_to_device(batch["local_pos_mm"], self.device),
+                local_quat_xyzw=_to_device(batch["local_quat_xyzw"], self.device),
+                local_mask=local_mask,
+                local_contact_types=_to_device(batch.get("local_contact_types"), self.device),
+                e_vocab=e_vocab,
+                images=None,  # vision-free microstructure pretraining
+                num_loops=num_loops,
+                focus_index=_to_device(batch["target_focus_idx"], self.device),
+                parent_anchors=_to_device(batch.get("parent_anchors"), self.device),
+                child_anchors=_to_device(batch.get("child_anchors"), self.device),
+                parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), self.device),
+                child_anchor_idx=_to_device(batch.get("child_anchor_idx"), self.device),
+                gradient_checkpointing=self.cfg.gradient_checkpointing,
+            )
+
+            bd = assembly_decision_loss(
+                actions=step_out.actions,
+                target_focus_idx=_to_device(batch["target_focus_idx"], self.device),
+                target_op=_to_device(batch["target_op"], self.device),
+                target_vocab_idx=_to_device(batch.get("target_vocab_idx"), self.device),
+                target_color_role=_to_device(batch.get("target_color_role"), self.device),
+                target_pair_flat_idx=_to_device(batch.get("target_pair_flat_idx"), self.device),
+                target_cos_sin=_to_device(batch.get("target_cos_sin"), self.device),
+                target_delta_mm=_to_device(batch.get("target_delta_mm"), self.device),
+                target_valid=_to_device(batch.get("target_valid"), self.device),
+                target_critic=_to_device(batch.get("target_critic"), self.device),
+                target_mtp_ops=_to_device(batch.get("target_mtp_ops"), self.device),
+                target_mtp_colors=_to_device(batch.get("target_mtp_colors"), self.device),
+                target_mtp_vocab=_to_device(batch.get("target_mtp_vocab"), self.device),
+                local_mask=local_mask,
+            )
+            scaled_loss = bd.total / float(accum)
+
+        if self.scaler is not None:
+            self.scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+
+        self._accum_step += 1
+        if self._accum_step % accum == 0:
+            if self.scaler is not None:
+                self.optimizer.unscale_(self.scaler)
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in self.model.parameters() if p.requires_grad],
+                self.cfg.max_grad_norm,
+            )
+            self.optimizer.step(scaler=self.scaler)
+            self.optimizer.zero_grad()
         return bd
 
 
@@ -212,10 +302,10 @@ class Stage2VisionSFTTrainer:
     """Stage 2: Native 640x640 Vision Fusion + 700-car 0.05mm SFT (~39.8M, Muon + AdamW).
 
     Supports:
-      - Shallow ConvNeXt-Pico warmup freeze -> full joint unfreeze
-      - 30%-40% random vision dropout to preserve free blind-box generation
-      - 2D-3D projection auxiliary alignment loss
-      - FP16 + gradient checkpointing (B=8, grad_accum=4 within 12GB VRAM)
+      - Shallow ConvNeXt-Pico warmup freeze -> state-preserving joint unfreeze
+      - 30%-40% random vision dropout (automatically suppresses 2D-3D projection loss on drop)
+      - Full supervision across Focus, Op, Vocab, Color, ContactManifold, MTP, Critic & 2D-3D align
+      - FP16 AMP + gradient accumulation + gradient checkpointing (fits 12GB VRAM)
     """
 
     def __init__(
@@ -237,60 +327,96 @@ class Stage2VisionSFTTrainer:
             adamw_lr=self.cfg.adamw_lr * 0.5,
             weight_decay=self.cfg.weight_decay,
         )
-
-    def unfreeze_vision(self) -> None:
-        self.model.vision_stem.backbone.unfreeze_all()
-        self.optimizer = MuonAdamW(
-            self.model,
-            muon_lr=self.cfg.muon_lr * 0.25,
-            adamw_lr=self.cfg.adamw_lr * 0.25,
-            weight_decay=self.cfg.weight_decay,
-        )
-
-    def train_step(self, batch: dict[str, torch.Tensor], num_loops: int = 2) -> LossBreakdown:
-        self.model.train()
+        use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
+        self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        self._accum_step = 0
         self.optimizer.zero_grad()
+
+    def unfreeze_vision(self) -> int:
+        """Unfreeze shallow ConvNeXt-Pico stages while preserving existing optimizer states."""
+        self.model.vision_stem.backbone.unfreeze_all()
+        self.optimizer.scale_lr(0.5)
+        added = self.optimizer.add_parameters(self.model.named_parameters(), lr_scale=1.0)
+        return added
+
+    def train_step(self, batch: dict[str, Any], num_loops: int = 2) -> LossBreakdown:
+        self.model.train()
+        accum = max(1, int(self.cfg.grad_accum_steps))
+        local_mask = _to_device(batch["local_mask"], self.device)
 
         # 30%-40% random vision drop for unified blind-box capability
         use_images = batch.get("images")
+        vision_dropped = False
         if use_images is not None and random.random() < self.cfg.vision_drop_prob:
             use_images = None
+            vision_dropped = True
 
-        step_out = self.model.forward_step(
-            macro_e_part=batch["macro_e_part"].to(self.device),
-            macro_meta=batch["macro_meta"].to(self.device),
-            macro_mask=batch["macro_mask"].to(self.device),
-            local_e_part=batch["local_e_part"].to(self.device),
-            local_meta=batch["local_meta"].to(self.device),
-            local_pos_mm=batch["local_pos_mm"].to(self.device),
-            local_quat_xyzw=batch["local_quat_xyzw"].to(self.device),
-            local_mask=batch["local_mask"].to(self.device),
-            e_vocab=batch["e_vocab"].to(self.device),
-            images=use_images.to(self.device) if use_images is not None else None,
-            camera_params=batch.get("camera_params"),
-            num_loops=num_loops,
-            focus_index=batch["target_focus_idx"].to(self.device),
-            gradient_checkpointing=self.cfg.gradient_checkpointing,
-        )
+        with _make_autocast(self.device, self.cfg.fp16):
+            e_vocab = _resolve_live_vocab(self.model, batch, self.device)
+            step_out = self.model.forward_step(
+                macro_e_part=_to_device(batch["macro_e_part"], self.device),
+                macro_meta=_to_device(batch["macro_meta"], self.device),
+                macro_mask=_to_device(batch["macro_mask"], self.device),
+                local_e_part=_to_device(batch["local_e_part"], self.device),
+                local_meta=_to_device(batch["local_meta"], self.device),
+                local_pos_mm=_to_device(batch["local_pos_mm"], self.device),
+                local_quat_xyzw=_to_device(batch["local_quat_xyzw"], self.device),
+                local_mask=local_mask,
+                local_contact_types=_to_device(batch.get("local_contact_types"), self.device),
+                e_vocab=e_vocab,
+                images=_to_device(use_images, self.device),
+                camera_params=_to_device(batch.get("camera_params"), self.device) if not vision_dropped else None,
+                current_camera_params=_to_device(batch.get("current_camera_params"), self.device)
+                if not vision_dropped
+                else None,
+                num_loops=num_loops,
+                focus_index=_to_device(batch["target_focus_idx"], self.device),
+                parent_anchors=_to_device(batch.get("parent_anchors"), self.device),
+                child_anchors=_to_device(batch.get("child_anchors"), self.device),
+                parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), self.device),
+                child_anchor_idx=_to_device(batch.get("child_anchor_idx"), self.device),
+                gradient_checkpointing=self.cfg.gradient_checkpointing,
+            )
 
-        bd = assembly_decision_loss(
-            actions=step_out.actions,
-            target_focus_idx=batch["target_focus_idx"].to(self.device),
-            target_op=batch["target_op"].to(self.device),
-            target_vocab_idx=batch.get("target_vocab_idx"),
-            target_color_role=batch.get("target_color_role"),
-            target_critic=batch.get("target_critic"),
-            proj_uv=step_out.proj_2d_uv,
-            proj_vis_logit=step_out.proj_2d_vis_logit,
-            target_proj_uv=batch.get("target_proj_uv"),
-            target_proj_vis=batch.get("target_proj_vis"),
-        )
-        bd.total.backward()
-        torch.nn.utils.clip_grad_norm_(
-            [p for p in self.model.parameters() if p.requires_grad],
-            self.cfg.max_grad_norm,
-        )
-        self.optimizer.step()
+            # Never supervise 2D-3D image projection when the image was dropped for blind-box mode!
+            apply_proj = use_images is not None
+            bd = assembly_decision_loss(
+                actions=step_out.actions,
+                target_focus_idx=_to_device(batch["target_focus_idx"], self.device),
+                target_op=_to_device(batch["target_op"], self.device),
+                target_vocab_idx=_to_device(batch.get("target_vocab_idx"), self.device),
+                target_color_role=_to_device(batch.get("target_color_role"), self.device),
+                target_pair_flat_idx=_to_device(batch.get("target_pair_flat_idx"), self.device),
+                target_cos_sin=_to_device(batch.get("target_cos_sin"), self.device),
+                target_delta_mm=_to_device(batch.get("target_delta_mm"), self.device),
+                target_valid=_to_device(batch.get("target_valid"), self.device),
+                target_critic=_to_device(batch.get("target_critic"), self.device),
+                target_mtp_ops=_to_device(batch.get("target_mtp_ops"), self.device),
+                target_mtp_colors=_to_device(batch.get("target_mtp_colors"), self.device),
+                target_mtp_vocab=_to_device(batch.get("target_mtp_vocab"), self.device),
+                proj_uv=step_out.proj_2d_uv if apply_proj else None,
+                proj_vis_logit=step_out.proj_2d_vis_logit if apply_proj else None,
+                target_proj_uv=_to_device(batch.get("target_proj_uv"), self.device) if apply_proj else None,
+                target_proj_vis=_to_device(batch.get("target_proj_vis"), self.device) if apply_proj else None,
+                local_mask=local_mask,
+            )
+            scaled_loss = bd.total / float(accum)
+
+        if self.scaler is not None:
+            self.scaler.scale(scaled_loss).backward()
+        else:
+            scaled_loss.backward()
+
+        self._accum_step += 1
+        if self._accum_step % accum == 0:
+            if self.scaler is not None:
+                self.optimizer.unscale_(self.scaler)
+            torch.nn.utils.clip_grad_norm_(
+                [p for p in self.model.parameters() if p.requires_grad],
+                self.cfg.max_grad_norm,
+            )
+            self.optimizer.step(scaler=self.scaler)
+            self.optimizer.zero_grad()
         return bd
 
 
@@ -306,6 +432,8 @@ class Stage3RLVRGRPOTrainer:
         self.cfg = cfg or StageTrainConfig()
         self.device = torch.device(self.cfg.device)
         self.model = model.to(self.device)
+        for p in self.model.parameters():
+            p.requires_grad = True
         self.ref_model = copy.deepcopy(model).to(self.device).eval()
         for p in self.ref_model.parameters():
             p.requires_grad = False
@@ -316,92 +444,126 @@ class Stage3RLVRGRPOTrainer:
             adamw_lr=self.cfg.adamw_lr * 0.1,
             weight_decay=self.cfg.weight_decay,
         )
+        use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
+        self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         self.qat_enabled = False
 
     def enable_fake_qat(self) -> None:
-        """Enable symmetric per-tensor fake int8 weight quantization on Linear layers (final 5% steps)."""
+        """Enable symmetric fake int8 weight quantization on Linear & Conv2d layers (final 5% steps)."""
         self.qat_enabled = True
 
     @staticmethod
     def _fake_quantize_weights(model: nn.Module) -> list[tuple[nn.Parameter, torch.Tensor]]:
-        """Straight-through fake INT8 quantization snapshot for QAT fine-tuning."""
+        """Straight-through fake INT8 quantization snapshot for QAT fine-tuning (Linear + Conv2d)."""
         saved: list[tuple[nn.Parameter, torch.Tensor]] = []
         with torch.no_grad():
             for m in model.modules():
-                if isinstance(m, nn.Linear):
+                if isinstance(m, (nn.Linear, nn.Conv2d)):
                     w = m.weight
                     saved.append((w, w.data.clone()))
                     scale = w.abs().max().clamp_min(1e-6) / 127.0
                     w.data.copy_(torch.clamp(torch.round(w / scale), -127, 127) * scale)
         return saved
 
+    @staticmethod
+    def _compute_joint_action_logp(
+        actions,
+        chosen_focus: torch.Tensor,
+        chosen_op: torch.Tensor,
+        chosen_vocab: torch.Tensor | None = None,
+        chosen_color: torch.Tensor | None = None,
+        chosen_pair: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        logp = (
+            F.log_softmax(actions.focus_logits, dim=-1).gather(1, chosen_focus[:, None]).squeeze(1)
+            + F.log_softmax(actions.op_logits, dim=-1).gather(1, chosen_op[:, None]).squeeze(1)
+        )
+        if chosen_vocab is not None and actions.vocab_logits is not None:
+            logp = logp + F.log_softmax(actions.vocab_logits, dim=-1).gather(1, chosen_vocab[:, None]).squeeze(1)
+        if chosen_color is not None:
+            logp = logp + F.log_softmax(actions.color_logits, dim=-1).gather(1, chosen_color[:, None]).squeeze(1)
+        if chosen_pair is not None and actions.contact is not None:
+            pair_flat = actions.contact.pair_logits.flatten(1)
+            logp = logp + F.log_softmax(pair_flat, dim=-1).gather(1, chosen_pair[:, None]).squeeze(1)
+        return logp
+
     def grpo_update_step(
         self,
-        group_batch: dict[str, torch.Tensor],
+        group_batch: dict[str, Any],
         rewards: torch.Tensor,
         old_log_probs: torch.Tensor,
         num_loops: int = 3,
     ) -> LossBreakdown:
-        """Run one GRPO update on a group of G verified rollouts."""
+        """Run one GRPO update on a group of G verified rollouts (full action distribution + vision)."""
         self.model.train()
         self.optimizer.zero_grad()
 
+        chosen_op = _to_device(group_batch["chosen_op"], self.device)
+        chosen_focus = _to_device(group_batch["chosen_focus"], self.device)
+        chosen_vocab = _to_device(group_batch.get("chosen_vocab"), self.device)
+        chosen_color = _to_device(group_batch.get("chosen_color"), self.device)
+        chosen_pair = _to_device(group_batch.get("chosen_pair"), self.device)
+
+        common_kwargs = dict(
+            macro_e_part=_to_device(group_batch["macro_e_part"], self.device),
+            macro_meta=_to_device(group_batch["macro_meta"], self.device),
+            macro_mask=_to_device(group_batch["macro_mask"], self.device),
+            local_e_part=_to_device(group_batch["local_e_part"], self.device),
+            local_meta=_to_device(group_batch["local_meta"], self.device),
+            local_pos_mm=_to_device(group_batch["local_pos_mm"], self.device),
+            local_quat_xyzw=_to_device(group_batch["local_quat_xyzw"], self.device),
+            local_mask=_to_device(group_batch["local_mask"], self.device),
+            local_contact_types=_to_device(group_batch.get("local_contact_types"), self.device),
+            e_vocab=_to_device(group_batch["e_vocab"], self.device),
+            images=_to_device(group_batch.get("images"), self.device),
+            camera_params=_to_device(group_batch.get("camera_params"), self.device),
+            focus_index=chosen_focus,
+            parent_anchors=_to_device(group_batch.get("parent_anchors"), self.device),
+            child_anchors=_to_device(group_batch.get("child_anchors"), self.device),
+            parent_anchor_idx=_to_device(group_batch.get("parent_anchor_idx"), self.device),
+            child_anchor_idx=_to_device(group_batch.get("child_anchor_idx"), self.device),
+            num_loops=num_loops,
+        )
+
         saved_fp = self._fake_quantize_weights(self.model) if self.qat_enabled else []
         try:
-            out = self.model.forward_step(
-                macro_e_part=group_batch["macro_e_part"].to(self.device),
-                macro_meta=group_batch["macro_meta"].to(self.device),
-                macro_mask=group_batch["macro_mask"].to(self.device),
-                local_e_part=group_batch["local_e_part"].to(self.device),
-                local_meta=group_batch["local_meta"].to(self.device),
-                local_pos_mm=group_batch["local_pos_mm"].to(self.device),
-                local_quat_xyzw=group_batch["local_quat_xyzw"].to(self.device),
-                local_mask=group_batch["local_mask"].to(self.device),
-                e_vocab=group_batch["e_vocab"].to(self.device),
-                num_loops=num_loops,
-            )
-            with torch.no_grad():
-                ref_out = self.ref_model.forward_step(
-                    macro_e_part=group_batch["macro_e_part"].to(self.device),
-                    macro_meta=group_batch["macro_meta"].to(self.device),
-                    macro_mask=group_batch["macro_mask"].to(self.device),
-                    local_e_part=group_batch["local_e_part"].to(self.device),
-                    local_meta=group_batch["local_meta"].to(self.device),
-                    local_pos_mm=group_batch["local_pos_mm"].to(self.device),
-                    local_quat_xyzw=group_batch["local_quat_xyzw"].to(self.device),
-                    local_mask=group_batch["local_mask"].to(self.device),
-                    e_vocab=group_batch["e_vocab"].to(self.device),
-                    num_loops=num_loops,
+            with _make_autocast(self.device, self.cfg.fp16):
+                out = self.model.forward_step(
+                    **common_kwargs,
+                    gradient_checkpointing=self.cfg.gradient_checkpointing,
+                )
+                with torch.no_grad():
+                    ref_out = self.ref_model.forward_step(**common_kwargs)
+
+                cur_logp = self._compute_joint_action_logp(
+                    out.actions, chosen_focus, chosen_op, chosen_vocab, chosen_color, chosen_pair
+                )
+                ref_logp = self._compute_joint_action_logp(
+                    ref_out.actions, chosen_focus, chosen_op, chosen_vocab, chosen_color, chosen_pair
                 )
 
-            chosen_op = group_batch["chosen_op"].to(self.device)
-            chosen_focus = group_batch["chosen_focus"].to(self.device)
-
-            logp_op = F.log_softmax(out.actions.op_logits, dim=-1).gather(1, chosen_op[:, None]).squeeze(1)
-            logp_focus = F.log_softmax(out.actions.focus_logits, dim=-1).gather(1, chosen_focus[:, None]).squeeze(1)
-            cur_logp = logp_op + logp_focus
-
-            ref_op = F.log_softmax(ref_out.actions.op_logits, dim=-1).gather(1, chosen_op[:, None]).squeeze(1)
-            ref_focus = F.log_softmax(ref_out.actions.focus_logits, dim=-1).gather(1, chosen_focus[:, None]).squeeze(1)
-            ref_logp = ref_op + ref_focus
-
-            bd = grpo_policy_loss(
-                log_probs=cur_logp,
-                old_log_probs=old_log_probs.to(self.device),
-                ref_log_probs=ref_logp,
-                rewards=rewards.to(self.device),
-                critic_pred=out.actions.critic_scores,
-                critic_target=group_batch.get("critic_target"),
-            )
-            bd.total.backward()
+                bd = grpo_policy_loss(
+                    log_probs=cur_logp,
+                    old_log_probs=_to_device(old_log_probs, self.device),
+                    ref_log_probs=ref_logp,
+                    rewards=_to_device(rewards, self.device),
+                    critic_pred=out.actions.critic_scores,
+                    critic_target=_to_device(group_batch.get("critic_target"), self.device),
+                )
+            if self.scaler is not None:
+                self.scaler.scale(bd.total).backward()
+            else:
+                bd.total.backward()
         finally:
             # Restore FP32 master weights before optimizer step (STE for QAT)
             with torch.no_grad():
                 for w, fp_data in saved_fp:
                     w.data.copy_(fp_data)
 
+        if self.scaler is not None:
+            self.optimizer.unscale_(self.scaler)
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
-        self.optimizer.step()
+        self.optimizer.step(scaler=self.scaler)
         return bd
 
 

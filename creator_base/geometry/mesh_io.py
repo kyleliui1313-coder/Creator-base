@@ -21,6 +21,9 @@ class TriangleMesh:
     vertices: np.ndarray  # [N, 3] float32 in mm
     faces: np.ndarray     # [F, 3] int64 triangle vertex indices
     name: str = ""
+    # Optional local collision sub-boxes: list of (center_mm[3], size_mm[3], rot3x3[3,3])
+    # in the same coordinate frame as `vertices`.
+    collision_boxes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
 
     def __post_init__(self) -> None:
         self.vertices = np.asarray(self.vertices, dtype=np.float32)
@@ -33,6 +36,11 @@ class TriangleMesh:
     @property
     def bounds(self) -> tuple[np.ndarray, np.ndarray]:
         return self.vertices.min(axis=0), self.vertices.max(axis=0)
+
+    @property
+    def bbox_center(self) -> np.ndarray:
+        lo, hi = self.bounds
+        return (0.5 * (lo + hi)).astype(np.float32)
 
     @property
     def extents(self) -> np.ndarray:
@@ -75,7 +83,22 @@ class TriangleMesh:
         rot = np.asarray(rotation, dtype=np.float32)
         trans = np.asarray(translation_mm, dtype=np.float32)
         verts = self.vertices @ rot.T + trans[None, :]
-        return TriangleMesh(vertices=verts, faces=self.faces.copy(), name=self.name)
+        t_boxes = None
+        if self.collision_boxes is not None:
+            t_boxes = [
+                (
+                    (rot @ np.asarray(c, dtype=np.float32) + trans).astype(np.float32),
+                    np.asarray(sz, dtype=np.float32).copy(),
+                    (rot @ np.asarray(b_rot, dtype=np.float32)).astype(np.float32),
+                )
+                for c, sz, b_rot in self.collision_boxes
+            ]
+        return TriangleMesh(
+            vertices=verts,
+            faces=self.faces.copy(),
+            name=self.name,
+            collision_boxes=t_boxes,
+        )
 
 
 def make_box_mesh(
@@ -119,7 +142,12 @@ def make_brick_mesh(
     plates_y: int = 3,
     name: str | None = None,
 ) -> TriangleMesh:
-    """Create a procedural LEGO-scale brick mesh in mm (8 mm pitch, 3.2 mm plate height)."""
+    """Create a procedural LEGO-scale brick mesh in mm (8 mm pitch, 3.2 mm plate height).
+
+    Visual/sampling mesh includes top studs for sharp-edge Mesh2Token features, while
+    `collision_boxes` records the exact solid brick body (excluding interlocking studs
+    that mate into underside tubes) so PhysicsVerifier permits flush 9.6 mm stacking.
+    """
     pitch = 8.0
     plate_h = 3.2
     body_w = studs_x * pitch - 0.2
@@ -144,6 +172,13 @@ def make_brick_mesh(
                 )
             )
     merged = merge_meshes(meshes, name=name or f"brick_{studs_x}x{studs_z}x{plates_y}p")
+    merged.collision_boxes = [
+        (
+            np.array([0.0, body_h * 0.5, 0.0], dtype=np.float32),
+            np.array([body_w, body_h, body_d], dtype=np.float32),
+            np.eye(3, dtype=np.float32),
+        )
+    ]
     return merged
 
 
@@ -154,7 +189,7 @@ def make_cylinder_mesh(
     center_mm: Sequence[float] = (0.0, 0.0, 0.0),
     name: str = "cylinder",
 ) -> TriangleMesh:
-    """Create a watertight Y-axis cylinder triangle mesh in mm."""
+    """Create a watertight Y-axis cylinder triangle mesh in mm with strictly outward CCW normals."""
     cx, cy, cz = (float(c) for c in center_mm)
     half_h = height_mm * 0.5
     angles = np.linspace(0.0, 2.0 * np.pi, segments, endpoint=False, dtype=np.float32)
@@ -173,13 +208,13 @@ def make_cylinder_mesh(
     faces: list[list[int]] = []
     for i in range(segments):
         nxt = (i + 1) % segments
-        # Side quad
-        faces.append([i, nxt, segments + nxt])
-        faces.append([i, segments + nxt, segments + i])
-        # Bottom cap (-Y)
-        faces.append([b_idx, nxt, i])
-        # Top cap (+Y)
-        faces.append([t_idx, segments + i, segments + nxt])
+        # Side quad (outward radial normal in right-handed X/Y/Z with x=cos(a), z=sin(a))
+        faces.append([i, segments + nxt, nxt])
+        faces.append([i, segments + i, segments + nxt])
+        # Bottom cap (-Y outward normal)
+        faces.append([b_idx, i, nxt])
+        # Top cap (+Y outward normal)
+        faces.append([t_idx, segments + nxt, segments + i])
 
     return TriangleMesh(vertices=vertices, faces=np.asarray(faces, dtype=np.int64), name=name)
 
@@ -188,6 +223,8 @@ def merge_meshes(meshes: Iterable[TriangleMesh], name: str = "merged") -> Triang
     """Merge multiple TriangleMesh instances into a single unified TriangleMesh."""
     verts_list: list[np.ndarray] = []
     faces_list: list[np.ndarray] = []
+    boxes_list: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    has_boxes = False
     offset = 0
     for mesh in meshes:
         if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
@@ -195,12 +232,16 @@ def merge_meshes(meshes: Iterable[TriangleMesh], name: str = "merged") -> Triang
         verts_list.append(mesh.vertices)
         faces_list.append(mesh.faces + offset)
         offset += len(mesh.vertices)
+        if mesh.collision_boxes is not None:
+            has_boxes = True
+            boxes_list.extend(mesh.collision_boxes)
     if not verts_list:
         raise ValueError("Cannot merge an empty list of meshes.")
     return TriangleMesh(
         vertices=np.concatenate(verts_list, axis=0),
         faces=np.concatenate(faces_list, axis=0),
         name=name,
+        collision_boxes=boxes_list if has_boxes else None,
     )
 
 
@@ -210,17 +251,29 @@ def _parse_ldraw_dat(
     transform: np.ndarray | None = None,
     depth: int = 0,
     max_depth: int = 16,
+    invert_winding: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
-    """Parse LDraw .dat/.ldr/.mpd geometry (line types 1, 3, 4) into mm triangles."""
+    """Parse LDraw .dat/.ldr/.mpd geometry (line types 1, 3, 4) into right-handed Y-up mm triangles.
+
+    Coordinate convention matches Creator-Benchmark & ToyCreator:
+      - 1 LDU = 0.4 mm
+      - LDraw right-handed (+Y down, +Z forward) -> right-handed (+Y up, +Z back)
+        via 180 deg X-axis rotation: diag(0.4, -0.4, -0.4, 1.0) (det > 0, no mirroring).
+      - Automatically flips triangle winding whenever a nested Type 1 subfile matrix has
+        negative determinant or is preceded by `0 BFC INVERTNEXT`.
+    """
     if depth > max_depth:
         return [], []
     if transform is None:
-        # LDraw uses +Y down; flip Y to right-handed +Y up and convert LDU -> mm.
-        transform = np.diag([LDU_TO_MM, -LDU_TO_MM, LDU_TO_MM, 1.0]).astype(np.float64)
+        transform = np.diag([LDU_TO_MM, -LDU_TO_MM, -LDU_TO_MM, 1.0]).astype(np.float64)
+
+    det_neg = bool(np.linalg.det(transform[:3, :3]) < 0.0)
+    flip = det_neg ^ invert_winding
 
     verts: list[np.ndarray] = []
     faces: list[np.ndarray] = []
     vertex_offset = 0
+    bfc_invert_next = False
 
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for raw_line in f:
@@ -229,28 +282,41 @@ def _parse_ldraw_dat(
                 continue
             parts = line.split()
             code = parts[0]
+            if code == "0":
+                if len(parts) >= 3 and parts[1].upper() == "BFC" and parts[2].upper() == "INVERTNEXT":
+                    bfc_invert_next = True
+                continue
             if code == "3" and len(parts) >= 11:
                 pts = np.array([float(x) for x in parts[2:11]], dtype=np.float64).reshape(3, 3)
                 pts_h = np.concatenate([pts, np.ones((3, 1))], axis=1)
                 pts_mm = (pts_h @ transform.T)[:, :3].astype(np.float32)
                 verts.append(pts_mm)
-                faces.append(np.array([[vertex_offset, vertex_offset + 1, vertex_offset + 2]], dtype=np.int64))
+                tri = (
+                    [vertex_offset, vertex_offset + 2, vertex_offset + 1]
+                    if flip
+                    else [vertex_offset, vertex_offset + 1, vertex_offset + 2]
+                )
+                faces.append(np.array([tri], dtype=np.int64))
                 vertex_offset += 3
+                bfc_invert_next = False
             elif code == "4" and len(parts) >= 14:
                 pts = np.array([float(x) for x in parts[2:14]], dtype=np.float64).reshape(4, 3)
                 pts_h = np.concatenate([pts, np.ones((4, 1))], axis=1)
                 pts_mm = (pts_h @ transform.T)[:, :3].astype(np.float32)
                 verts.append(pts_mm)
-                faces.append(
-                    np.array(
-                        [
-                            [vertex_offset, vertex_offset + 1, vertex_offset + 2],
-                            [vertex_offset, vertex_offset + 2, vertex_offset + 3],
-                        ],
-                        dtype=np.int64,
-                    )
-                )
+                if flip:
+                    quad_tris = [
+                        [vertex_offset, vertex_offset + 2, vertex_offset + 1],
+                        [vertex_offset, vertex_offset + 3, vertex_offset + 2],
+                    ]
+                else:
+                    quad_tris = [
+                        [vertex_offset, vertex_offset + 1, vertex_offset + 2],
+                        [vertex_offset, vertex_offset + 2, vertex_offset + 3],
+                    ]
+                faces.append(np.array(quad_tris, dtype=np.int64))
                 vertex_offset += 4
+                bfc_invert_next = False
             elif code == "1" and len(parts) >= 15:
                 vals = [float(x) for x in parts[2:14]]
                 sub_name = " ".join(parts[14:]).replace("\\", "/")
@@ -258,6 +324,8 @@ def _parse_ldraw_dat(
                 sub_mat[:3, 3] = vals[0:3]
                 sub_mat[:3, :3] = np.array(vals[3:12], dtype=np.float64).reshape(3, 3)
                 sub_path = _resolve_ldraw_subfile(sub_name, path.parent, search_dirs)
+                sub_invert = invert_winding ^ bfc_invert_next
+                bfc_invert_next = False
                 if sub_path is not None:
                     sub_v, sub_f = _parse_ldraw_dat(
                         sub_path,
@@ -265,6 +333,7 @@ def _parse_ldraw_dat(
                         transform=transform @ sub_mat,
                         depth=depth + 1,
                         max_depth=max_depth,
+                        invert_winding=sub_invert,
                     )
                     if sub_v:
                         v_cat = np.concatenate(sub_v, axis=0)
@@ -342,13 +411,26 @@ class SampledPartSurface:
     global_feat: np.ndarray   # [4]: [dx/50, dy/50, dz/50, vol_ratio]
     centroid_mm: np.ndarray   # [3]: original mesh centroid in mm
     bbox_size_mm: np.ndarray  # [3]: [dx, dy, dz] in mm
+    bbox_center_mm: np.ndarray  # [3]: original mesh AABB midpoint in mm
+
+
+def _weld_vertices_spatial(vertices: np.ndarray, tol_mm: float = 1e-3) -> tuple[np.ndarray, np.ndarray]:
+    """Spatially weld duplicate vertices (critical for unindexed .dat and .stl triangle soups)."""
+    quant = np.round(vertices.astype(np.float64) / float(tol_mm)).astype(np.int64)
+    _, first_idx, inverse = np.unique(quant, axis=0, return_index=True, return_inverse=True)
+    welded_verts = vertices[first_idx].astype(np.float32)
+    return welded_verts, inverse.astype(np.int64)
 
 
 def _extract_sharp_edges(
     mesh: TriangleMesh,
     face_normals: np.ndarray,
+    weld_tol_mm: float = 1e-3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Identify mesh edges and compute dihedral sharpness in [0, 1].
+    """Identify mesh edges after spatial vertex welding and compute dihedral sharpness in [0, 1].
+
+    Welding duplicate vertices ensures unindexed `.dat` and `.stl` triangle soups properly
+    classify shared coplanar edges (~0 sharpness) vs real sharp dihedral corners (~1.0).
 
     Returns:
         edge_v0: [E, 3] start vertex positions
@@ -356,11 +438,16 @@ def _extract_sharp_edges(
         edge_normal: [E, 3] averaged adjacent face normal
         edge_sharpness: [E] sharpness scalar in [0, 1] (1.0 for >= 90 deg or boundary)
     """
+    welded_verts, v_map = _weld_vertices_spatial(mesh.vertices, tol_mm=weld_tol_mm)
     edge_map: dict[tuple[int, int], list[int]] = {}
     faces = mesh.faces
     for f_idx in range(len(faces)):
-        a, b, c = int(faces[f_idx, 0]), int(faces[f_idx, 1]), int(faces[f_idx, 2])
+        a = int(v_map[faces[f_idx, 0]])
+        b = int(v_map[faces[f_idx, 1]])
+        c = int(v_map[faces[f_idx, 2]])
         for u, v in ((a, b), (b, c), (c, a)):
+            if u == v:
+                continue
             key = (u, v) if u < v else (v, u)
             edge_map.setdefault(key, []).append(f_idx)
 
@@ -369,26 +456,38 @@ def _extract_sharp_edges(
     e_norm: list[np.ndarray] = []
     e_sharp: list[float] = []
 
-    verts = mesh.vertices
     for (u, v), adj_faces in edge_map.items():
         if len(adj_faces) == 1:
             sharpness = 1.0
             n = face_normals[adj_faces[0]]
         else:
-            n0 = face_normals[adj_faces[0]]
-            n1 = face_normals[adj_faces[1]]
-            dot = float(np.clip(np.dot(n0, n1), -1.0, 1.0))
-            angle = float(np.arccos(dot))
-            # Dihedral >= 90 deg -> sharpness 1.0; smooth (< 10 deg) -> ~0
-            sharpness = float(np.clip(angle / (0.5 * np.pi), 0.0, 1.0))
-            n_sum = n0 + n1
+            # Take max dihedral angle among incident face pairs (robust on non-manifold meshes)
+            max_angle = 0.0
+            for idx_a in range(len(adj_faces)):
+                n_a = face_normals[adj_faces[idx_a]]
+                for idx_b in range(idx_a + 1, len(adj_faces)):
+                    n_b = face_normals[adj_faces[idx_b]]
+                    dot = float(np.clip(np.dot(n_a, n_b), -1.0, 1.0))
+                    ang = float(np.arccos(dot))
+                    if ang > max_angle:
+                        max_angle = ang
+            # Dihedral >= 90 deg -> sharpness 1.0; smooth coplanar -> 0.0
+            sharpness = float(np.clip(max_angle / (0.5 * np.pi), 0.0, 1.0))
+            n_sum = np.sum(face_normals[adj_faces], axis=0)
             n_len = float(np.linalg.norm(n_sum))
-            n = (n_sum / n_len) if n_len > 1e-8 else n0
-        e_v0.append(verts[u])
-        e_v1.append(verts[v])
+            n = (n_sum / n_len) if n_len > 1e-8 else face_normals[adj_faces[0]]
+        e_v0.append(welded_verts[u])
+        e_v1.append(welded_verts[v])
         e_norm.append(n)
         e_sharp.append(sharpness)
 
+    if not e_v0:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+        )
     return (
         np.asarray(e_v0, dtype=np.float32),
         np.asarray(e_v1, dtype=np.float32),
@@ -414,6 +513,7 @@ def sample_part_surface(
     """
     rng = np.random.default_rng(seed)
     centroid_mm = mesh.centroid
+    bbox_center_mm = mesh.bbox_center
     centered_verts = mesh.vertices - centroid_mm[None, :]
     centered_mesh = TriangleMesh(vertices=centered_verts, faces=mesh.faces, name=mesh.name)
 
@@ -421,37 +521,44 @@ def sample_part_surface(
     n_uniform = int(round(num_points * uniform_ratio))
     n_sharp = num_points - n_uniform
 
-    # 1) 70% area-uniform surface sampling
     total_area = float(face_areas.sum())
     if total_area > 1e-12:
         face_probs = face_areas / total_area
     else:
         face_probs = np.full(len(face_areas), 1.0 / max(len(face_areas), 1), dtype=np.float64)
 
-    chosen_faces = rng.choice(len(centered_mesh.faces), size=n_uniform, p=face_probs)
-    r1 = np.sqrt(rng.random(n_uniform, dtype=np.float32))
-    r2 = rng.random(n_uniform, dtype=np.float32)
-    b0 = (1.0 - r1)[:, None]
-    b1 = (r1 * (1.0 - r2))[:, None]
-    b2 = (r1 * r2)[:, None]
+    def _sample_uniform(count: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        chosen = rng.choice(len(centered_mesh.faces), size=count, p=face_probs)
+        r1 = np.sqrt(rng.random(count, dtype=np.float32))
+        r2 = rng.random(count, dtype=np.float32)
+        b0 = (1.0 - r1)[:, None]
+        b1 = (r1 * (1.0 - r2))[:, None]
+        b2 = (r1 * r2)[:, None]
+        tris = centered_verts[centered_mesh.faces[chosen]]
+        xyz = b0 * tris[:, 0] + b1 * tris[:, 1] + b2 * tris[:, 2]
+        norms = face_normals[chosen]
+        sharp = np.zeros((count, 1), dtype=np.float32)
+        return xyz, norms, sharp
 
-    tris = centered_verts[centered_mesh.faces[chosen_faces]]
-    uni_xyz = b0 * tris[:, 0] + b1 * tris[:, 1] + b2 * tris[:, 2]
-    uni_norm = face_normals[chosen_faces]
-    uni_sharp = np.zeros((n_uniform, 1), dtype=np.float32)
+    # 1) 70% area-uniform surface sampling
+    uni_xyz, uni_norm, uni_sharp = _sample_uniform(n_uniform)
 
-    # 2) 30% sharp-edge weighted sampling
-    edge_v0, edge_v1, edge_norm, edge_sharp = _extract_sharp_edges(centered_mesh, face_normals)
-    edge_lens = np.linalg.norm(edge_v1 - edge_v0, axis=1)
-    edge_weights = edge_lens * np.power(np.clip(edge_sharp, 0.05, 1.0), 2.0)
-    w_sum = float(edge_weights.sum())
-    if w_sum > 1e-12 and n_sharp > 0:
-        edge_probs = edge_weights / w_sum
-        chosen_edges = rng.choice(len(edge_v0), size=n_sharp, p=edge_probs)
-        t = rng.random(n_sharp, dtype=np.float32)[:, None]
-        sharp_xyz = (1.0 - t) * edge_v0[chosen_edges] + t * edge_v1[chosen_edges]
-        sharp_norm = edge_norm[chosen_edges]
-        sharp_val = edge_sharp[chosen_edges][:, None]
+    # 2) 30% sharp-edge weighted sampling (with guaranteed fallback to exact num_points)
+    if n_sharp > 0:
+        edge_v0, edge_v1, edge_norm, edge_sharp = _extract_sharp_edges(centered_mesh, face_normals)
+        edge_lens = np.linalg.norm(edge_v1 - edge_v0, axis=1) if len(edge_v0) > 0 else np.zeros((0,), dtype=np.float32)
+        edge_weights = edge_lens * np.power(np.clip(edge_sharp, 0.05, 1.0), 2.0)
+        w_sum = float(edge_weights.sum())
+        if w_sum > 1e-12 and len(edge_v0) > 0:
+            edge_probs = edge_weights / w_sum
+            chosen_edges = rng.choice(len(edge_v0), size=n_sharp, p=edge_probs)
+            t = rng.random(n_sharp, dtype=np.float32)[:, None]
+            sharp_xyz = (1.0 - t) * edge_v0[chosen_edges] + t * edge_v1[chosen_edges]
+            sharp_norm = edge_norm[chosen_edges]
+            sharp_val = edge_sharp[chosen_edges][:, None]
+        else:
+            # Degenerate mesh fallback: guarantee exact [num_points, 7] output shape
+            sharp_xyz, sharp_norm, sharp_val = _sample_uniform(n_sharp)
     else:
         sharp_xyz = np.zeros((0, 3), dtype=np.float32)
         sharp_norm = np.zeros((0, 3), dtype=np.float32)
@@ -486,4 +593,5 @@ def sample_part_surface(
         global_feat=global_feat,
         centroid_mm=centroid_mm.astype(np.float32),
         bbox_size_mm=bbox_size_mm,
+        bbox_center_mm=bbox_center_mm.astype(np.float32),
     )

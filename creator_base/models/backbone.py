@@ -139,9 +139,9 @@ class RecurrentUnifiedBackbone(nn.Module):
             [TransformerBlock(c.d_model, c.n_heads, c.d_ff, dropout=c.dropout) for _ in range(c.coda_layers)]
         )
 
-        # Per-loop embedding + gated anchor residual to prevent deep recurrence forgetting
+        # Per-loop embedding + bounded sigmoid anchor gate (init logit ~ -1.1 => sigmoid ~ 0.25)
         self.loop_step_emb = nn.Parameter(torch.randn(c.max_recurrence, c.d_model) * 0.02)
-        self.anchor_gate = nn.Parameter(torch.full((c.d_model,), 0.25))
+        self.anchor_gate = nn.Parameter(torch.full((c.d_model,), -1.0986))
         self.final_norm = RMSNorm(c.d_model)
 
     def _build_full_attn_bias(
@@ -156,10 +156,8 @@ class RecurrentUnifiedBackbone(nn.Module):
         if base_local_bias is None or local_len == 0:
             return None
         gated = self.pairwise_bias.apply_layer_gate(base_local_bias, layer_idx)
-        B, H, _, _ = gated.shape
-        full_bias = gated.new_zeros(B, H, total_len, total_len)
-        full_bias[:, :, local_offset : local_offset + local_len, local_offset : local_offset + local_len] = gated
-        return full_bias
+        pad_right = total_len - local_offset - local_len
+        return torch.nn.functional.pad(gated, (local_offset, pad_right, local_offset, pad_right))
 
     def assemble_input_sequence(
         self,
@@ -225,7 +223,8 @@ class RecurrentUnifiedBackbone(nn.Module):
         """Run one recurrence pass (4 layers) of Recurrent Core (used by assembly_core.onnx)."""
         total_len = h.shape[1]
         step_emb = self.loop_step_emb[min(loop_idx, self.cfg.max_recurrence - 1)]
-        h = h + self.anchor_gate * h_anchor + step_emb
+        gate = torch.sigmoid(self.anchor_gate)
+        h = (1.0 - gate) * h + gate * h_anchor + step_emb
         offset = self.cfg.prelude_layers
         for i, block in enumerate(self.core):
             bias = self._build_full_attn_bias(base_local_bias, offset + i, total_len, local_offset, local_len)

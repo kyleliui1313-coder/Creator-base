@@ -14,6 +14,7 @@ from creator_base.train.stages import (
     Stage2VisionSFTTrainer,
     Stage3RLVRGRPOTrainer,
     StageTrainConfig,
+    ZeroLeakageFilter,
 )
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "Stage2VisionSFTTrainer",
     "Stage3RLVRGRPOTrainer",
     "StageTrainConfig",
+    "ZeroLeakageFilter",
     "assembly_decision_loss",
     "grpo_policy_loss",
     "stage0_mesh2token_loss",

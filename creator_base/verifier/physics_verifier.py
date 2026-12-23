@@ -21,15 +21,56 @@ class OrientedBox:
     axes: np.ndarray          # [3, 3] columns are unit local X, Y, Z axes in world frame
     half_extents: np.ndarray  # [3] half-sizes along local X, Y, Z in mm
 
+    def world_aabb(self) -> tuple[np.ndarray, np.ndarray]:
+        """Fast tight world-space AABB (min_xyz, max_xyz) for broadphase pruning."""
+        world_half = np.abs(self.axes) @ self.half_extents
+        return self.center - world_half, self.center + world_half
+
 
 def part_to_obb(part: AssemblyPartState) -> OrientedBox:
-    """Build world-space OBB for an AssemblyPartState."""
+    """Build primary world-space OBB for an AssemblyPartState (respecting obb_center_offset_mm)."""
     R = quat_to_rotmat_np(part.quat_xyzw).astype(np.float64)
+    offset = np.asarray(part.obb_center_offset_mm, dtype=np.float64)
+    center = np.asarray(part.pos_mm, dtype=np.float64) + R @ offset
     return OrientedBox(
-        center=np.asarray(part.pos_mm, dtype=np.float64),
+        center=center,
         axes=R,
         half_extents=np.asarray(part.bbox_size_mm, dtype=np.float64) * 0.5,
     )
+
+
+def part_to_obbs(part: AssemblyPartState) -> list[OrientedBox]:
+    """Build world-space multi-OBB list for exact concave / brick-body / folded-subassembly checks."""
+    R = quat_to_rotmat_np(part.quat_xyzw).astype(np.float64)
+    p = np.asarray(part.pos_mm, dtype=np.float64)
+    if part.collision_boxes_local:
+        obbs: list[OrientedBox] = []
+        for bc, bsz, brot in part.collision_boxes_local:
+            bc64 = np.asarray(bc, dtype=np.float64)
+            bsz64 = np.asarray(bsz, dtype=np.float64)
+            brot64 = np.asarray(brot, dtype=np.float64)
+            obbs.append(
+                OrientedBox(
+                    center=p + R @ bc64,
+                    axes=R @ brot64,
+                    half_extents=bsz64 * 0.5,
+                )
+            )
+        return obbs
+    return [part_to_obb(part)]
+
+
+def _part_world_aabb(obbs: Sequence[OrientedBox]) -> tuple[np.ndarray, np.ndarray]:
+    lo, hi = obbs[0].world_aabb()
+    if len(obbs) == 1:
+        return lo, hi
+    lo = lo.copy()
+    hi = hi.copy()
+    for b in obbs[1:]:
+        b_lo, b_hi = b.world_aabb()
+        np.minimum(lo, b_lo, out=lo)
+        np.maximum(hi, b_hi, out=hi)
+    return lo, hi
 
 
 def obb_penetration_and_gap_mm(box_a: OrientedBox, box_b: OrientedBox) -> tuple[float, float]:
@@ -80,6 +121,23 @@ def obb_penetration_and_gap_mm(box_a: OrientedBox, box_b: OrientedBox) -> tuple[
     return float(max(min_overlap, 0.0)), 0.0
 
 
+def multi_obb_penetration_and_gap_mm(
+    obbs_a: Sequence[OrientedBox],
+    obbs_b: Sequence[OrientedBox],
+) -> tuple[float, float]:
+    """Compute worst-case penetration and closest contact gap across two multi-OBB parts."""
+    max_pen = 0.0
+    min_gap = float("inf")
+    for ba in obbs_a:
+        for bb in obbs_b:
+            pen, gap = obb_penetration_and_gap_mm(ba, bb)
+            if pen > max_pen:
+                max_pen = pen
+            if gap < min_gap:
+                min_gap = gap
+    return float(max_pen), float(min_gap if min_gap < float("inf") else 0.0)
+
+
 @dataclass
 class PlacementCheckResult:
     """Verification result for placing/replacing a candidate 3D part."""
@@ -107,10 +165,11 @@ class AssemblyMetrics:
 
 
 class PhysicsVerifier:
-    """Deterministic 0.05 mm general 3D mesh safety net & RLVR reward engine.
+    """Deterministic 0.05 mm general 3D multi-OBB safety net & RLVR reward engine.
 
     Enforces:
-      - Zero penetration at 0.05 mm tolerance across arbitrary 360-deg orientations (SAT OBB).
+      - Zero penetration at 0.05 mm tolerance across arbitrary 360-deg orientations
+        (vectorized AABB broadphase + multi-OBB 15-axis SAT for bricks/concave/folded parts).
       - Contact surface proximity / snapping and support tracking (n_support, depends_on).
       - Structural connectivity (single connected component + grounded support).
       - Subassembly rigidity check for 3D BPE FOLD operations.
@@ -120,6 +179,45 @@ class PhysicsVerifier:
     def __init__(self, cfg: VerifierConfig | None = None) -> None:
         self.cfg = cfg or VerifierConfig()
 
+    def _broadphase_candidate_pairs(
+        self,
+        aabbs_lo: np.ndarray,
+        aabbs_hi: np.ndarray,
+        margin_mm: float,
+    ) -> list[tuple[int, int]]:
+        """Fast vectorized broadphase returning (i, j) pairs whose expanded AABBs overlap."""
+        n = len(aabbs_lo)
+        if n < 2:
+            return []
+        # Sort-and-sweep along X axis for O(N log N + K) broadphase scaling to 4,000+ parts
+        order = np.argsort(aabbs_lo[:, 0])
+        lo_s = aabbs_lo[order]
+        hi_s = aabbs_hi[order]
+        pairs: list[tuple[int, int]] = []
+        for a_pos in range(n):
+            hi_x = hi_s[a_pos, 0] + margin_mm
+            # Find upper bound in sorted lo_s[:, 0]
+            end = int(np.searchsorted(lo_s[:, 0], hi_x, side="right"))
+            if end <= a_pos + 1:
+                continue
+            cand_slice = slice(a_pos + 1, end)
+            # Vectorized Y & Z overlap check
+            y_ok = (lo_s[cand_slice, 1] <= hi_s[a_pos, 1] + margin_mm) & (
+                hi_s[cand_slice, 1] + margin_mm >= lo_s[a_pos, 1]
+            )
+            z_ok = (lo_s[cand_slice, 2] <= hi_s[a_pos, 2] + margin_mm) & (
+                hi_s[cand_slice, 2] + margin_mm >= lo_s[a_pos, 2]
+            )
+            hits = np.nonzero(y_ok & z_ok)[0]
+            idx_a = int(order[a_pos])
+            for h in hits:
+                idx_b = int(order[a_pos + 1 + int(h)])
+                if idx_a < idx_b:
+                    pairs.append((idx_a, idx_b))
+                else:
+                    pairs.append((idx_b, idx_a))
+        return pairs
+
     def check_placement(
         self,
         candidate: AssemblyPartState,
@@ -128,16 +226,11 @@ class PhysicsVerifier:
     ) -> PlacementCheckResult:
         """Verify candidate placement against all existing parts at 0.05 mm tolerance."""
         ignore = ignore_indices or set()
-        cand_obb = part_to_obb(candidate)
+        cand_obbs = part_to_obbs(candidate)
+        cand_lo, cand_hi = _part_world_aabb(cand_obbs)
 
-        # Ground contact check (bottom of OBB near y = 0)
-        y_extent = (
-            abs(cand_obb.axes[1, 0]) * cand_obb.half_extents[0]
-            + abs(cand_obb.axes[1, 1]) * cand_obb.half_extents[1]
-            + abs(cand_obb.axes[1, 2]) * cand_obb.half_extents[2]
-        )
-        bottom_y = cand_obb.center[1] - y_extent
-        grounded = bool(abs(bottom_y) <= self.cfg.ground_z_tolerance_mm or bottom_y <= self.cfg.ground_z_tolerance_mm)
+        # Ground contact check (lowest point of part near y = 0)
+        bottom_y = float(cand_lo[1])
         if bottom_y < -self.cfg.penetration_tolerance_mm:
             return PlacementCheckResult(
                 valid=False,
@@ -146,17 +239,38 @@ class PhysicsVerifier:
                 grounded=False,
                 reason=f"below_ground_plane ({bottom_y:.3f} mm)",
             )
+        grounded = bool(bottom_y <= self.cfg.ground_y_tolerance_mm)
 
         max_pen = 0.0
         min_gap = float("inf")
         supports: list[int] = []
         collisions: list[int] = []
+        margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
+        active_count = 0
         for idx, other in enumerate(existing_parts):
             if idx in ignore:
                 continue
-            other_obb = part_to_obb(other)
-            pen, gap = obb_penetration_and_gap_mm(cand_obb, other_obb)
+            active_count += 1
+            other_obbs = part_to_obbs(other)
+            o_lo, o_hi = _part_world_aabb(other_obbs)
+            # Fast AABB broadphase rejection before 15-axis SAT
+            if (
+                cand_lo[0] > o_hi[0] + margin
+                or o_lo[0] > cand_hi[0] + margin
+                or cand_lo[1] > o_hi[1] + margin
+                or o_lo[1] > cand_hi[1] + margin
+                or cand_lo[2] > o_hi[2] + margin
+                or o_lo[2] > cand_hi[2] + margin
+            ):
+                # Approximate lower bound on gap for diagnostic min_gap
+                sep = np.maximum(0.0, np.maximum(cand_lo - o_hi, o_lo - cand_hi))
+                approx_gap = float(np.linalg.norm(sep))
+                if approx_gap < min_gap:
+                    min_gap = approx_gap
+                continue
+
+            pen, gap = multi_obb_penetration_and_gap_mm(cand_obbs, other_obbs)
             if pen > max_pen:
                 max_pen = pen
             if gap < min_gap:
@@ -178,7 +292,7 @@ class PhysicsVerifier:
             )
 
         has_support = grounded or len(supports) >= self.cfg.min_support_contacts
-        if not existing_parts:
+        if active_count == 0:
             has_support = True
             min_gap = 0.0
 
@@ -207,16 +321,38 @@ class PhysicsVerifier:
         self,
         parts: Sequence[AssemblyPartState],
     ) -> dict[int, list[tuple[int, int]]]:
-        """Build undirected contact adjacency graph (edge_type=1 for physical contact)."""
+        """Build undirected contact adjacency graph using O(N log N) AABB broadphase + SAT."""
         n = len(parts)
         adj: dict[int, list[tuple[int, int]]] = {i: [] for i in range(n)}
-        obbs = [part_to_obb(p) for p in parts]
-        for i in range(n):
-            for j in range(i + 1, n):
-                pen, gap = obb_penetration_and_gap_mm(obbs[i], obbs[j])
-                if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
-                    adj[i].append((j, 1))
-                    adj[j].append((i, 1))
+        if n < 2:
+            return adj
+
+        all_obbs = [part_to_obbs(p) for p in parts]
+        aabbs = [_part_world_aabb(o) for o in all_obbs]
+        lo_arr = np.stack([a[0] for a in aabbs], axis=0)
+        hi_arr = np.stack([a[1] for a in aabbs], axis=0)
+        margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
+
+        for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
+            pen, gap = multi_obb_penetration_and_gap_mm(all_obbs[i], all_obbs[j])
+            if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
+                adj[i].append((j, 1))
+                adj[j].append((i, 1))
+        return adj
+
+    def update_contact_graph_append(
+        self,
+        adj: dict[int, list[tuple[int, int]]],
+        parts: Sequence[AssemblyPartState],
+        new_idx: int,
+        support_indices: Sequence[int],
+    ) -> dict[int, list[tuple[int, int]]]:
+        """O(deg) incremental adjacency update after appending parts[new_idx]."""
+        adj[new_idx] = []
+        for s_idx in support_indices:
+            if 0 <= s_idx < len(parts) and s_idx != new_idx:
+                adj[new_idx].append((int(s_idx), 1))
+                adj.setdefault(int(s_idx), []).append((new_idx, 1))
         return adj
 
     def verify_subassembly_rigid(self, parts: Sequence[AssemblyPartState]) -> bool:
@@ -244,17 +380,21 @@ class PhysicsVerifier:
                 num_parts=0,
             )
 
-        obbs = [part_to_obb(p) for p in parts]
+        all_obbs = [part_to_obbs(p) for p in parts]
+        aabbs = [_part_world_aabb(o) for o in all_obbs]
+        lo_arr = np.stack([a[0] for a in aabbs], axis=0)
+        hi_arr = np.stack([a[1] for a in aabbs], axis=0)
+        margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
+
         max_pen = 0.0
         adj: dict[int, list[int]] = {i: [] for i in range(n)}
-        for i in range(n):
-            for j in range(i + 1, n):
-                pen, gap = obb_penetration_and_gap_mm(obbs[i], obbs[j])
-                if pen > max_pen:
-                    max_pen = pen
-                if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
-                    adj[i].append(j)
-                    adj[j].append(i)
+        for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
+            pen, gap = multi_obb_penetration_and_gap_mm(all_obbs[i], all_obbs[j])
+            if pen > max_pen:
+                max_pen = pen
+            if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
+                adj[i].append(j)
+                adj[j].append(i)
 
         # Count connected components via BFS
         visited = [False] * n

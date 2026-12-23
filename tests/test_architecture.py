@@ -171,3 +171,102 @@ def test_recurrent_backbone_depths_r1_to_r4() -> None:
             assert out.actions.vocab_logits.shape == (B, 6)
             assert out.actions.critic_scores.shape == (B, 3)
             assert out.actions.mtp.op_logits.shape == (B, 2, 5)
+
+
+def test_cylinder_outward_normals_and_additive_brick_volume() -> None:
+    from creator_base.geometry.mesh_io import make_cylinder_mesh
+
+    cyl = make_cylinder_mesh(radius_mm=2.4, height_mm=1.7, segments=12)
+    normals, _ = cyl.face_normals_and_areas()
+    centers = cyl.vertices[cyl.faces].mean(axis=1)
+    # Every triangle face normal must point outward from the cylinder center (0, 0, 0)
+    dots = np.einsum("ij,ij->i", normals, centers)
+    assert np.all(dots > 0.0)
+
+    # Brick volume must strictly exceed its body box volume (studs add volume, never subtract)
+    brick = make_brick_mesh(2, 4, 3)
+    body_only = make_box_mesh((15.8, 9.6, 31.8), (0.0, 4.8, 0.0))
+    assert brick.signed_volume_mm3() > body_only.signed_volume_mm3()
+
+
+def test_ldraw_right_handed_convention_and_sharp_edge_welding(tmp_path: Path) -> None:
+    from creator_base.geometry.mesh_io import _extract_sharp_edges
+
+    # Single LDraw quad on y=0 plane (in LDraw +Y down, +Z forward -> Y-up diag(0.4, -0.4, -0.4))
+    dat_file = tmp_path / "quad_and_wall.dat"
+    dat_file.write_text(
+        "0 Right-handed test quad + 90-deg perpendicular wall\n"
+        "4 16 0 0 0 20 0 0 20 0 20 0 0 20\n"
+        "4 16 0 0 0 20 0 0 20 -20 0 0 -20 0\n",
+        encoding="utf-8",
+    )
+    loaded = load_mesh(dat_file)
+    # +20 LDU along Z maps to -8.0 mm in right-handed Y-up (matches Creator-Benchmark diag(1, -1, -1))
+    assert np.isclose(loaded.vertices[:, 2].min(), -8.0, atol=1e-4)
+    assert np.isclose(loaded.vertices[:, 1].max(), 8.0, atol=1e-4)
+
+    # Spatial vertex welding must recognize coplanar quad diagonals (sharpness ~ 0)
+    # vs the 90-degree shared crease edge (sharpness == 1.0)
+    normals, _ = loaded.face_normals_and_areas()
+    _v0, _v1, _en, sharp = _extract_sharp_edges(loaded, normals)
+    assert np.any(sharp < 0.05), "Coplanar quad diagonal was falsely marked sharp (missing vertex welding)"
+    assert np.any(sharp > 0.95), "90-degree crease edge must be marked sharp"
+
+
+def test_sample_part_surface_degenerate_mesh_exact_count() -> None:
+    from creator_base.geometry.mesh_io import TriangleMesh
+
+    # Zero-area degenerate triangle mesh must still return exact [512, 7]
+    degen = TriangleMesh(
+        vertices=np.zeros((3, 3), dtype=np.float32),
+        faces=np.array([[0, 1, 2]], dtype=np.int64),
+        name="degenerate",
+    )
+    sampled = sample_part_surface(degen, num_points=512, seed=0)
+    assert sampled.points.shape == (512, 7)
+
+
+def test_vision_stem_multiview_independent_foveation_and_symmetric_dual_grid() -> None:
+    cfg = Creator2Config()
+    vision = Creator2Model(cfg).vision_stem.eval()
+    focus_q = torch.randn(1, 448)
+
+    with torch.no_grad():
+        # 4-view independent foveation: modifying view 1 must NOT perturb view 0's 9 fovea tokens
+        f40_a = torch.randn(1, 4, 448, 40, 40)
+        f40_b = f40_a.clone()
+        f40_b[:, 1] = torch.randn(1, 448, 40, 40)
+        cam4 = torch.randn(1, 4, 16)
+        toks_a, _ = vision.foveation(f40_a, focus_q, camera_params=cam4, num_tokens=36)
+        toks_b, _ = vision.foveation(f40_b, focus_q, camera_params=cam4, num_tokens=36)
+        assert toks_a.shape == (1, 36, 448)
+        assert torch.allclose(toks_a[:, :9], toks_b[:, :9], atol=1e-6)
+        assert not torch.allclose(toks_a[:, 9:18], toks_b[:, 9:18], atol=1e-3)
+
+        # Dual-stream 18-token grid must cover both negative and positive Y symmetrically
+        base_dual = vision.foveation.base_grid_dual[0]
+        assert float(base_dual[:, 1].min()) < -0.15
+        assert float(base_dual[:, 1].max()) > 0.15
+
+
+def test_empty_scene_focus_and_bounded_recurrence() -> None:
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    e_vocab = torch.randn(4, 448)
+    with torch.no_grad():
+        out = model.forward_step(
+            macro_e_part=torch.zeros(1, 64, 448),
+            macro_meta=torch.zeros(1, 64, 13),
+            macro_mask=torch.zeros(1, 64, dtype=torch.bool),
+            local_e_part=torch.zeros(1, 8, 448),
+            local_meta=torch.zeros(1, 8, 16),
+            local_pos_mm=torch.zeros(1, 8, 3),
+            local_quat_xyzw=torch.tensor([[[0.0, 0.0, 0.0, 1.0]]]).expand(1, 8, 4).clone(),
+            local_mask=torch.zeros(1, 8, dtype=torch.bool),
+            e_vocab=e_vocab,
+            num_loops=4,
+        )
+        assert torch.isfinite(out.actions.op_logits).all()
+        assert torch.isfinite(out.actions.vocab_logits).all()
+        assert torch.isfinite(out.backbone.full_tokens).all()
+

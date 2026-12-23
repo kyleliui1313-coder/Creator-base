@@ -154,11 +154,16 @@ class VerifierConfig:
     penetration_tolerance_mm: float = 0.05
     contact_snap_tolerance_mm: float = 0.50
     min_support_contacts: int = 1
-    ground_z_tolerance_mm: float = 0.20
+    ground_y_tolerance_mm: float = 0.20
     reward_collision_penalty: float = -2.0
     reward_connectivity_weight: float = 1.0
     reward_parsimony_weight: float = 0.5
     reward_aesthetic_weight: float = 0.5
+
+    @property
+    def ground_z_tolerance_mm(self) -> float:
+        """Backward-compatible alias for Y-up ground tolerance."""
+        return self.ground_y_tolerance_mm
 
 
 @dataclass
@@ -181,12 +186,17 @@ class Creator2Config:
             vision_data["dims"] = tuple(vision_data["dims"])
         if "depths" in vision_data:
             vision_data["depths"] = tuple(vision_data["depths"])
+        verifier_data = dict(data.get("verifier", {}))
+        if "ground_z_tolerance_mm" in verifier_data and "ground_y_tolerance_mm" not in verifier_data:
+            verifier_data["ground_y_tolerance_mm"] = verifier_data.pop("ground_z_tolerance_mm")
+        else:
+            verifier_data.pop("ground_z_tolerance_mm", None)
         return cls(
             mesh2token=Mesh2TokenConfig(**data.get("mesh2token", {})),
             vision=VisionStemConfig(**vision_data),
             backbone=BackboneConfig(**data.get("backbone", {})),
             heads=ActionHeadsConfig(**data.get("heads", {})),
-            verifier=VerifierConfig(**data.get("verifier", {})),
+            verifier=VerifierConfig(**verifier_data),
         )
 
     @classmethod

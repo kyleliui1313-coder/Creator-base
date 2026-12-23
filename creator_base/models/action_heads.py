@@ -61,6 +61,7 @@ class FocusOpHead(nn.Module):
             nn.Linear(d, d),
         )
         self.focus_k = nn.Linear(d, d, bias=False)
+        self.empty_focus_token = nn.Parameter(torch.randn(1, d) * 0.02)
         self.op_head = nn.Sequential(
             RMSNorm(d * 2),
             nn.Linear(d * 2, d),
@@ -80,6 +81,7 @@ class FocusOpHead(nn.Module):
         """Returns (focus_logits [B, 64+L], op_logits [B, 5], focus_feat [B, d])."""
         candidates = torch.cat([macro_tokens, local_tokens], dim=1)  # [B, 64+L, d]
         cand_mask = torch.cat([macro_mask, local_mask], dim=1).to(torch.bool)
+        has_any = cand_mask.any(dim=-1, keepdim=True)  # [B, 1]
 
         q = self.focus_q(summary_token).unsqueeze(1)  # [B, 1, d]
         k = self.focus_k(candidates)                  # [B, 64+L, d]
@@ -89,11 +91,15 @@ class FocusOpHead(nn.Module):
         if focus_index is not None:
             idx = focus_index.clamp(0, candidates.shape[1] - 1)
             batch_idx = torch.arange(candidates.shape[0], device=candidates.device)
-            focus_feat = candidates[batch_idx, idx]
+            selected = candidates[batch_idx, idx]
         else:
-            # Differentiable soft-focus attention pooling when target focus index isn't specified
-            weights = F.softmax(focus_logits, dim=-1)
-            focus_feat = torch.matmul(weights.unsqueeze(1), candidates).squeeze(1)
+            # Differentiable soft-focus attention pooling over valid candidates
+            weights = F.softmax(focus_logits, dim=-1) * cand_mask.to(focus_logits.dtype)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            selected = torch.matmul(weights.unsqueeze(1), candidates).squeeze(1)
+
+        empty_feat = self.empty_focus_token.expand(candidates.shape[0], -1)
+        focus_feat = torch.where(has_any, selected, empty_feat)
 
         op_logits = self.op_head(torch.cat([summary_token, focus_feat], dim=-1))
         return focus_logits, op_logits, focus_feat
@@ -266,6 +272,7 @@ class MTPHead(nn.Module):
         self.op_proj = nn.Linear(d, cfg.num_ops)
         self.color_proj = nn.Linear(d, cfg.num_color_roles)
         self.vocab_proj = nn.Linear(d, cfg.d_vocab)
+        self.log_temp = nn.Parameter(torch.tensor(math.log(1.0 / cfg.vocab_temperature)))
 
     def forward(
         self,
@@ -292,7 +299,8 @@ class MTPHead(nn.Module):
         if e_vocab is not None and e_vocab.shape[0] > 0:
             q_n = F.normalize(vocab_query, p=2, dim=-1)
             v_n = F.normalize(e_vocab, p=2, dim=-1)
-            vocab_logits = torch.matmul(q_n, v_n.transpose(0, 1)) * (1.0 / self.cfg.vocab_temperature)
+            scale = self.log_temp.exp().clamp(1.0, 50.0)
+            vocab_logits = torch.matmul(q_n, v_n.transpose(0, 1)) * scale
 
         return MTPOutput(
             op_logits=op_logits,
