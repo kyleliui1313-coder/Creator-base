@@ -24,17 +24,37 @@ def stage0_mesh2token_loss(
     out_a: Mesh2TokenOutput,
     occ_logits: torch.Tensor,
     occ_targets: torch.Tensor,
+    udf_pred: torch.Tensor | None = None,
+    udf_targets: torch.Tensor | None = None,
     target_anchor_pos_mm: torch.Tensor | None = None,
     target_anchor_normal: torch.Tensor | None = None,
     target_anchor_type: torch.Tensor | None = None,
     contact_heatmap_logits: torch.Tensor | None = None,
     contact_heatmap_targets: torch.Tensor | None = None,
+    dice_weight: float = 0.5,
+    udf_weight: float = 2.0,
 ) -> LossBreakdown:
-    """Stage 0 geometric supervision: Occupancy + Anchor roles/coords + Pairwise contact heatmap."""
+    """Stage 0 geometric supervision: Occupancy (BCE + Soft Dice) + Truncated UDF + Anchors + Contact."""
     terms: dict[str, float] = {}
-    loss_occ = F.binary_cross_entropy_with_logits(occ_logits, occ_targets.float())
+    occ_y = occ_targets.float()
+    loss_occ = F.binary_cross_entropy_with_logits(occ_logits, occ_y)
     total = loss_occ
     terms["occ_bce"] = float(loss_occ.detach().item())
+
+    # Soft Dice directly optimizes IoU on natural imbalanced distributions without 50/50 prior shift
+    if dice_weight > 0.0:
+        probs = torch.sigmoid(occ_logits)
+        inter = (probs * occ_y).sum(dim=-1)
+        denom = probs.sum(dim=-1) + occ_y.sum(dim=-1)
+        loss_dice = (1.0 - (2.0 * inter + 1.0) / (denom + 1.0)).mean()
+        total = total + float(dice_weight) * loss_dice
+        terms["occ_dice"] = float(loss_dice.detach().item())
+
+    # Truncated UDF loss (100% immune to non-watertight LDraw meshes & overlapping sub-solids)
+    if udf_pred is not None and udf_targets is not None:
+        loss_udf = F.smooth_l1_loss(udf_pred, udf_targets.float(), beta=0.05)
+        total = total + float(udf_weight) * loss_udf
+        terms["udf_l1"] = float(loss_udf.detach().item())
 
     if target_anchor_pos_mm is not None:
         loss_pos = F.smooth_l1_loss(

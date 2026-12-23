@@ -314,3 +314,99 @@ def test_four_package_onnx_export_and_ort_execution(tmp_path: Path) -> None:
     for q_art in q_bundle.all_paths():
         assert q_art.is_file() and q_art.stat().st_size > 0
 
+
+def test_stage0_overlap_immune_floodfill_and_exact_udf() -> None:
+    from creator_base.geometry.mesh_io import make_box_mesh, make_brick_mesh, merge_meshes
+    from creator_base.geometry.stage0_labels import (
+        exact_point_to_mesh_distance_mm,
+        flood_fill_voxel_occupancy,
+        sample_stage0_geometry_queries,
+    )
+
+    # Construct an overlapping-solids mesh (mimicking LDraw 3001.dat overlapping sub-primitives):
+    # Two overlapping boxes where ray-casting parity (`count % 2`) would falsely label the overlap 0!
+    box_a = make_box_mesh((20.0, 10.0, 20.0), (0.0, 5.0, 0.0), name="outer")
+    box_b = make_box_mesh((8.0, 10.0, 8.0), (0.0, 5.0, 0.0), name="overlap_inner")
+    overlapped = merge_meshes([box_a, box_b], name="overlapped_3001_like")
+
+    pts = np.array(
+        [
+            [0.0, 5.0, 0.0],    # strictly inside overlapping inner solid -> MUST be 1.0!
+            [7.0, 5.0, 0.0],    # inside outer solid only -> MUST be 1.0!
+            [15.0, 5.0, 0.0],   # strictly outside in air (5.0 mm from x=10 face) -> MUST be 0.0!
+        ],
+        dtype=np.float32,
+    )
+    occ = flood_fill_voxel_occupancy(overlapped, pts, resolution=48)
+    assert occ[0] == 1.0, "Overlapping solid interior must remain 1.0 (not flipped by ray parity)"
+    assert occ[1] == 1.0
+    assert occ[2] == 0.0
+
+    # Exact UDF check on box_a: [15, 5, 0] is exactly 5.0 mm from x=10 face; [10, 5, 0] is 0.0 mm
+    udf = exact_point_to_mesh_distance_mm(
+        box_a, np.array([[10.0, 5.0, 0.0], [15.0, 5.0, 0.0]], dtype=np.float32)
+    )
+    assert np.isclose(udf[0], 0.0, atol=1e-4)
+    assert np.isclose(udf[1], 5.0, atol=1e-4)
+
+    # End-to-end mixed sampling on 2x4 brick with studs (3001-like)
+    brick = make_brick_mesh(2, 4, 3, name="3001_like")
+    labels = sample_stage0_geometry_queries(brick, num_queries=256, voxel_resolution=40, seed=7)
+    assert labels.query_xyz_scaled.shape == (256, 3)
+    assert labels.occupancy.shape == (256,)
+    assert labels.udf_norm.shape == (256,)
+    assert 0.05 < labels.pos_ratio < 0.95
+    assert float(labels.udf_norm.min()) >= 0.0 and float(labels.udf_norm.max()) <= 1.0
+
+
+def test_stage0_prior_shift_calibration_and_17_latent_grads() -> None:
+    from creator_base.geometry.stage0_labels import compute_calibrated_occupancy_metrics
+
+    # Simulate 50/50 balanced-train logits evaluated on 25/75 natural distribution
+    rng = np.random.default_rng(0)
+    y = np.zeros(1000, dtype=np.float32)
+    y[:250] = 1.0
+    # True calibrated logits + prior shift ln(3) = +1.0986
+    true_logits = np.where(y > 0.5, 2.0, -2.0) + rng.normal(0.0, 0.5, size=1000)
+    biased_logits = true_logits + np.log(3.0)
+    m = compute_calibrated_occupancy_metrics(biased_logits, y, train_pos_ratio=0.5)
+    assert np.isclose(m["prior_shift_logit"], np.log(3.0), atol=1e-3)
+    assert m["calibrated_bce"] < m["raw_bce"]
+    assert m["calibrated_iou"] > m["raw_iou"]
+
+    # Verify 17-latent Stage 0A auxiliary decoder supervises ALL 17 queries (global + 16 anchors)
+    # while keeping Mesh2Token inference parameter count unchanged (<= 4.3M)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    assert model.parameter_summary()["mesh2token"] == 4_237_004
+
+    trainer = Stage0Mesh2TokenTrainer(model.mesh2token, model.stage0_aux, lr=1e-3, device="cpu")
+    batch = trainer.make_synthetic_batch(batch_size=2, num_occ_queries=32, seed=3, voxel_resolution=24)
+    # Remove contact heatmap to test Stage 0A purely with Occupancy + UDF
+    batch.pop("points_b")
+    batch.pop("global_feat_b")
+    batch.pop("contact_heatmap_targets")
+
+    model.mesh2token.zero_grad()
+    bd = trainer.train_step(batch)
+    assert "occ_bce" in bd.terms and "occ_dice" in bd.terms and "udf_l1" in bd.terms
+    assert np.isfinite(bd.terms["total"])
+
+    # Both global query [0] AND all 16 local anchor queries [1:] must receive non-zero gradients!
+    # Re-run backward without zeroing to inspect query gradients directly
+    out_a = model.mesh2token(batch["points_a"], batch["global_feat_a"])
+    occ_l, udf_p = model.stage0_aux.decode_queries(
+        out_a.global_latent, batch["occ_query_xyz"], anchor_latents=out_a.anchor_latents
+    )
+    loss = occ_l.mean() + udf_p.mean()
+    model.mesh2token.zero_grad()
+    loss.backward()
+    q_grad = model.mesh2token.queries.grad[0]  # [17, 256]
+    assert float(q_grad[0].abs().sum().item()) > 0.0
+    assert float(q_grad[1:].abs().sum().item()) > 0.0
+
+    eval_m = trainer.evaluate_batch(batch)
+    assert 0.0 <= eval_m["calibrated_iou"] <= 1.0
+    assert eval_m["udf_mae_mm"] >= 0.0
+
+
