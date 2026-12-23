@@ -1,0 +1,80 @@
+# Creator 2 Foundation (V2.0, ~39.8M) Canonical Architecture Specification
+mesh2token:
+  num_surface_points: 512
+  uniform_ratio: 0.70
+  sharp_edge_ratio: 0.30
+  physical_scale_mm: 50.0
+  point_feat_dim: 7
+  global_feat_dim: 4
+  fourier_num_bands: 8
+  point_mlp_hidden: 512
+  d_mesh: 256
+  n_heads: 4
+  d_ff: 896
+  num_self_attn_layers: 3
+  num_anchors: 16
+  num_anchor_types: 6
+  anchor_feat_dim: 64
+  d_vocab: 448
+  dropout: 0.0
+
+vision:
+  image_size: 640
+  in_channels: 3
+  dims: [64, 128, 256, 512]
+  depths: [2, 2, 6, 2]
+  d_model: 448
+  num_global_tokens: 100
+  num_fovea_tokens: 36
+  num_dual_global_tokens: 50
+  num_dual_fovea_tokens: 18
+  camera_param_dim: 16
+  style_dim: 64
+  pretrained: false
+  drop_path_rate: 0.0
+
+backbone:
+  d_model: 448
+  n_heads: 8
+  d_ff: 1216
+  prelude_layers: 2
+  core_layers: 4
+  coda_layers: 2
+  max_recurrence: 4
+  default_recurrence: 2
+  num_vision_tokens: 136
+  num_mode_style_tokens: 8
+  num_global_blocks: 64
+  max_local_parts: 256
+  pairwise_in_dim: 24
+  pairwise_hidden_dim: 128
+  macro_agg_hidden: 384
+  macro_meta_dim: 13
+  part_meta_dim: 16
+  dropout: 0.0
+
+heads:
+  d_model: 448
+  d_vocab: 448
+  num_ops: 5
+  num_color_roles: 8
+  num_anchors: 16
+  anchor_feat_dim: 64
+  anchor_num_types: 6
+  contact_hidden_dim: 384
+  max_delta_mm: 2.0
+  mtp_steps: 2
+  mtp_hidden_dim: 256
+  critic_hidden_dim: 256
+  num_critic_dims: 3
+  vocab_temperature: 0.07
+
+verifier:
+  penetration_tolerance_mm: 0.05
+  contact_snap_tolerance_mm: 0.50
+  min_support_contacts: 1
+  ground_z_tolerance_mm: 0.20
+  reward_collision_penalty: -2.0
+  reward_connectivity_weight: 1.0
+  reward_parsimony_weight: 0.5
+  reward_aesthetic_weight: 0.5

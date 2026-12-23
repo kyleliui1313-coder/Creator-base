@@ -1,0 +1,391 @@
+"""Module 4: Action, Arbitrary-Angle Contact Manifold, Lightweight MTP (k=2), and 3D Critic (~3.8M)."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from creator_base.config import ActionHeadsConfig, PHYSICAL_SCALE_MM
+from creator_base.models.layers import RMSNorm
+
+
+@dataclass
+class ContactManifoldOutput:
+    """Arbitrary-angle contact manifold predictions for a (parent_part, child_part) pair."""
+
+    pair_logits: torch.Tensor    # [B, 16, 16] anchor-pair matching logits
+    cos_sin: torch.Tensor        # [B, 2] unit-norm (cos theta, sin theta) on S^1
+    delta_mm: torch.Tensor       # [B, 3] bounded micro-displacement residual in mm
+    p_valid_logit: torch.Tensor  # [B] neural physical validity logit
+    p_valid: torch.Tensor        # [B] sigmoid validity probability in (0, 1)
+
+
+@dataclass
+class MTPOutput:
+    """Lightweight k=2 Multi-Token Prediction lookahead output (<0.8M)."""
+
+    op_logits: torch.Tensor     # [B, k, 5] future operation logits
+    color_logits: torch.Tensor  # [B, k, 8] future semantic color role logits
+    vocab_query: torch.Tensor   # [B, k, 448] future part retrieval query vectors
+    vocab_logits: torch.Tensor | None = None  # [B, k, V_dyn] if E_vocab supplied
+
+
+@dataclass
+class ActionHeadsOutput:
+    """Unified output of Module 4 decision, lookahead, and 3D Critic heads."""
+
+    focus_logits: torch.Tensor          # [B, 64 + L_local] pointer over global blocks & local parts
+    op_logits: torch.Tensor             # [B, 5] ADD / MERGE / REPLACE / DELETE / FOLD
+    vocab_query: torch.Tensor           # [B, 448] open dynamic vocabulary query
+    vocab_logits: torch.Tensor | None   # [B, V_dyn] if E_vocab provided
+    color_logits: torch.Tensor          # [B, 8] semantic color role logits
+    critic_scores: torch.Tensor         # [B, 3] [structural_stability, part_parsimony, visual_aesthetics]
+    mtp: MTPOutput                      # k=2 lookahead predictions
+    contact: ContactManifoldOutput | None = None
+
+
+class FocusOpHead(nn.Module):
+    """Focus pointer over 64 global blocks + <=256 local parts & 5 reversible atomic ops."""
+
+    def __init__(self, cfg: ActionHeadsConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.scale = 1.0 / math.sqrt(d)
+        self.focus_q = nn.Sequential(
+            nn.Linear(d, d),
+            nn.SiLU(),
+            nn.Linear(d, d),
+        )
+        self.focus_k = nn.Linear(d, d, bias=False)
+        self.op_head = nn.Sequential(
+            RMSNorm(d * 2),
+            nn.Linear(d * 2, d),
+            nn.SiLU(),
+            nn.Linear(d, cfg.num_ops),
+        )
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        macro_tokens: torch.Tensor,
+        local_tokens: torch.Tensor,
+        macro_mask: torch.Tensor,
+        local_mask: torch.Tensor,
+        focus_index: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns (focus_logits [B, 64+L], op_logits [B, 5], focus_feat [B, d])."""
+        candidates = torch.cat([macro_tokens, local_tokens], dim=1)  # [B, 64+L, d]
+        cand_mask = torch.cat([macro_mask, local_mask], dim=1).to(torch.bool)
+
+        q = self.focus_q(summary_token).unsqueeze(1)  # [B, 1, d]
+        k = self.focus_k(candidates)                  # [B, 64+L, d]
+        focus_logits = torch.matmul(q, k.transpose(-2, -1)).squeeze(1) * self.scale
+        focus_logits = focus_logits.masked_fill(~cand_mask, -1e4)
+
+        if focus_index is not None:
+            idx = focus_index.clamp(0, candidates.shape[1] - 1)
+            batch_idx = torch.arange(candidates.shape[0], device=candidates.device)
+            focus_feat = candidates[batch_idx, idx]
+        else:
+            # Differentiable soft-focus attention pooling when target focus index isn't specified
+            weights = F.softmax(focus_logits, dim=-1)
+            focus_feat = torch.matmul(weights.unsqueeze(1), candidates).squeeze(1)
+
+        op_logits = self.op_head(torch.cat([summary_token, focus_feat], dim=-1))
+        return focus_logits, op_logits, focus_feat
+
+
+class VocabColorHead(nn.Module):
+    """Open dynamic vocabulary retrieval (dot-product against E_vocab) + 8 semantic color roles."""
+
+    def __init__(self, cfg: ActionHeadsConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.cfg = cfg
+        self.trunk = nn.Sequential(
+            RMSNorm(d * 2),
+            nn.Linear(d * 2, d),
+            nn.SiLU(),
+        )
+        self.vocab_proj = nn.Linear(d, cfg.d_vocab)
+        self.color_head = nn.Linear(d, cfg.num_color_roles)
+        self.log_temp = nn.Parameter(torch.tensor(math.log(1.0 / cfg.vocab_temperature)))
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        e_vocab: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        h = self.trunk(torch.cat([summary_token, focus_feat], dim=-1))
+        vocab_query = self.vocab_proj(h)  # [B, 448]
+        color_logits = self.color_head(h) # [B, 8]
+
+        vocab_logits = None
+        if e_vocab is not None and e_vocab.shape[0] > 0:
+            q_norm = F.normalize(vocab_query, p=2, dim=-1)
+            v_norm = F.normalize(e_vocab, p=2, dim=-1)
+            scale = self.log_temp.exp().clamp(1.0, 50.0)
+            vocab_logits = torch.matmul(q_norm, v_norm.transpose(0, 1)) * scale
+        return vocab_query, vocab_logits, color_logits
+
+
+class ContactManifoldHead(nn.Module):
+    """Arbitrary-angle contact manifold head: 16x16 anchor pairing + (cosθ, sinθ, Δ) + p_valid."""
+
+    def __init__(self, cfg: ActionHeadsConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+        a_in = cfg.anchor_feat_dim + 3 + 3 + cfg.anchor_num_types  # 64 + 3 + 3 + 6 = 76
+        h = cfg.contact_hidden_dim
+
+        self.parent_anchor_proj = nn.Sequential(
+            nn.Linear(a_in, h),
+            nn.SiLU(),
+            nn.Linear(h, h),
+            RMSNorm(h),
+        )
+        self.child_anchor_proj = nn.Sequential(
+            nn.Linear(a_in, h),
+            nn.SiLU(),
+            nn.Linear(h, h),
+            RMSNorm(h),
+        )
+        self.ctx_to_pair = nn.Linear(d * 2, h)
+
+        # Continuous manifold regression conditioned on selected anchor pair + context
+        self.manifold_mlp = nn.Sequential(
+            RMSNorm(h * 2 + d),
+            nn.Linear(h * 2 + d, h),
+            nn.SiLU(),
+            nn.Linear(h, h // 2),
+            nn.SiLU(),
+        )
+        self.angle_head = nn.Linear(h // 2, 2)   # (cos_theta, sin_theta)
+        self.delta_head = nn.Linear(h // 2, 3)   # micro-displacement residual in mm
+        self.valid_head = nn.Linear(h // 2, 1)   # neural physical validity logit
+
+    def _pack_anchor(
+        self,
+        pos_mm: torch.Tensor,
+        normal: torch.Tensor,
+        type_logits: torch.Tensor,
+        feat: torch.Tensor,
+    ) -> torch.Tensor:
+        return torch.cat(
+            [feat, pos_mm / PHYSICAL_SCALE_MM, normal, F.softmax(type_logits, dim=-1)],
+            dim=-1,
+        )
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_anchor_pos_mm: torch.Tensor,
+        parent_anchor_normal: torch.Tensor,
+        parent_anchor_type_logits: torch.Tensor,
+        parent_anchor_feat: torch.Tensor,
+        child_anchor_pos_mm: torch.Tensor,
+        child_anchor_normal: torch.Tensor,
+        child_anchor_type_logits: torch.Tensor,
+        child_anchor_feat: torch.Tensor,
+        parent_anchor_idx: torch.Tensor | None = None,
+        child_anchor_idx: torch.Tensor | None = None,
+    ) -> ContactManifoldOutput:
+        p_raw = self._pack_anchor(
+            parent_anchor_pos_mm, parent_anchor_normal, parent_anchor_type_logits, parent_anchor_feat
+        )
+        c_raw = self._pack_anchor(
+            child_anchor_pos_mm, child_anchor_normal, child_anchor_type_logits, child_anchor_feat
+        )
+
+        ctx = self.ctx_to_pair(torch.cat([summary_token, focus_feat], dim=-1))  # [B, h]
+        p_emb = self.parent_anchor_proj(p_raw) + ctx.unsqueeze(1)  # [B, 16, h]
+        c_emb = self.child_anchor_proj(c_raw)                      # [B, 16, h]
+
+        pair_logits = torch.matmul(p_emb, c_emb.transpose(-2, -1)) / math.sqrt(self.cfg.contact_hidden_dim)
+
+        B = p_emb.shape[0]
+        if parent_anchor_idx is not None and child_anchor_idx is not None:
+            b_idx = torch.arange(B, device=p_emb.device)
+            p_sel = p_emb[b_idx, parent_anchor_idx.clamp(0, p_emb.shape[1] - 1)]
+            c_sel = c_emb[b_idx, child_anchor_idx.clamp(0, c_emb.shape[1] - 1)]
+        else:
+            # Soft-weighted expectation over the 16x16 pair distribution
+            probs = F.softmax(pair_logits.view(B, -1), dim=-1).view(B, p_emb.shape[1], c_emb.shape[1])
+            p_sel = torch.einsum("bij,bih->bh", probs, p_emb)
+            c_sel = torch.einsum("bij,bjh->bh", probs, c_emb)
+
+        m_h = self.manifold_mlp(torch.cat([p_sel, c_sel, focus_feat], dim=-1))
+        raw_cs = self.angle_head(m_h)
+        cos_sin = F.normalize(raw_cs, p=2, dim=-1, eps=1e-6)
+        delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        p_valid_logit = self.valid_head(m_h).squeeze(-1)
+        p_valid = torch.sigmoid(p_valid_logit)
+
+        return ContactManifoldOutput(
+            pair_logits=pair_logits,
+            cos_sin=cos_sin,
+            delta_mm=delta_mm,
+            p_valid_logit=p_valid_logit,
+            p_valid=p_valid,
+        )
+
+
+class MTPHead(nn.Module):
+    """Lightweight k=2 Multi-Token Prediction lookahead head (<0.8M).
+
+    Trains the backbone to plan 2 steps ahead (preventing self-blocking) and enables
+    speculative parallel drafting of 2-3 steps verified in batch by the PhysicsVerifier.
+    """
+
+    def __init__(self, cfg: ActionHeadsConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+        h = cfg.mtp_hidden_dim
+        self.k = cfg.mtp_steps
+
+        # Sequential lightweight transition cells (t -> t+1 -> t+2)
+        self.step_cells = nn.ModuleList(
+            [
+                nn.Sequential(
+                    RMSNorm(d),
+                    nn.Linear(d, h),
+                    nn.SiLU(),
+                    nn.Linear(h, d),
+                )
+                for _ in range(self.k)
+            ]
+        )
+        self.op_proj = nn.Linear(d, cfg.num_ops)
+        self.color_proj = nn.Linear(d, cfg.num_color_roles)
+        self.vocab_proj = nn.Linear(d, cfg.d_vocab)
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        e_vocab: torch.Tensor | None = None,
+    ) -> MTPOutput:
+        state = summary_token + focus_feat
+        ops: list[torch.Tensor] = []
+        colors: list[torch.Tensor] = []
+        v_queries: list[torch.Tensor] = []
+
+        for cell in self.step_cells:
+            state = state + cell(state)
+            ops.append(self.op_proj(state))
+            colors.append(self.color_proj(state))
+            v_queries.append(self.vocab_proj(state))
+
+        op_logits = torch.stack(ops, dim=1)          # [B, k, 5]
+        color_logits = torch.stack(colors, dim=1)    # [B, k, 8]
+        vocab_query = torch.stack(v_queries, dim=1)  # [B, k, 448]
+
+        vocab_logits = None
+        if e_vocab is not None and e_vocab.shape[0] > 0:
+            q_n = F.normalize(vocab_query, p=2, dim=-1)
+            v_n = F.normalize(e_vocab, p=2, dim=-1)
+            vocab_logits = torch.matmul(q_n, v_n.transpose(0, 1)) * (1.0 / self.cfg.vocab_temperature)
+
+        return MTPOutput(
+            op_logits=op_logits,
+            color_logits=color_logits,
+            vocab_query=vocab_query,
+            vocab_logits=vocab_logits,
+        )
+
+
+class CriticHead(nn.Module):
+    """3D Critic outputting [structural_stability, part_parsimony, visual_aesthetics] in (0, 1)."""
+
+    def __init__(self, cfg: ActionHeadsConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        h = cfg.critic_hidden_dim
+        self.net = nn.Sequential(
+            RMSNorm(d * 2),
+            nn.Linear(d * 2, h),
+            nn.SiLU(),
+            nn.Linear(h, h),
+            nn.SiLU(),
+            nn.Linear(h, cfg.num_critic_dims),
+        )
+
+    def forward(self, summary_token: torch.Tensor, focus_feat: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.net(torch.cat([summary_token, focus_feat], dim=-1)))
+
+
+class ActionAndCriticHeads(nn.Module):
+    """Module 4 (~3.8M): Focus/Op Pointer + Open Vocab + Arbitrary-Angle Contact + MTP + 3D Critic."""
+
+    def __init__(self, cfg: ActionHeadsConfig | None = None) -> None:
+        super().__init__()
+        self.cfg = cfg or ActionHeadsConfig()
+        self.focus_op = FocusOpHead(self.cfg)
+        self.vocab_color = VocabColorHead(self.cfg)
+        self.contact_manifold = ContactManifoldHead(self.cfg)
+        self.mtp = MTPHead(self.cfg)
+        self.critic = CriticHead(self.cfg)
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        macro_tokens: torch.Tensor,
+        local_tokens: torch.Tensor,
+        macro_mask: torch.Tensor,
+        local_mask: torch.Tensor,
+        e_vocab: torch.Tensor | None = None,
+        focus_index: torch.Tensor | None = None,
+        parent_anchors: dict[str, torch.Tensor] | None = None,
+        child_anchors: dict[str, torch.Tensor] | None = None,
+        parent_anchor_idx: torch.Tensor | None = None,
+        child_anchor_idx: torch.Tensor | None = None,
+    ) -> ActionHeadsOutput:
+        focus_logits, op_logits, focus_feat = self.focus_op(
+            summary_token,
+            macro_tokens,
+            local_tokens,
+            macro_mask,
+            local_mask,
+            focus_index=focus_index,
+        )
+        vocab_query, vocab_logits, color_logits = self.vocab_color(
+            summary_token, focus_feat, e_vocab=e_vocab
+        )
+        critic_scores = self.critic(summary_token, focus_feat)
+        mtp_out = self.mtp(summary_token, focus_feat, e_vocab=e_vocab)
+
+        contact_out = None
+        if parent_anchors is not None and child_anchors is not None:
+            contact_out = self.contact_manifold(
+                summary_token=summary_token,
+                focus_feat=focus_feat,
+                parent_anchor_pos_mm=parent_anchors["pos_mm"],
+                parent_anchor_normal=parent_anchors["normal"],
+                parent_anchor_type_logits=parent_anchors["type_logits"],
+                parent_anchor_feat=parent_anchors["feat"],
+                child_anchor_pos_mm=child_anchors["pos_mm"],
+                child_anchor_normal=child_anchors["normal"],
+                child_anchor_type_logits=child_anchors["type_logits"],
+                child_anchor_feat=child_anchors["feat"],
+                parent_anchor_idx=parent_anchor_idx,
+                child_anchor_idx=child_anchor_idx,
+            )
+
+        return ActionHeadsOutput(
+            focus_logits=focus_logits,
+            op_logits=op_logits,
+            vocab_query=vocab_query,
+            vocab_logits=vocab_logits,
+            color_logits=color_logits,
+            critic_scores=critic_scores,
+            mtp=mtp_out,
+            contact=contact_out,
+        )

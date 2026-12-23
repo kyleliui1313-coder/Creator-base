@@ -17,6 +17,70 @@
 ## 文档导航
 
 - 完整架构设计规格书：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 默认 ~40M 架构配置：[configs/creator2_40m.yaml](configs/creator2_40m.yaml)
+
+---
+
+## 目录结构
+
+```text
+Creator-base/
+├── configs/
+│   └── creator2_40m.yaml             # Creator 2 (~38.4M–39.8M) 标准参数配置
+├── creator_base/
+│   ├── config.py                     # 全模块配置 Dataclasses 与物理常量 (50 mm / 0.05 mm)
+│   ├── geometry/
+│   │   ├── mesh_io.py                # 任意 .glb/.fbx/.stl/.dat 读取 + 70/30 棱边加权 512 点采样
+│   │   └── kinematics.py             # 3D 刚体运动学 + 任意 360° 接触流形位姿解算
+│   ├── vocab/
+│   │   └── dynamic_vocab.py          # 动态词表 E_vocab[V_dyn, 448] + 3D BPE 递归子组件折叠
+│   ├── context/
+│   │   └── multiscale_window.py      # 恒定 O(1) 多尺度视野 (≤256 局部件 + 64 宏观块 + 24D 3D 相对特征)
+│   ├── models/
+│   │   ├── layers.py                 # RMSNorm / SwiGLU / QK-Norm Attention (纯标准 ONNX 算子)
+│   │   ├── mesh2token.py             # 模块 1: Mesh2Token (~4.2M) + Stage 0 Occupancy/接触辅助头
+│   │   ├── vision_stem.py            # 模块 2: 640×640 ConvNeXt-Pico + Pose-Free 可变形高清凝视
+│   │   ├── backbone.py               # 模块 3: 物理 8 层循环深度主干 (Prelude 2L + Core 4L×R + Coda 2L)
+│   │   ├── action_heads.py           # 模块 4: Focus/Edit + 动态词表检索 + 任意角流形 + MTP(k=2) + 3D Critic
+│   │   └── creator2.py               # 统一顶层 Creator2Model 封装与参数审计
+│   ├── verifier/
+│   │   └── physics_verifier.py       # 外部 0.05 mm 通用 3D OBB/SAT 安全网、连通稳固检测与 RLVR 奖励
+│   ├── ir/
+│   │   └── action_ir.py              # 硬件无关 Assembly Action IR 与异步生产者-消费者队列
+│   ├── train/
+│   │   ├── muon.py                   # Muon (Newton-Schulz 正交动量) + AdamW 混合优化器
+│   │   ├── losses.py                 # Stage 0 / Stage 1-2 (含 MTP 与 2D-3D 对齐) / Stage 3 GRPO 损失
+│   │   └── stages.py                 # 四阶段渐进训练器 (含 QAT 伪量化与 3GB 副卡异步质检接口)
+│   ├── inference/
+│   │   └── engine.py                 # System 1 (快拼) → System 2 (Critic 慢思考打磨) 装配推理引擎
+│   ├── export/
+│   │   └── onnx_export.py            # 4 包分拆 ONNX 导出 + INT8 动态量化 (ToyCreator 离线部署)
+│   └── cli.py                        # 统一命令行入口 (audit / smoke-stage0 / demo-assemble / export-onnx)
+├── docs/
+│   └── ARCHITECTURE.md
+└── tests/                            # 架构预算、多尺度视野、0.05mm Verifier、四阶段训练与 ONNX 推理测试
+```
+
+## 快速开始
+
+```bash
+pip install -e ".[dev]"
+
+# 1. 审计四大模块精确参数量（严格落在 40M 预算内）
+python -m creator_base.cli audit --config configs/creator2_40m.yaml
+
+# 2. 运行 Stage 0 Mesh2Token 合成砖块烟雾训练
+python -m creator_base.cli smoke-stage0 --steps 3
+
+# 3. 运行端到端 0.05 mm 物理校验装配演示并导出 Assembly Action IR
+python -m creator_base.cli demo-assemble --steps 6 --out-jsonl runs/demo_actions.jsonl
+
+# 4. 导出 ToyCreator 端侧 4 包 ONNX（加 --int8 可生成 INT8 量化包）
+python -m creator_base.cli export-onnx --out-dir runs/onnx --int8
+
+# 5. 运行全量单元测试
+pytest -v
+```
 
 ---
 

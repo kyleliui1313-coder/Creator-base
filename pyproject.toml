@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "creator-base"
+version = "0.2.0"
+description = "Creator 2 Foundation (~39.8M): Native 640x640 multimodal, open-3D-vocab, arbitrary-angle general 3D assembly decision foundation model."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+geometry = [
+    "trimesh>=4.0.0",
+    "scipy>=1.11.0",
+]
+vision = [
+    "timm>=1.0.0",
+    "pillow>=10.0.0",
+]
+export = [
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "trimesh>=4.0.0",
+    "scipy>=1.11.0",
+    "onnx>=1.16.0",
+    "onnxruntime>=1.18.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["creator_base*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

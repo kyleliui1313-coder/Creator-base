@@ -1,0 +1,164 @@
+"""3D rigid-body kinematics and contact-manifold pose synthesis (arbitrary 360-deg angles)."""
+
+from __future__ import annotations
+
+import math
+from typing import Tuple
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+def normalize_quat_np(q: np.ndarray) -> np.ndarray:
+    """Normalize xyzw quaternion(s) with canonical positive w sign."""
+    q = np.asarray(q, dtype=np.float32)
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    q = q / np.where(norm > 1e-8, norm, 1.0)
+    sign = np.where(q[..., 3:4] < 0.0, -1.0, 1.0)
+    return (q * sign).astype(np.float32)
+
+
+def quat_to_rotmat_np(q: np.ndarray) -> np.ndarray:
+    """Convert xyzw quaternion [..., 4] to 3x3 rotation matrix [..., 3, 3]."""
+    q = normalize_quat_np(q)
+    x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+
+    r00 = 1.0 - 2.0 * (yy + zz)
+    r01 = 2.0 * (xy - wz)
+    r02 = 2.0 * (xz + wy)
+    r10 = 2.0 * (xy + wz)
+    r11 = 1.0 - 2.0 * (xx + zz)
+    r12 = 2.0 * (yz - wx)
+    r20 = 2.0 * (xz - wy)
+    r21 = 2.0 * (yz + wx)
+    r22 = 1.0 - 2.0 * (xx + yy)
+
+    row0 = np.stack([r00, r01, r02], axis=-1)
+    row1 = np.stack([r10, r11, r12], axis=-1)
+    row2 = np.stack([r20, r21, r22], axis=-1)
+    return np.stack([row0, row1, row2], axis=-2).astype(np.float32)
+
+
+def rotmat_to_quat_np(R: np.ndarray) -> np.ndarray:
+    """Convert single 3x3 rotation matrix to unit xyzw quaternion."""
+    R = np.asarray(R, dtype=np.float64)
+    trace = R[0, 0] + R[1, 1] + R[2, 2]
+    if trace > 0.0:
+        s = 0.5 / math.sqrt(trace + 1.0)
+        w = 0.25 / s
+        x = (R[2, 1] - R[1, 2]) * s
+        y = (R[0, 2] - R[2, 0]) * s
+        z = (R[1, 0] - R[0, 1]) * s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = 2.0 * math.sqrt(max(1.0 + R[0, 0] - R[1, 1] - R[2, 2], 1e-12))
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = 2.0 * math.sqrt(max(1.0 + R[1, 1] - R[0, 0] - R[2, 2], 1e-12))
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = 2.0 * math.sqrt(max(1.0 + R[2, 2] - R[0, 0] - R[1, 1], 1e-12))
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    return normalize_quat_np(np.array([x, y, z, w], dtype=np.float32))
+
+
+def quat_to_rotmat_torch(q: torch.Tensor) -> torch.Tensor:
+    """Convert xyzw quaternion tensor [..., 4] to rotation matrix [..., 3, 3]."""
+    q = F.normalize(q, p=2, dim=-1)
+    x, y, z, w = q.unbind(dim=-1)
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+
+    row0 = torch.stack([1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)], dim=-1)
+    row1 = torch.stack([2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)], dim=-1)
+    row2 = torch.stack([2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)], dim=-1)
+    return torch.stack([row0, row1, row2], dim=-2)
+
+
+def rotmat_to_6d_torch(R: torch.Tensor) -> torch.Tensor:
+    """Extract continuous 6D rotation representation (first two columns) from [..., 3, 3]."""
+    return torch.cat([R[..., :, 0], R[..., :, 1]], dim=-1)
+
+
+def _orthonormal_frame_from_normal(normal: np.ndarray) -> np.ndarray:
+    """Build deterministic right-handed 3x3 basis [t1, t2, n] given unit normal n."""
+    n = np.asarray(normal, dtype=np.float64)
+    n_len = np.linalg.norm(n)
+    n = n / n_len if n_len > 1e-8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(n[0]) < 0.9 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    t1 = np.cross(ref, n)
+    t1 /= max(np.linalg.norm(t1), 1e-8)
+    t2 = np.cross(n, t1)
+    return np.stack([t1, t2, n], axis=1)  # columns are basis vectors
+
+
+def contact_manifold_to_world_pose(
+    parent_pos_mm: np.ndarray,
+    parent_quat_xyzw: np.ndarray,
+    parent_anchor_pos_mm: np.ndarray,
+    parent_anchor_normal: np.ndarray,
+    child_anchor_pos_mm: np.ndarray,
+    child_anchor_normal: np.ndarray,
+    cos_theta: float,
+    sin_theta: float,
+    delta_mm: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert a contact-manifold action into an exact 6-DoF world pose.
+
+    Aligns child anchor normal (-n_child) onto parent anchor normal (+n_parent),
+    applies continuous in-plane spin angle (cos_theta, sin_theta) around the
+    contact normal (arbitrary 360 deg), and applies micro-displacement residual
+    delta_mm in the parent anchor local frame.
+
+    Returns:
+        child_pos_mm: [3] world position in mm
+        child_quat_xyzw: [4] world unit quaternion (xyzw)
+        approach_vec: [3] world approach unit vector (along -world_parent_normal)
+    """
+    R_parent = quat_to_rotmat_np(parent_quat_xyzw).astype(np.float64)
+    p_parent = np.asarray(parent_pos_mm, dtype=np.float64)
+
+    # Parent anchor frame in world coordinates (column 2 is +n_parent_world)
+    n_p_world = R_parent @ np.asarray(parent_anchor_normal, dtype=np.float64)
+    F_p_world = _orthonormal_frame_from_normal(n_p_world)
+
+    # Child anchor frame in child local coordinates (column 2 is -n_child_local so normals oppose)
+    F_c_local = _orthonormal_frame_from_normal(-np.asarray(child_anchor_normal, dtype=np.float64))
+
+    # Normalize (cos_theta, sin_theta) to unit circle S^1
+    norm_cs = math.hypot(float(cos_theta), float(sin_theta))
+    c = float(cos_theta) / norm_cs if norm_cs > 1e-8 else 1.0
+    s = float(sin_theta) / norm_cs if norm_cs > 1e-8 else 0.0
+    R_spin = np.array(
+        [
+            [c, -s, 0.0],
+            [s, c, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+    # World rotation of child: maps child anchor frame onto spun parent anchor frame
+    R_child = F_p_world @ R_spin @ F_c_local.T
+
+    # Anchor contact coincidence + micro-displacement delta in parent anchor frame
+    anchor_p_world = p_parent + R_parent @ np.asarray(parent_anchor_pos_mm, dtype=np.float64)
+    delta_world = F_p_world @ np.asarray(delta_mm, dtype=np.float64)
+    child_pos_mm = anchor_p_world + delta_world - R_child @ np.asarray(child_anchor_pos_mm, dtype=np.float64)
+
+    child_quat_xyzw = rotmat_to_quat_np(R_child)
+    approach_vec = (-F_p_world[:, 2]).astype(np.float32)
+    return child_pos_mm.astype(np.float32), child_quat_xyzw, approach_vec

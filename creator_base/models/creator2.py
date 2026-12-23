@@ -1,0 +1,179 @@
+"""Top-level Creator 2 (~39.8M) unified multimodal 3D assembly foundation model."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+
+from creator_base.config import Creator2Config
+from creator_base.models.action_heads import ActionAndCriticHeads, ActionHeadsOutput
+from creator_base.models.backbone import BackboneOutput, RecurrentUnifiedBackbone
+from creator_base.models.mesh2token import Mesh2Token, Mesh2TokenStage0AuxHeads
+from creator_base.models.vision_stem import (
+    CachedVisionPyramid,
+    Projection2D3DAuxHead,
+    VisionStem,
+)
+
+
+@dataclass
+class Creator2StepOutput:
+    """Full decision step output from Creator2Model."""
+
+    backbone: BackboneOutput
+    actions: ActionHeadsOutput
+    proj_2d_uv: torch.Tensor | None = None
+    proj_2d_vis_logit: torch.Tensor | None = None
+
+
+class Creator2Model(nn.Module):
+    """Creator 2 (~39.8M) complete foundation model combining all 4 modules.
+
+    Modules:
+      1. mesh2token (~4.2M): Open 3D part & folded-subassembly encoder -> E_vocab + 16 anchors
+      2. vision_stem (~10.0M): Native 640x640 ConvNeXt-Pico + Pose-Free Deformable Foveation
+      3. backbone (~21.8M): Physical 8L (Prelude 2L + Core 4LxR + Coda 2L) + 64 macro + 3D bias
+      4. heads (~3.8M): Focus/Op + Open Vocab/Color + Arbitrary-Angle Contact + MTP + 3D Critic
+
+    Training-only auxiliary heads (Occupancy/Contact for Stage 0, 2D-3D Projection for Stage 2)
+    are kept separate and excluded from inference & ONNX export.
+    """
+
+    def __init__(self, cfg: Creator2Config | None = None, include_aux_heads: bool = False) -> None:
+        super().__init__()
+        self.cfg = cfg or Creator2Config()
+        self.mesh2token = Mesh2Token(self.cfg.mesh2token)
+        self.vision_stem = VisionStem(self.cfg.vision)
+        self.backbone = RecurrentUnifiedBackbone(self.cfg.backbone)
+        self.heads = ActionAndCriticHeads(self.cfg.heads)
+
+        self.stage0_aux: Mesh2TokenStage0AuxHeads | None = (
+            Mesh2TokenStage0AuxHeads(self.cfg.mesh2token) if include_aux_heads else None
+        )
+        self.proj_2d3d_aux: Projection2D3DAuxHead | None = (
+            Projection2D3DAuxHead(self.cfg.backbone.d_model) if include_aux_heads else None
+        )
+
+    def parameter_summary(self) -> dict[str, int]:
+        """Return exact inference parameter counts per module (excluding training-only aux heads)."""
+        counts = {
+            "mesh2token": sum(p.numel() for p in self.mesh2token.parameters()),
+            "vision_stem": sum(p.numel() for p in self.vision_stem.parameters()),
+            "backbone": sum(p.numel() for p in self.backbone.parameters()),
+            "heads": sum(p.numel() for p in self.heads.parameters()),
+            "mtp_subhead": sum(p.numel() for p in self.heads.mtp.parameters()),
+        }
+        counts["total_inference"] = (
+            counts["mesh2token"]
+            + counts["vision_stem"]
+            + counts["backbone"]
+            + counts["heads"]
+        )
+        return counts
+
+    def forward_step(
+        self,
+        macro_e_part: torch.Tensor,
+        macro_meta: torch.Tensor,
+        macro_mask: torch.Tensor,
+        local_e_part: torch.Tensor,
+        local_meta: torch.Tensor,
+        local_pos_mm: torch.Tensor,
+        local_quat_xyzw: torch.Tensor,
+        local_mask: torch.Tensor,
+        local_contact_types: torch.Tensor | None = None,
+        e_vocab: torch.Tensor | None = None,
+        images: torch.Tensor | None = None,
+        cached_pyramid: CachedVisionPyramid | None = None,
+        current_render_pyramid: CachedVisionPyramid | None = None,
+        camera_params: torch.Tensor | None = None,
+        anchor_uv: torch.Tensor | None = None,
+        focus_query: torch.Tensor | None = None,
+        mode_id: torch.Tensor | None = None,
+        style_latent: torch.Tensor | None = None,
+        num_loops: int | None = None,
+        focus_index: torch.Tensor | None = None,
+        parent_anchors: dict[str, torch.Tensor] | None = None,
+        child_anchors: dict[str, torch.Tensor] | None = None,
+        parent_anchor_idx: torch.Tensor | None = None,
+        child_anchor_idx: torch.Tensor | None = None,
+        gradient_checkpointing: bool = False,
+    ) -> Creator2StepOutput:
+        B = local_e_part.shape[0]
+        device = local_e_part.device
+        if focus_query is None:
+            # Derive initial focus query from mean of valid local parts
+            mask_f = local_mask.to(local_e_part.dtype).unsqueeze(-1)
+            denom = mask_f.sum(dim=1).clamp_min(1.0)
+            focus_query = (local_e_part * mask_f).sum(dim=1) / denom
+
+        if cached_pyramid is not None and current_render_pyramid is not None:
+            vision_tokens = self.vision_stem.forward_dual_stream(
+                target_pyramid=cached_pyramid,
+                current_pyramid=current_render_pyramid,
+                focus_query=focus_query,
+                target_cam=camera_params,
+                anchor_uv=anchor_uv,
+            )
+        elif cached_pyramid is not None:
+            vision_tokens, _ = self.vision_stem.forward_from_pyramid(
+                cached_pyramid,
+                focus_query=focus_query,
+                camera_params=camera_params,
+                anchor_uv=anchor_uv,
+            )
+        elif images is not None:
+            vision_tokens = self.vision_stem(
+                images=images,
+                focus_query=focus_query,
+                camera_params=camera_params,
+                anchor_uv=anchor_uv,
+                style_latent=style_latent,
+            )
+        else:
+            vision_tokens = self.vision_stem.forward_no_image(B, device, style_latent=style_latent)
+
+        bb_out = self.backbone(
+            vision_tokens=vision_tokens,
+            macro_e_part=macro_e_part,
+            macro_meta=macro_meta,
+            macro_mask=macro_mask,
+            local_e_part=local_e_part,
+            local_meta=local_meta,
+            local_pos_mm=local_pos_mm,
+            local_quat_xyzw=local_quat_xyzw,
+            local_mask=local_mask,
+            local_contact_types=local_contact_types,
+            mode_id=mode_id,
+            style_latent=style_latent,
+            num_loops=num_loops,
+            gradient_checkpointing=gradient_checkpointing,
+        )
+
+        act_out = self.heads(
+            summary_token=bb_out.summary_token,
+            macro_tokens=bb_out.macro_tokens,
+            local_tokens=bb_out.local_tokens,
+            macro_mask=macro_mask,
+            local_mask=local_mask,
+            e_vocab=e_vocab,
+            focus_index=focus_index,
+            parent_anchors=parent_anchors,
+            child_anchors=child_anchors,
+            parent_anchor_idx=parent_anchor_idx,
+            child_anchor_idx=child_anchor_idx,
+        )
+
+        proj_uv = None
+        proj_vis = None
+        if self.proj_2d3d_aux is not None:
+            proj_uv, proj_vis = self.proj_2d3d_aux(bb_out.local_tokens)
+
+        return Creator2StepOutput(
+            backbone=bb_out,
+            actions=act_out,
+            proj_2d_uv=proj_uv,
+            proj_2d_vis_logit=proj_vis,
+        )
