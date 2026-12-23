@@ -105,6 +105,19 @@ def _orthonormal_frame_from_normal(normal: np.ndarray) -> np.ndarray:
     return np.stack([t1, t2, n], axis=1)  # columns are basis vectors
 
 
+def mirror_rotation_matrix_np(R: np.ndarray, axis: int) -> np.ndarray:
+    """Mirror a 3x3 rotation matrix across coordinate plane `axis` (M R M, det=+1)."""
+    M = np.eye(3, dtype=np.float64)
+    M[axis, axis] = -1.0
+    return (M @ np.asarray(R, dtype=np.float64) @ M).astype(np.float32)
+
+
+def mirror_quat_np(q: np.ndarray, axis: int) -> np.ndarray:
+    """Mirror an xyzw quaternion across coordinate plane `axis` (preserves proper SO(3))."""
+    R = quat_to_rotmat_np(q)
+    return rotmat_to_quat_np(mirror_rotation_matrix_np(R, axis))
+
+
 def contact_manifold_to_world_pose(
     parent_pos_mm: np.ndarray,
     parent_quat_xyzw: np.ndarray,
@@ -118,10 +131,13 @@ def contact_manifold_to_world_pose(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Convert a contact-manifold action into an exact 6-DoF world pose.
 
-    Aligns child anchor normal (-n_child) onto parent anchor normal (+n_parent),
-    applies continuous in-plane spin angle (cos_theta, sin_theta) around the
-    contact normal (arbitrary 360 deg), and applies micro-displacement residual
-    delta_mm in the parent anchor local frame.
+    SE(3) rigid-motion invariant formulation:
+      - Parent anchor frame F_p_local is built in parent local coordinates and
+        rotated to world via F_p_world = R_parent @ F_p_local (no world-axis
+        discontinuity when the parent rotates).
+      - Child anchor frame F_c_local opposes the parent normal (-n_child -> +n_parent).
+      - Continuous in-plane spin (cos_theta, sin_theta) and micro-displacement
+        delta_mm are applied in F_p_world (parent anchor's local frame).
 
     Returns:
         child_pos_mm: [3] world position in mm
@@ -131,9 +147,9 @@ def contact_manifold_to_world_pose(
     R_parent = quat_to_rotmat_np(parent_quat_xyzw).astype(np.float64)
     p_parent = np.asarray(parent_pos_mm, dtype=np.float64)
 
-    # Parent anchor frame in world coordinates (column 2 is +n_parent_world)
-    n_p_world = R_parent @ np.asarray(parent_anchor_normal, dtype=np.float64)
-    F_p_world = _orthonormal_frame_from_normal(n_p_world)
+    # Parent anchor frame built in parent LOCAL coordinates, then rotated to world (SE(3) invariant)
+    F_p_local = _orthonormal_frame_from_normal(np.asarray(parent_anchor_normal, dtype=np.float64))
+    F_p_world = R_parent @ F_p_local
 
     # Child anchor frame in child local coordinates (column 2 is -n_child_local so normals oppose)
     F_c_local = _orthonormal_frame_from_normal(-np.asarray(child_anchor_normal, dtype=np.float64))

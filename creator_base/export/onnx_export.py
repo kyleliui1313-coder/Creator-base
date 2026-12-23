@@ -1,10 +1,16 @@
-"""4-Package Split ONNX Export & INT8 Quantization for ToyCreator Offline Deployment.
+"""Composable Split ONNX Export & INT8 Quantization for ToyCreator Offline Deployment.
 
-Exports the exact 4 ONNX artifacts defined in docs/ARCHITECTURE.md (~38-42 MB INT8 total):
-  1. part_encoder.onnx           (~4.5 MB INT8): Mesh2Token (Stage 0 aux heads stripped)
-  2. vision_encoder.onnx         (~10.5 MB INT8): ConvNeXt-Pico pyramid (2D-3D aux stripped)
-  3. assembly_prelude_coda.onnx  (Prelude + Coda + Action/Critic heads)
-  4. assembly_core.onnx          (4-layer weight-shared Recurrent Core for R=1..4 loops)
+Exports the complete end-to-end executable ONNX pipeline (training aux heads stripped):
+  1. part_encoder.onnx         : Mesh2Token (512 pts -> e_part[448] + 16 contact anchors)
+  2. vision_encoder.onnx       : ConvNeXt-Pico pyramid (640x640 -> 40x40 + 20x20 + global[100])
+  3. vision_foveation.onnx     : Pose-Free Deformable Foveation (cached pyramid + focus -> 136 tokens)
+  4. assembly_prelude.onnx     : Sequence assembly + shared 3D pairwise bias + Prelude (2L) -> h_anchor
+  5. assembly_core.onnx        : 4-layer weight-shared Recurrent Core (runnable R=1..4 times on h)
+  6. assembly_coda_heads.onnx  : Coda (2L) + Focus/Op + VocabQuery + Color + Critic + MTP (consumes h_next)
+  7. contact_head.onnx         : Arbitrary-angle ContactManifoldHead (16x16 pair + cos/sin + delta + p_valid)
+
+Execution flow (100% numerically equivalent to Creator2Model.forward_step(..., num_loops=R)):
+  vision_encoder -> vision_foveation -> assembly_prelude -> (assembly_core x R) -> assembly_coda_heads -> contact_head
 """
 
 from __future__ import annotations
@@ -45,6 +51,79 @@ class _VisionEncoderWrapper(nn.Module):
         return pyr.feat_40x40.squeeze(1), pyr.feat_20x20.squeeze(1), pyr.global_tokens
 
 
+class _VisionFoveationWrapper(nn.Module):
+    """Per-step high-resolution foveation over cached 40x40 pyramid -> constant 136 visual tokens."""
+
+    def __init__(self, model: Creator2Model) -> None:
+        super().__init__()
+        self.vision = model.vision_stem
+
+    def forward(
+        self,
+        feat_40x40: torch.Tensor,
+        global_tokens: torch.Tensor,
+        focus_query: torch.Tensor,
+        camera_params: torch.Tensor,
+        anchor_uv: torch.Tensor,
+    ):
+        f40_v = feat_40x40.unsqueeze(1)  # [B, 1, d, 40, 40]
+        cam_v = camera_params.unsqueeze(1)  # [B, 1, 16]
+        fovea_tokens, uv = self.vision.foveation(
+            f40_v,
+            focus_query=focus_query,
+            camera_params=cam_v,
+            anchor_uv=anchor_uv,
+            num_tokens=self.vision.cfg.num_fovea_tokens,
+        )
+        vis_tokens = self.vision.out_norm(torch.cat([global_tokens, fovea_tokens], dim=1))
+        return vis_tokens, uv
+
+
+class _AssemblyPreludeWrapper(nn.Module):
+    """Prelude (2L) + sequence construction + shared 3D pairwise bias (feeds assembly_core.onnx)."""
+
+    def __init__(self, model: Creator2Model) -> None:
+        super().__init__()
+        self.backbone = model.backbone
+
+    def forward(
+        self,
+        vision_tokens: torch.Tensor,
+        macro_e_part: torch.Tensor,
+        macro_meta: torch.Tensor,
+        macro_mask: torch.Tensor,
+        local_e_part: torch.Tensor,
+        local_meta: torch.Tensor,
+        local_pos_mm: torch.Tensor,
+        local_quat_xyzw: torch.Tensor,
+        local_mask: torch.Tensor,
+        local_contact_types: torch.Tensor,
+        mode_id: torch.Tensor,
+    ):
+        n_vis = vision_tokens.shape[1]
+        n_mode = self.backbone.cfg.num_mode_style_tokens
+        n_macro = macro_e_part.shape[1]
+        n_local = local_e_part.shape[1]
+        local_offset = n_vis + n_mode + n_macro
+
+        seq, full_mask = self.backbone.assemble_input_sequence(
+            vision_tokens=vision_tokens,
+            macro_e_part=macro_e_part,
+            macro_meta=macro_meta,
+            macro_mask=macro_mask,
+            local_e_part=local_e_part,
+            local_meta=local_meta,
+            local_mask=local_mask,
+            mode_id=mode_id,
+        )
+        pw_feat = compute_pairwise_3d_features(
+            local_pos_mm, local_quat_xyzw, contact_types=local_contact_types
+        )
+        base_local_bias = self.backbone.pairwise_bias.compute_base_bias(pw_feat)
+        h_anchor = self.backbone.forward_prelude(seq, full_mask, base_local_bias, local_offset, n_local)
+        return h_anchor, full_mask, base_local_bias
+
+
 class _AssemblyCoreWrapper(nn.Module):
     """Single recurrence pass (4 weight-shared layers) executed R=1..4 times on device."""
 
@@ -63,9 +142,9 @@ class _AssemblyCoreWrapper(nn.Module):
         total_len = h.shape[1]
         local_len = base_local_bias.shape[-1]
         local_offset = total_len - local_len
-        # Differentiable index gather on loop_step_emb (ONNX-friendly scalar tensor)
         step_emb = self.backbone.loop_step_emb[loop_idx.clamp(0, self.backbone.cfg.max_recurrence - 1)]
-        h = h + self.backbone.anchor_gate * h_anchor + step_emb
+        gate = torch.sigmoid(self.backbone.anchor_gate)
+        h = (1.0 - gate) * h + gate * h_anchor + step_emb
         offset = self.backbone.cfg.prelude_layers
         for i, block in enumerate(self.backbone.core):
             bias = self.backbone._build_full_attn_bias(
@@ -75,51 +154,32 @@ class _AssemblyCoreWrapper(nn.Module):
         return h
 
 
-class _AssemblyPreludeCodaWrapper(nn.Module):
-    """Combined Prelude + Coda + Decision/Critic heads (pair with R passes of assembly_core.onnx)."""
+class _AssemblyCodaHeadsWrapper(nn.Module):
+    """Coda (2L) + Focus/Op + VocabQuery + Color + Critic + MTP consuming h from assembly_core.onnx."""
 
-    def __init__(self, model: Creator2Model, default_loops: int = 1) -> None:
+    def __init__(self, model: Creator2Model) -> None:
         super().__init__()
         self.backbone = model.backbone
         self.heads = model.heads
-        self.default_loops = default_loops
 
     def forward(
         self,
-        vision_tokens: torch.Tensor,
-        macro_e_part: torch.Tensor,
-        macro_meta: torch.Tensor,
+        h: torch.Tensor,
+        full_mask: torch.Tensor,
+        base_local_bias: torch.Tensor,
         macro_mask: torch.Tensor,
-        local_e_part: torch.Tensor,
-        local_meta: torch.Tensor,
-        local_pos_mm: torch.Tensor,
-        local_quat_xyzw: torch.Tensor,
         local_mask: torch.Tensor,
     ):
-        n_vis = vision_tokens.shape[1]
+        n_vis = self.backbone.cfg.num_vision_tokens
         n_mode = self.backbone.cfg.num_mode_style_tokens
-        n_macro = macro_e_part.shape[1]
-        n_local = local_e_part.shape[1]
+        n_macro = macro_mask.shape[1]
+        n_local = local_mask.shape[1]
         local_offset = n_vis + n_mode + n_macro
 
-        seq, full_mask = self.backbone.assemble_input_sequence(
-            vision_tokens=vision_tokens,
-            macro_e_part=macro_e_part,
-            macro_meta=macro_meta,
-            macro_mask=macro_mask,
-            local_e_part=local_e_part,
-            local_meta=local_meta,
-            local_mask=local_mask,
-        )
-        pw_feat = compute_pairwise_3d_features(local_pos_mm, local_quat_xyzw)
-        base_local_bias = self.backbone.pairwise_bias.compute_base_bias(pw_feat)
-
-        h_anchor = self.backbone.forward_prelude(seq, full_mask, base_local_bias, local_offset, n_local)
-        h = self.backbone.forward_coda(h_anchor, full_mask, base_local_bias, local_offset, n_local)
-
-        mode_out = h[:, n_vis : n_vis + n_mode]
-        macro_out = h[:, n_vis + n_mode : local_offset]
-        local_out = h[:, local_offset : local_offset + n_local]
+        h_out = self.backbone.forward_coda(h, full_mask, base_local_bias, local_offset, n_local)
+        mode_out = h_out[:, n_vis : n_vis + n_mode]
+        macro_out = h_out[:, n_vis + n_mode : local_offset]
+        local_out = h_out[:, local_offset : local_offset + n_local]
         summary = mode_out.mean(dim=1)
 
         act = self.heads(
@@ -130,25 +190,85 @@ class _AssemblyPreludeCodaWrapper(nn.Module):
             local_mask=local_mask,
         )
         return (
-            h_anchor,
-            full_mask,
-            base_local_bias,
             act.focus_logits,
             act.op_logits,
             act.vocab_query,
             act.color_logits,
             act.critic_scores,
+            act.mtp.op_logits,
+            act.mtp.color_logits,
+            act.mtp.vocab_query,
+            summary,
+            local_out,
         )
+
+
+class _ContactManifoldHeadWrapper(nn.Module):
+    """Arbitrary-angle ContactManifoldHead (conditioned on selected parent/child anchor pair)."""
+
+    def __init__(self, model: Creator2Model) -> None:
+        super().__init__()
+        self.contact = model.heads.contact_manifold
+
+    def forward(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_anchor_pos_mm: torch.Tensor,
+        parent_anchor_normal: torch.Tensor,
+        parent_anchor_type_logits: torch.Tensor,
+        parent_anchor_feat: torch.Tensor,
+        child_anchor_pos_mm: torch.Tensor,
+        child_anchor_normal: torch.Tensor,
+        child_anchor_type_logits: torch.Tensor,
+        child_anchor_feat: torch.Tensor,
+        parent_anchor_idx: torch.Tensor,
+        child_anchor_idx: torch.Tensor,
+    ):
+        out = self.contact(
+            summary_token=summary_token,
+            focus_feat=focus_feat,
+            parent_anchor_pos_mm=parent_anchor_pos_mm,
+            parent_anchor_normal=parent_anchor_normal,
+            parent_anchor_type_logits=parent_anchor_type_logits,
+            parent_anchor_feat=parent_anchor_feat,
+            child_anchor_pos_mm=child_anchor_pos_mm,
+            child_anchor_normal=child_anchor_normal,
+            child_anchor_type_logits=child_anchor_type_logits,
+            child_anchor_feat=child_anchor_feat,
+            parent_anchor_idx=parent_anchor_idx,
+            child_anchor_idx=child_anchor_idx,
+        )
+        return out.pair_logits, out.cos_sin, out.delta_mm, out.p_valid
 
 
 @dataclass
 class ExportedONNXBundle:
-    """Paths to the 4 split ONNX artifacts."""
+    """Paths to the composable end-to-end Creator 2 ONNX artifacts."""
 
     part_encoder: Path
     vision_encoder: Path
-    assembly_prelude_coda: Path
+    vision_foveation: Path
+    assembly_prelude: Path
     assembly_core: Path
+    assembly_coda_heads: Path
+    contact_head: Path
+
+    @property
+    def assembly_prelude_coda(self) -> Path:
+        """Backward-compatible alias pointing to assembly_coda_heads."""
+        return self.assembly_coda_heads
+
+    def all_paths(self) -> tuple[Path, ...]:
+        return (
+            self.part_encoder,
+            self.vision_encoder,
+            self.vision_foveation,
+            self.assembly_prelude,
+            self.assembly_core,
+            self.assembly_coda_heads,
+            self.contact_head,
+        )
 
 
 def _export_single(
@@ -157,7 +277,8 @@ def _export_single(
     path: Path,
     input_names: list[str],
     output_names: list[str],
-    opset_version: int = 18,
+    dynamic_axes: dict[str, dict[int, str]] | None = None,
+    opset_version: int = 17,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
@@ -166,6 +287,7 @@ def _export_single(
         str(path),
         input_names=input_names,
         output_names=output_names,
+        dynamic_axes=dynamic_axes,
         opset_version=opset_version,
         do_constant_folding=True,
         dynamo=False,
@@ -180,7 +302,7 @@ def export_creator2_onnx_bundle(
     local_parts_export_len: int = 32,
     opset_version: int = 17,
 ) -> ExportedONNXBundle:
-    """Export all 4 clean ONNX subgraphs (pure standard ops, training aux heads excluded)."""
+    """Export all composable ONNX subgraphs (pure standard ops, training aux heads excluded)."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model_cpu = model.eval().to("cpu")
@@ -196,6 +318,15 @@ def export_creator2_onnx_bundle(
         out_dir / "part_encoder.onnx",
         input_names=["points", "global_feat"],
         output_names=["e_part", "anchor_pos_mm", "anchor_normal", "anchor_type_logits", "anchor_feat"],
+        dynamic_axes={
+            "points": {0: "B"},
+            "global_feat": {0: "B"},
+            "e_part": {0: "B"},
+            "anchor_pos_mm": {0: "B"},
+            "anchor_normal": {0: "B"},
+            "anchor_type_logits": {0: "B"},
+            "anchor_feat": {0: "B"},
+        },
         opset_version=opset_version,
     )
 
@@ -208,16 +339,49 @@ def export_creator2_onnx_bundle(
         out_dir / "vision_encoder.onnx",
         input_names=["image_640"],
         output_names=["feat_40x40", "feat_20x20", "global_tokens"],
+        dynamic_axes={
+            "image_640": {0: "B"},
+            "feat_40x40": {0: "B"},
+            "feat_20x20": {0: "B"},
+            "global_tokens": {0: "B"},
+        },
         opset_version=opset_version,
     )
 
-    # 3. assembly_prelude_coda.onnx
+    # 3. vision_foveation.onnx
+    d = cfg.backbone.d_model
+    fov_wrap = _VisionFoveationWrapper(model_cpu).eval()
+    f40_in = torch.randn(1, d, 40, 40)
+    g_toks_in = torch.randn(1, cfg.vision.num_global_tokens, d)
+    fq_in = torch.randn(1, d)
+    cam_in = torch.randn(1, cfg.vision.camera_param_dim)
+    anc_uv_in = torch.zeros(1, 2)
+    fov_path = _export_single(
+        fov_wrap,
+        (f40_in, g_toks_in, fq_in, cam_in, anc_uv_in),
+        out_dir / "vision_foveation.onnx",
+        input_names=["feat_40x40", "global_tokens", "focus_query", "camera_params", "anchor_uv"],
+        output_names=["vision_tokens", "sample_uv"],
+        dynamic_axes={
+            "feat_40x40": {0: "B"},
+            "global_tokens": {0: "B"},
+            "focus_query": {0: "B"},
+            "camera_params": {0: "B"},
+            "anchor_uv": {0: "B"},
+            "vision_tokens": {0: "B"},
+            "sample_uv": {0: "B"},
+        },
+        opset_version=opset_version,
+    )
+
+    # 4. assembly_prelude.onnx
     L = local_parts_export_len
     n_vis = cfg.backbone.num_vision_tokens
     n_macro = cfg.backbone.num_global_blocks
-    d = cfg.backbone.d_model
+    n_mode = cfg.backbone.num_mode_style_tokens
+    total_len = n_vis + n_mode + n_macro + L
 
-    pc_wrap = _AssemblyPreludeCodaWrapper(model_cpu).eval()
+    pre_wrap = _AssemblyPreludeWrapper(model_cpu).eval()
     vis_toks = torch.randn(1, n_vis, d)
     macro_e = torch.randn(1, n_macro, d)
     macro_meta = torch.randn(1, n_macro, cfg.backbone.macro_meta_dim)
@@ -227,11 +391,25 @@ def export_creator2_onnx_bundle(
     local_pos = torch.randn(1, L, 3) * 20.0
     local_quat = torch.tensor([[[0.0, 0.0, 0.0, 1.0]]]).expand(1, L, 4).clone()
     local_mask = torch.ones(1, L, dtype=torch.bool)
+    local_contact = torch.zeros(1, L, L, dtype=torch.long)
+    mode_id = torch.zeros(1, dtype=torch.long)
 
-    pc_path = _export_single(
-        pc_wrap,
-        (vis_toks, macro_e, macro_meta, macro_mask, local_e, local_meta, local_pos, local_quat, local_mask),
-        out_dir / "assembly_prelude_coda.onnx",
+    prelude_path = _export_single(
+        pre_wrap,
+        (
+            vis_toks,
+            macro_e,
+            macro_meta,
+            macro_mask,
+            local_e,
+            local_meta,
+            local_pos,
+            local_quat,
+            local_mask,
+            local_contact,
+            mode_id,
+        ),
+        out_dir / "assembly_prelude.onnx",
         input_names=[
             "vision_tokens",
             "macro_e_part",
@@ -242,23 +420,31 @@ def export_creator2_onnx_bundle(
             "local_pos_mm",
             "local_quat_xyzw",
             "local_mask",
+            "local_contact_types",
+            "mode_id",
         ],
-        output_names=[
-            "h_anchor",
-            "full_mask",
-            "base_local_bias",
-            "focus_logits",
-            "op_logits",
-            "vocab_query",
-            "color_logits",
-            "critic_scores",
-        ],
+        output_names=["h_anchor", "full_mask", "base_local_bias"],
+        dynamic_axes={
+            "vision_tokens": {0: "B"},
+            "macro_e_part": {0: "B"},
+            "macro_meta": {0: "B"},
+            "macro_mask": {0: "B"},
+            "local_e_part": {0: "B", 1: "L_local"},
+            "local_meta": {0: "B", 1: "L_local"},
+            "local_pos_mm": {0: "B", 1: "L_local"},
+            "local_quat_xyzw": {0: "B", 1: "L_local"},
+            "local_mask": {0: "B", 1: "L_local"},
+            "local_contact_types": {0: "B", 1: "L_local", 2: "L_local"},
+            "mode_id": {0: "B"},
+            "h_anchor": {0: "B", 1: "L_total"},
+            "full_mask": {0: "B", 1: "L_total"},
+            "base_local_bias": {0: "B", 2: "L_local", 3: "L_local"},
+        },
         opset_version=opset_version,
     )
 
-    # 4. assembly_core.onnx (4-layer Recurrent Core, runnable R=1..4 times)
+    # 5. assembly_core.onnx (4-layer Recurrent Core, runnable R=1..4 times)
     core_wrap = _AssemblyCoreWrapper(model_cpu).eval()
-    total_len = n_vis + cfg.backbone.num_mode_style_tokens + n_macro + L
     h_in = torch.randn(1, total_len, d)
     h_anc = torch.randn(1, total_len, d)
     f_mask = torch.ones(1, total_len, dtype=torch.bool)
@@ -271,19 +457,124 @@ def export_creator2_onnx_bundle(
         out_dir / "assembly_core.onnx",
         input_names=["h", "h_anchor", "full_mask", "base_local_bias", "loop_idx"],
         output_names=["h_next"],
+        dynamic_axes={
+            "h": {0: "B", 1: "L_total"},
+            "h_anchor": {0: "B", 1: "L_total"},
+            "full_mask": {0: "B", 1: "L_total"},
+            "base_local_bias": {0: "B", 2: "L_local", 3: "L_local"},
+            "h_next": {0: "B", 1: "L_total"},
+        },
+        opset_version=opset_version,
+    )
+
+    # 6. assembly_coda_heads.onnx (consumes h_next after R passes of assembly_core.onnx)
+    coda_wrap = _AssemblyCodaHeadsWrapper(model_cpu).eval()
+    coda_path = _export_single(
+        coda_wrap,
+        (h_in, f_mask, b_bias, macro_mask, local_mask),
+        out_dir / "assembly_coda_heads.onnx",
+        input_names=["h", "full_mask", "base_local_bias", "macro_mask", "local_mask"],
+        output_names=[
+            "focus_logits",
+            "op_logits",
+            "vocab_query",
+            "color_logits",
+            "critic_scores",
+            "mtp_op_logits",
+            "mtp_color_logits",
+            "mtp_vocab_query",
+            "summary_token",
+            "local_tokens",
+        ],
+        dynamic_axes={
+            "h": {0: "B", 1: "L_total"},
+            "full_mask": {0: "B", 1: "L_total"},
+            "base_local_bias": {0: "B", 2: "L_local", 3: "L_local"},
+            "macro_mask": {0: "B"},
+            "local_mask": {0: "B", 1: "L_local"},
+            "focus_logits": {0: "B", 1: "L_cand"},
+            "op_logits": {0: "B"},
+            "vocab_query": {0: "B"},
+            "color_logits": {0: "B"},
+            "critic_scores": {0: "B"},
+            "mtp_op_logits": {0: "B"},
+            "mtp_color_logits": {0: "B"},
+            "mtp_vocab_query": {0: "B"},
+            "summary_token": {0: "B"},
+            "local_tokens": {0: "B", 1: "L_local"},
+        },
+        opset_version=opset_version,
+    )
+
+    # 7. contact_head.onnx (arbitrary-angle 16x16 contact manifold head)
+    ch_wrap = _ContactManifoldHeadWrapper(model_cpu).eval()
+    n_a = cfg.heads.num_anchors
+    ch_path = _export_single(
+        ch_wrap,
+        (
+            torch.randn(1, d),
+            torch.randn(1, d),
+            torch.randn(1, n_a, 3),
+            torch.randn(1, n_a, 3),
+            torch.randn(1, n_a, cfg.heads.anchor_num_types),
+            torch.randn(1, n_a, cfg.heads.anchor_feat_dim),
+            torch.randn(1, n_a, 3),
+            torch.randn(1, n_a, 3),
+            torch.randn(1, n_a, cfg.heads.anchor_num_types),
+            torch.randn(1, n_a, cfg.heads.anchor_feat_dim),
+            torch.zeros(1, dtype=torch.long),
+            torch.zeros(1, dtype=torch.long),
+        ),
+        out_dir / "contact_head.onnx",
+        input_names=[
+            "summary_token",
+            "focus_feat",
+            "parent_anchor_pos_mm",
+            "parent_anchor_normal",
+            "parent_anchor_type_logits",
+            "parent_anchor_feat",
+            "child_anchor_pos_mm",
+            "child_anchor_normal",
+            "child_anchor_type_logits",
+            "child_anchor_feat",
+            "parent_anchor_idx",
+            "child_anchor_idx",
+        ],
+        output_names=["pair_logits", "cos_sin", "delta_mm", "p_valid"],
+        dynamic_axes={
+            "summary_token": {0: "B"},
+            "focus_feat": {0: "B"},
+            "parent_anchor_pos_mm": {0: "B"},
+            "parent_anchor_normal": {0: "B"},
+            "parent_anchor_type_logits": {0: "B"},
+            "parent_anchor_feat": {0: "B"},
+            "child_anchor_pos_mm": {0: "B"},
+            "child_anchor_normal": {0: "B"},
+            "child_anchor_type_logits": {0: "B"},
+            "child_anchor_feat": {0: "B"},
+            "parent_anchor_idx": {0: "B"},
+            "child_anchor_idx": {0: "B"},
+            "pair_logits": {0: "B"},
+            "cos_sin": {0: "B"},
+            "delta_mm": {0: "B"},
+            "p_valid": {0: "B"},
+        },
         opset_version=opset_version,
     )
 
     return ExportedONNXBundle(
         part_encoder=part_path,
         vision_encoder=vis_path,
-        assembly_prelude_coda=pc_path,
+        vision_foveation=fov_path,
+        assembly_prelude=prelude_path,
         assembly_core=core_path,
+        assembly_coda_heads=coda_path,
+        contact_head=ch_path,
     )
 
 
 def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path) -> ExportedONNXBundle:
-    """Apply dynamic INT8 weight quantization to all 4 exported ONNX artifacts (~38-42 MB total)."""
+    """Apply dynamic INT8 weight quantization to all exported ONNX artifacts."""
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     out_dir = Path(output_dir)
@@ -297,6 +588,9 @@ def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path
     return ExportedONNXBundle(
         part_encoder=_q(bundle.part_encoder),
         vision_encoder=_q(bundle.vision_encoder),
-        assembly_prelude_coda=_q(bundle.assembly_prelude_coda),
+        vision_foveation=_q(bundle.vision_foveation),
+        assembly_prelude=_q(bundle.assembly_prelude),
         assembly_core=_q(bundle.assembly_core),
+        assembly_coda_heads=_q(bundle.assembly_coda_heads),
+        contact_head=_q(bundle.contact_head),
     )

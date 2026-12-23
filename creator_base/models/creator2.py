@@ -53,7 +53,12 @@ class Creator2Model(nn.Module):
             Mesh2TokenStage0AuxHeads(self.cfg.mesh2token) if include_aux_heads else None
         )
         self.proj_2d3d_aux: Projection2D3DAuxHead | None = (
-            Projection2D3DAuxHead(self.cfg.backbone.d_model) if include_aux_heads else None
+            Projection2D3DAuxHead(
+                self.cfg.backbone.d_model,
+                camera_param_dim=self.cfg.vision.camera_param_dim,
+            )
+            if include_aux_heads
+            else None
         )
 
     def parameter_summary(self) -> dict[str, int]:
@@ -89,7 +94,9 @@ class Creator2Model(nn.Module):
         cached_pyramid: CachedVisionPyramid | None = None,
         current_render_pyramid: CachedVisionPyramid | None = None,
         camera_params: torch.Tensor | None = None,
+        current_camera_params: torch.Tensor | None = None,
         anchor_uv: torch.Tensor | None = None,
+        current_anchor_uv: torch.Tensor | None = None,
         focus_query: torch.Tensor | None = None,
         mode_id: torch.Tensor | None = None,
         style_latent: torch.Tensor | None = None,
@@ -115,7 +122,9 @@ class Creator2Model(nn.Module):
                 current_pyramid=current_render_pyramid,
                 focus_query=focus_query,
                 target_cam=camera_params,
+                current_cam=current_camera_params,
                 anchor_uv=anchor_uv,
+                current_anchor_uv=current_anchor_uv,
             )
         elif cached_pyramid is not None:
             vision_tokens, _ = self.vision_stem.forward_from_pyramid(

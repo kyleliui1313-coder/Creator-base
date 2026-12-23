@@ -12,12 +12,15 @@ from creator_base.context.multiscale_window import (
     AssemblyPartState,
     build_multiscale_context,
 )
-from creator_base.geometry.kinematics import contact_manifold_to_world_pose
+from creator_base.geometry.kinematics import (
+    contact_manifold_to_world_pose,
+    quat_to_rotmat_np,
+)
 from creator_base.ir.action_ir import AssemblyActionIR, AsyncAssemblyQueue, GraspHint
 from creator_base.models.creator2 import Creator2Model
 from creator_base.models.vision_stem import CachedVisionPyramid
-from creator_base.verifier.physics_verifier import PhysicsVerifier
-from creator_base.vocab.dynamic_vocab import DynamicPartVocab
+from creator_base.verifier.physics_verifier import PhysicsVerifier, part_to_obbs
+from creator_base.vocab.dynamic_vocab import DynamicPartVocab, VocabPartEntry
 
 # Default semantic palette for the 8 semantic color roles
 SEMANTIC_ROLE_COLORS: dict[str, str] = {
@@ -45,10 +48,12 @@ class AssemblySessionResult:
 class Creator2AssemblyEngine:
     """Autonomous 3D assembly engine implementing System 1 -> System 2 closed loop.
 
-    - System 1 (fast build): R = 1..2 loops, top-K dynamic vocab search, arbitrary-angle
-      contact manifold pose synthesis + 0.05 mm PhysicsVerifier safety net + MTP speculative drafting.
+    - System 1 (fast build): R = 1..2 loops, top-K dynamic vocab search, 2-stage
+      anchor-conditioned arbitrary-angle contact manifold + 0.05 mm multi-OBB
+      PhysicsVerifier safety net + MTP speculative multi-step drafting.
     - System 2 (slow refinement): R = 3..4 loops triggered when 3D Critic scores indicate
-      room for structural/parsimony/aesthetic improvement (MERGE / REPLACE / DELETE / FOLD).
+      room for structural/parsimony/aesthetic improvement (MERGE / REPLACE / DELETE / FOLD)
+      with cross-region 64-macro-block focus jumping.
     - Emits hardware-agnostic AssemblyActionIR into AsyncAssemblyQueue on every verified step.
     """
 
@@ -81,6 +86,151 @@ class Creator2AssemblyEngine:
         width = float(np.clip(bbox_size_mm[axis_idx], 2.0, 80.0))
         return GraspHint(axis=axis_name, width_mm=round(width, 2), clearance_ok=True)
 
+    @staticmethod
+    def _make_part_state(
+        entry: VocabPartEntry,
+        instance_id: int,
+        pos_mm: np.ndarray,
+        quat_xyzw: np.ndarray,
+        color_role: int,
+        color_hex: str,
+        step_placed: int,
+        grounded: bool,
+        subassembly_id: str,
+    ) -> AssemblyPartState:
+        return AssemblyPartState(
+            instance_id=instance_id,
+            part_id=entry.part_id,
+            vocab_index=entry.vocab_index,
+            pos_mm=np.asarray(pos_mm, dtype=np.float32),
+            quat_xyzw=np.asarray(quat_xyzw, dtype=np.float32),
+            bbox_size_mm=entry.bbox_size_mm.copy(),
+            color_role=color_role,
+            color_hex=color_hex,
+            is_folded=entry.is_folded,
+            step_placed=step_placed,
+            grounded=grounded,
+            subassembly_id=subassembly_id,
+            obb_center_offset_mm=entry.obb_center_offset_mm.copy(),
+            collision_boxes_local=entry.collision_boxes_local,
+        )
+
+    @staticmethod
+    def _local_collision_bounds(entry: VocabPartEntry) -> tuple[np.ndarray, np.ndarray]:
+        """Return (lo_xyz, hi_xyz) of collision boxes in the part's local centroid frame."""
+        if entry.collision_boxes_local:
+            lo = np.min([c - 0.5 * sz for c, sz, _ in entry.collision_boxes_local], axis=0)
+            hi = np.max([c + 0.5 * sz for c, sz, _ in entry.collision_boxes_local], axis=0)
+            return lo.astype(np.float32), hi.astype(np.float32)
+        half = 0.5 * entry.bbox_size_mm
+        return (entry.obb_center_offset_mm - half).astype(np.float32), (entry.obb_center_offset_mm + half).astype(np.float32)
+
+    @staticmethod
+    def _collision_body_height_and_y_offset(entry: VocabPartEntry) -> tuple[float, float]:
+        """Return (collision_height_mm, local_bottom_to_centroid_mm) from entry collision boxes."""
+        lo, hi = Creator2AssemblyEngine._local_collision_bounds(entry)
+        return float(hi[1] - lo[1]), float(-lo[1])
+
+    def _top_stack_fallback_pose(
+        self,
+        parent_part: AssemblyPartState,
+        child_entry: VocabPartEntry,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute flush rotated top-stack pose aligned with parent's local +Y normal."""
+        return self._fallback_contact_poses(parent_part, child_entry)[0]
+
+    def _fallback_contact_poses(
+        self,
+        parent_part: AssemblyPartState,
+        child_entry: VocabPartEntry,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Compute flush local-frame contact poses along +Y, +X, -X, +Z, -Z faces."""
+        parent_entry = self.vocab.get_by_index(parent_part.vocab_index)
+        p_lo, p_hi = self._local_collision_bounds(parent_entry)
+        c_lo, c_hi = self._local_collision_bounds(child_entry)
+        R_p = quat_to_rotmat_np(parent_part.quat_xyzw)
+        quat = parent_part.quat_xyzw.copy()
+
+        # (axis_idx, sign): align child opposite face flush against parent face
+        face_specs = [(1, 1.0), (0, 1.0), (0, -1.0), (2, 1.0), (2, -1.0)]
+        poses: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for ax, sgn in face_specs:
+            offset_local = np.zeros(3, dtype=np.float32)
+            if sgn > 0:
+                offset_local[ax] = float(p_hi[ax] - c_lo[ax])
+            else:
+                offset_local[ax] = float(p_lo[ax] - c_hi[ax])
+            pos = (parent_part.pos_mm + R_p @ offset_local).astype(np.float32)
+            app = (-sgn * R_p[:, ax]).astype(np.float32)
+            poses.append((pos, quat.copy(), app))
+        return poses
+
+    def _predict_contact_pose(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_part: AssemblyPartState,
+        parent_anchors: dict[str, torch.Tensor],
+        child_anchors: dict[str, torch.Tensor],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        """2-stage anchor-conditioned contact manifold prediction.
+
+        Stage 1 scores 16x16 pair_logits to select argmax (p_a, c_a);
+        Stage 2 conditions (cos_theta, sin_theta, delta_mm, p_valid) strictly on (p_a, c_a).
+        """
+        cm_pair = self.model.heads.contact_manifold(
+            summary_token=summary_token,
+            focus_feat=focus_feat,
+            parent_anchor_pos_mm=parent_anchors["pos_mm"],
+            parent_anchor_normal=parent_anchors["normal"],
+            parent_anchor_type_logits=parent_anchors["type_logits"],
+            parent_anchor_feat=parent_anchors["feat"],
+            child_anchor_pos_mm=child_anchors["pos_mm"],
+            child_anchor_normal=child_anchors["normal"],
+            child_anchor_type_logits=child_anchors["type_logits"],
+            child_anchor_feat=child_anchors["feat"],
+        )
+        n_c = cm_pair.pair_logits.shape[-1]
+        flat_idx = int(torch.argmax(cm_pair.pair_logits[0].flatten()).item())
+        p_a = flat_idx // n_c
+        c_a = flat_idx % n_c
+
+        # Re-run manifold MLP conditioned on the exact selected anchor pair (p_a, c_a)
+        p_idx_t = torch.tensor([p_a], dtype=torch.long, device=self.device)
+        c_idx_t = torch.tensor([c_a], dtype=torch.long, device=self.device)
+        cm = self.model.heads.contact_manifold(
+            summary_token=summary_token,
+            focus_feat=focus_feat,
+            parent_anchor_pos_mm=parent_anchors["pos_mm"],
+            parent_anchor_normal=parent_anchors["normal"],
+            parent_anchor_type_logits=parent_anchors["type_logits"],
+            parent_anchor_feat=parent_anchors["feat"],
+            child_anchor_pos_mm=child_anchors["pos_mm"],
+            child_anchor_normal=child_anchors["normal"],
+            child_anchor_type_logits=child_anchors["type_logits"],
+            child_anchor_feat=child_anchors["feat"],
+            parent_anchor_idx=p_idx_t,
+            child_anchor_idx=c_idx_t,
+        )
+
+        cos_t = float(cm.cos_sin[0, 0].item())
+        sin_t = float(cm.cos_sin[0, 1].item())
+        delta = cm.delta_mm[0].cpu().numpy()
+        p_valid = float(cm.p_valid[0].item())
+
+        child_pos, child_quat, approach = contact_manifold_to_world_pose(
+            parent_pos_mm=parent_part.pos_mm,
+            parent_quat_xyzw=parent_part.quat_xyzw,
+            parent_anchor_pos_mm=parent_anchors["pos_mm"][0, p_a].cpu().numpy(),
+            parent_anchor_normal=parent_anchors["normal"][0, p_a].cpu().numpy(),
+            child_anchor_pos_mm=child_anchors["pos_mm"][0, c_a].cpu().numpy(),
+            child_anchor_normal=child_anchors["normal"][0, c_a].cpu().numpy(),
+            cos_theta=cos_t,
+            sin_theta=sin_t,
+            delta_mm=delta,
+        )
+        return child_pos, child_quat, approach, p_valid
+
     @torch.no_grad()
     def step_build(
         self,
@@ -88,37 +238,68 @@ class Creator2AssemblyEngine:
         step_id: int,
         cached_pyramid: CachedVisionPyramid | None = None,
         current_render_pyramid: CachedVisionPyramid | None = None,
+        camera_params: torch.Tensor | None = None,
+        current_camera_params: torch.Tensor | None = None,
         num_loops: int = 1,
         top_k_candidates: int = 4,
         subassembly_id: str = "root",
+        focus_hint_idx: int | None = None,
+        force_op: str | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
-        """Execute a single verified decision step with arbitrary-angle contact manifold."""
+        """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         if len(self.vocab) == 0:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
 
         e_vocab = self.vocab.e_vocab.to(self.device)
         adj = self.verifier.build_contact_graph(parts)
 
-        # Bootstrap first seed part on the ground plane if scene is empty
+        # Model-driven seed placement when scene is empty (respects reference image / mode / style)
         if len(parts) == 0:
-            seed_entry = self.vocab.get_by_index(0)
-            pos = np.array([0.0, float(seed_entry.bbox_size_mm[1] * 0.5), 0.0], dtype=np.float32)
+            empty_ctx = build_multiscale_context(
+                parts=[],
+                e_vocab=e_vocab,
+                adjacency={},
+                max_local_parts=self.model.cfg.backbone.max_local_parts,
+                num_global_blocks=self.model.cfg.backbone.num_global_blocks,
+                current_step=step_id,
+                device=self.device,
+            )
+            seed_out = self.model.forward_step(
+                macro_e_part=empty_ctx.macro_e_part,
+                macro_meta=empty_ctx.macro_meta,
+                macro_mask=empty_ctx.macro_mask,
+                local_e_part=empty_ctx.local_e_part,
+                local_meta=empty_ctx.local_meta,
+                local_pos_mm=empty_ctx.local_pos_mm,
+                local_quat_xyzw=empty_ctx.local_quat_xyzw,
+                local_mask=empty_ctx.local_mask,
+                e_vocab=e_vocab,
+                cached_pyramid=cached_pyramid,
+                current_render_pyramid=current_render_pyramid,
+                camera_params=camera_params,
+                current_camera_params=current_camera_params,
+                num_loops=num_loops,
+            )
+            seed_vidx = int(torch.argmax(seed_out.actions.vocab_logits[0]).item())
+            seed_entry = self.vocab.get_by_index(seed_vidx)
+            color_idx = int(torch.argmax(seed_out.actions.color_logits[0]).item())
+            color_hex = SEMANTIC_ROLE_COLORS[SEMANTIC_COLOR_ROLES[color_idx]]
+            _, bottom_to_centroid = self._collision_body_height_and_y_offset(seed_entry)
+            pos = np.array([0.0, bottom_to_centroid, 0.0], dtype=np.float32)
             quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-            seed_part = AssemblyPartState(
+            seed_part = self._make_part_state(
+                entry=seed_entry,
                 instance_id=step_id,
-                part_id=seed_entry.part_id,
-                vocab_index=0,
                 pos_mm=pos,
                 quat_xyzw=quat,
-                bbox_size_mm=seed_entry.bbox_size_mm.copy(),
-                color_role=0,
-                color_hex=SEMANTIC_ROLE_COLORS["primary"],
-                is_folded=seed_entry.is_folded,
+                color_role=color_idx,
+                color_hex=color_hex,
                 step_placed=step_id,
                 grounded=True,
                 subassembly_id=subassembly_id,
             )
             parts.append(seed_part)
+            critic = tuple(float(x) for x in seed_out.actions.critic_scores[0].cpu().tolist())
             ir = AssemblyActionIR(
                 step_id=step_id,
                 subassembly_id=subassembly_id,
@@ -133,13 +314,14 @@ class Creator2AssemblyEngine:
                 depends_on=[],
             )
             self.action_queue.push(ir)
-            return ir, (1.0, 1.0, 0.5)
+            return ir, critic
 
+        active_focus = focus_hint_idx if (focus_hint_idx is not None and 0 <= focus_hint_idx < len(parts)) else len(parts) - 1
         ctx = build_multiscale_context(
             parts=parts,
             e_vocab=e_vocab,
             adjacency=adj,
-            focus_idx=len(parts) - 1,
+            focus_idx=active_focus,
             max_local_parts=self.model.cfg.backbone.max_local_parts,
             num_global_blocks=self.model.cfg.backbone.num_global_blocks,
             current_step=step_id,
@@ -159,13 +341,51 @@ class Creator2AssemblyEngine:
             e_vocab=e_vocab,
             cached_pyramid=cached_pyramid,
             current_render_pyramid=current_render_pyramid,
+            camera_params=camera_params,
+            current_camera_params=current_camera_params,
             num_loops=num_loops,
         )
 
+        # Full focus pointer across [64 global macro-blocks | <=256 local parts]:
+        # If the model focuses on a valid out-of-window macro-block, jump local window there!
+        n_macro = self.model.cfg.backbone.num_global_blocks
+        best_global_slot = int(torch.argmax(out.actions.focus_logits[0]).item())
+        if best_global_slot < n_macro and best_global_slot < len(ctx.macro_clusters):
+            cluster_indices = ctx.macro_clusters[best_global_slot]
+            if len(cluster_indices) > 0:
+                cl_pts = np.stack([parts[int(i)].pos_mm for i in cluster_indices], axis=0)
+                cl_center = cl_pts.mean(axis=0)
+                nearest_in_cl = int(cluster_indices[int(np.argmin(np.linalg.norm(cl_pts - cl_center, axis=1)))])
+                ctx = build_multiscale_context(
+                    parts=parts,
+                    e_vocab=e_vocab,
+                    adjacency=adj,
+                    focus_idx=nearest_in_cl,
+                    max_local_parts=self.model.cfg.backbone.max_local_parts,
+                    num_global_blocks=n_macro,
+                    current_step=step_id,
+                    device=self.device,
+                )
+                out = self.model.forward_step(
+                    macro_e_part=ctx.macro_e_part,
+                    macro_meta=ctx.macro_meta,
+                    macro_mask=ctx.macro_mask,
+                    local_e_part=ctx.local_e_part,
+                    local_meta=ctx.local_meta,
+                    local_pos_mm=ctx.local_pos_mm,
+                    local_quat_xyzw=ctx.local_quat_xyzw,
+                    local_mask=ctx.local_mask,
+                    local_contact_types=ctx.local_contact_types,
+                    e_vocab=e_vocab,
+                    cached_pyramid=cached_pyramid,
+                    current_render_pyramid=current_render_pyramid,
+                    camera_params=camera_params,
+                    current_camera_params=current_camera_params,
+                    num_loops=num_loops,
+                )
+
         critic = tuple(float(x) for x in out.actions.critic_scores[0].cpu().tolist())
 
-        # Resolve focus local part index
-        n_macro = self.model.cfg.backbone.num_global_blocks
         local_focus_logits = out.actions.focus_logits[0, n_macro : n_macro + len(ctx.local_indices)]
         local_slot = int(torch.argmax(local_focus_logits).item())
         parent_scene_idx = int(ctx.local_indices[local_slot])
@@ -173,41 +393,47 @@ class Creator2AssemblyEngine:
 
         # Select operation & semantic color
         op_idx = int(torch.argmax(out.actions.op_logits[0]).item())
-        op_name = ASSEMBLY_OPS[op_idx]
+        op_name = force_op if force_op in ASSEMBLY_OPS else ASSEMBLY_OPS[op_idx]
         color_idx = int(torch.argmax(out.actions.color_logits[0]).item())
         color_role_name = SEMANTIC_COLOR_ROLES[color_idx]
         color_hex = SEMANTIC_ROLE_COLORS[color_role_name]
 
-        # Handle FOLD (3D BPE recursive subassembly folding)
-        if op_name == "FOLD" and len(parts) >= 2 and self.verifier.verify_subassembly_rigid(parts[-2:]):
-            sub_id = f"folded_sub_{step_id}"
-            sub_specs = [
-                {
-                    "part_id": p.part_id,
-                    "pos_mm": p.pos_mm,
-                    "quat_xyzw": p.quat_xyzw,
-                    "color": p.color_hex,
-                }
-                for p in parts[-2:]
-            ]
-            self.vocab.fold_subassembly(sub_id, sub_specs)
-            ir = AssemblyActionIR(
-                step_id=step_id,
-                subassembly_id=sub_id,
-                op="FOLD",
-                part_id=sub_id,
-                color=color_hex,
-                target_pose_mm_quat=[float(x) for x in parent_part.pos_mm] + [float(x) for x in parent_part.quat_xyzw],
-                approach_vec=[0.0, -1.0, 0.0],
-                n_support=len(sub_specs),
-                press_force_n=0.0,
-                grasp_hint=self._compute_grasp_hint(parent_part.bbox_size_mm),
-                depends_on=[p.step_placed for p in parts[-2:]],
-            )
-            self.action_queue.push(ir)
-            return ir, critic
+        # 1. Handle FOLD (3D BPE recursive folding of connected local cluster around parent_part)
+        if op_name == "FOLD" and len(parts) >= 2:
+            cluster_idxs = [parent_scene_idx]
+            for nbr_idx, _ in adj.get(parent_scene_idx, ()):
+                if nbr_idx not in cluster_idxs and len(cluster_idxs) < 6:
+                    cluster_idxs.append(nbr_idx)
+            cluster_parts = [parts[i] for i in cluster_idxs]
+            if len(cluster_parts) >= 2 and self.verifier.verify_subassembly_rigid(cluster_parts):
+                sub_id = f"folded_sub_{step_id}"
+                sub_specs = [
+                    {
+                        "part_id": p.part_id,
+                        "pos_mm": p.pos_mm,
+                        "quat_xyzw": p.quat_xyzw,
+                        "color": p.color_hex,
+                    }
+                    for p in cluster_parts
+                ]
+                self.vocab.fold_subassembly(sub_id, sub_specs)
+                ir = AssemblyActionIR(
+                    step_id=step_id,
+                    subassembly_id=sub_id,
+                    op="FOLD",
+                    part_id=sub_id,
+                    color=color_hex,
+                    target_pose_mm_quat=[float(x) for x in parent_part.pos_mm] + [float(x) for x in parent_part.quat_xyzw],
+                    approach_vec=[0.0, -1.0, 0.0],
+                    n_support=len(sub_specs),
+                    press_force_n=0.0,
+                    grasp_hint=self._compute_grasp_hint(parent_part.bbox_size_mm),
+                    depends_on=[p.step_placed for p in cluster_parts],
+                )
+                self.action_queue.push(ir)
+                return ir, critic
 
-        # Handle DELETE (only if remaining structure stays connected)
+        # 2. Handle DELETE (only if remaining structure stays connected & valid)
         if op_name == "DELETE" and len(parts) > 2:
             remaining = [p for i, p in enumerate(parts) if i != parent_scene_idx]
             metrics = self.verifier.evaluate_assembly(remaining)
@@ -229,75 +455,125 @@ class Creator2AssemblyEngine:
                 self.action_queue.push(ir)
                 return ir, critic
 
-        # ADD / REPLACE / MERGE: retrieve Top-K candidate parts from dynamic E_vocab
         vocab_logits = out.actions.vocab_logits[0]
         k = min(top_k_candidates, len(self.vocab))
         top_vocab_indices = torch.topk(vocab_logits, k=k).indices.cpu().tolist()
+
+        # 3. Handle REPLACE (swap parent_part in-place while preserving zero penetration & connectivity)
+        if op_name == "REPLACE":
+            for cand_vidx in top_vocab_indices:
+                child_entry = self.vocab.get_by_index(cand_vidx)
+                cand_part = self._make_part_state(
+                    entry=child_entry,
+                    instance_id=step_id,
+                    pos_mm=parent_part.pos_mm.copy(),
+                    quat_xyzw=parent_part.quat_xyzw.copy(),
+                    color_role=color_idx,
+                    color_hex=color_hex,
+                    step_placed=step_id,
+                    grounded=parent_part.grounded,
+                    subassembly_id=parent_part.subassembly_id,
+                )
+                check = self.verifier.check_placement(cand_part, parts, ignore_indices={parent_scene_idx})
+                if check.valid:
+                    trial = list(parts)
+                    cand_part.grounded = check.grounded
+                    trial[parent_scene_idx] = cand_part
+                    metrics = self.verifier.evaluate_assembly(trial)
+                    if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
+                        parts[parent_scene_idx] = cand_part
+                        ir = AssemblyActionIR(
+                            step_id=step_id,
+                            subassembly_id=cand_part.subassembly_id,
+                            op="REPLACE",
+                            part_id=cand_part.part_id,
+                            color=color_hex,
+                            target_pose_mm_quat=[float(x) for x in cand_part.pos_mm] + [float(x) for x in cand_part.quat_xyzw],
+                            approach_vec=[0.0, -1.0, 0.0],
+                            n_support=max(len(check.support_indices), 1 if check.grounded else 0),
+                            press_force_n=10.0,
+                            grasp_hint=self._compute_grasp_hint(cand_part.bbox_size_mm),
+                            depends_on=[parent_part.step_placed],
+                        )
+                        self.action_queue.push(ir)
+                        return ir, critic
+
+        # 4. Handle MERGE (consolidate parent_part + adjacent co-aligned neighbor into 1 larger part)
+        if op_name == "MERGE" and len(parts) >= 2:
+            nbrs = [nbr_i for nbr_i, _ in adj.get(parent_scene_idx, ())]
+            for nbr_idx in nbrs:
+                nbr_part = parts[nbr_idx]
+                merged_center = (0.5 * (parent_part.pos_mm + nbr_part.pos_mm)).astype(np.float32)
+                ignore_set = {parent_scene_idx, nbr_idx}
+                for cand_vidx in top_vocab_indices:
+                    child_entry = self.vocab.get_by_index(cand_vidx)
+                    cand_part = self._make_part_state(
+                        entry=child_entry,
+                        instance_id=step_id,
+                        pos_mm=merged_center,
+                        quat_xyzw=parent_part.quat_xyzw.copy(),
+                        color_role=color_idx,
+                        color_hex=color_hex,
+                        step_placed=step_id,
+                        grounded=parent_part.grounded or nbr_part.grounded,
+                        subassembly_id=parent_part.subassembly_id,
+                    )
+                    check = self.verifier.check_placement(cand_part, parts, ignore_indices=ignore_set)
+                    if check.valid:
+                        trial = [p for i, p in enumerate(parts) if i not in ignore_set]
+                        cand_part.grounded = check.grounded
+                        trial.append(cand_part)
+                        metrics = self.verifier.evaluate_assembly(trial)
+                        if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
+                            for rm_idx in sorted(ignore_set, reverse=True):
+                                parts.pop(rm_idx)
+                            parts.append(cand_part)
+                            ir = AssemblyActionIR(
+                                step_id=step_id,
+                                subassembly_id=cand_part.subassembly_id,
+                                op="MERGE",
+                                part_id=cand_part.part_id,
+                                color=color_hex,
+                                target_pose_mm_quat=[float(x) for x in cand_part.pos_mm] + [float(x) for x in cand_part.quat_xyzw],
+                                approach_vec=[0.0, -1.0, 0.0],
+                                n_support=max(len(check.support_indices), 1 if check.grounded else 0),
+                                press_force_n=10.0,
+                                grasp_hint=self._compute_grasp_hint(cand_part.bbox_size_mm),
+                                depends_on=[parent_part.step_placed, nbr_part.step_placed],
+                            )
+                            self.action_queue.push(ir)
+                            return ir, critic
+
+        # 5. ADD (default or fallback): retrieve Top-K candidate parts & run 2-stage ContactManifoldHead
         parent_anchors = self._pack_anchors(parent_part.vocab_index)
+        focus_feat = out.backbone.local_tokens[:, local_slot]
 
         for cand_vidx in top_vocab_indices:
             child_entry = self.vocab.get_by_index(cand_vidx)
             child_anchors = self._pack_anchors(cand_vidx)
 
-            # Query arbitrary-angle contact manifold head
-            focus_feat = out.backbone.local_tokens[:, local_slot]
-            cm = self.model.heads.contact_manifold(
+            child_pos, child_quat, approach, _p_valid = self._predict_contact_pose(
                 summary_token=out.backbone.summary_token,
                 focus_feat=focus_feat,
-                parent_anchor_pos_mm=parent_anchors["pos_mm"],
-                parent_anchor_normal=parent_anchors["normal"],
-                parent_anchor_type_logits=parent_anchors["type_logits"],
-                parent_anchor_feat=parent_anchors["feat"],
-                child_anchor_pos_mm=child_anchors["pos_mm"],
-                child_anchor_normal=child_anchors["normal"],
-                child_anchor_type_logits=child_anchors["type_logits"],
-                child_anchor_feat=child_anchors["feat"],
-            )
-            flat_idx = int(torch.argmax(cm.pair_logits[0].flatten()).item())
-            p_a = flat_idx // 16
-            c_a = flat_idx % 16
-
-            cos_t, sin_t = float(cm.cos_sin[0, 0].item()), float(cm.cos_sin[0, 1].item())
-            delta = cm.delta_mm[0].cpu().numpy()
-
-            # Compute exact 6-DoF pose via contact manifold kinematics
-            child_pos, child_quat, approach = contact_manifold_to_world_pose(
-                parent_pos_mm=parent_part.pos_mm,
-                parent_quat_xyzw=parent_part.quat_xyzw,
-                parent_anchor_pos_mm=parent_anchors["pos_mm"][0, p_a].cpu().numpy(),
-                parent_anchor_normal=parent_anchors["normal"][0, p_a].cpu().numpy(),
-                child_anchor_pos_mm=child_anchors["pos_mm"][0, c_a].cpu().numpy(),
-                child_anchor_normal=child_anchors["normal"][0, c_a].cpu().numpy(),
-                cos_theta=cos_t,
-                sin_theta=sin_t,
-                delta_mm=delta,
+                parent_part=parent_part,
+                parent_anchors=parent_anchors,
+                child_anchors=child_anchors,
             )
 
-            # Try predicted contact pose first, then deterministic top-stack snap fallback
+            # Try exact 2-stage contact manifold pose first, then flush local-frame fallbacks
             candidate_poses = [
                 (child_pos, child_quat, approach),
-                (
-                    parent_part.pos_mm
-                    + np.array(
-                        [0.0, 0.5 * (parent_part.bbox_size_mm[1] + child_entry.bbox_size_mm[1]), 0.0],
-                        dtype=np.float32,
-                    ),
-                    parent_part.quat_xyzw.copy(),
-                    np.array([0.0, -1.0, 0.0], dtype=np.float32),
-                ),
+                *self._fallback_contact_poses(parent_part, child_entry),
             ]
 
             for pos_try, quat_try, app_try in candidate_poses:
-                cand_part = AssemblyPartState(
+                cand_part = self._make_part_state(
+                    entry=child_entry,
                     instance_id=step_id,
-                    part_id=child_entry.part_id,
-                    vocab_index=cand_vidx,
                     pos_mm=pos_try,
                     quat_xyzw=quat_try,
-                    bbox_size_mm=child_entry.bbox_size_mm.copy(),
                     color_role=color_idx,
                     color_hex=color_hex,
-                    is_folded=child_entry.is_folded,
                     step_placed=step_id,
                     grounded=False,
                     subassembly_id=subassembly_id,
@@ -324,6 +600,124 @@ class Creator2AssemblyEngine:
                     return ir, critic
 
         return None, critic
+
+    @torch.no_grad()
+    def step_build_speculative(
+        self,
+        parts: list[AssemblyPartState],
+        start_step_id: int,
+        cached_pyramid: CachedVisionPyramid | None = None,
+        num_loops: int = 1,
+        subassembly_id: str = "root",
+    ) -> tuple[list[AssemblyActionIR], tuple[float, float, float]]:
+        """MTP k=2 speculative parallel drafting: draft current + future steps, verify sequentially.
+
+        Runs ONE backbone forward pass; commits the primary step and greedily verifies
+        up to k=2 MTP lookahead `ADD` steps against the deterministic 0.05 mm PhysicsVerifier.
+        """
+        emitted: list[AssemblyActionIR] = []
+        if len(parts) == 0:
+            ir, critic = self.step_build(
+                parts=parts,
+                step_id=start_step_id,
+                cached_pyramid=cached_pyramid,
+                num_loops=num_loops,
+                subassembly_id=subassembly_id,
+            )
+            if ir is not None:
+                emitted.append(ir)
+            return emitted, critic
+
+        e_vocab = self.vocab.e_vocab.to(self.device)
+        adj = self.verifier.build_contact_graph(parts)
+        ctx = build_multiscale_context(
+            parts=parts,
+            e_vocab=e_vocab,
+            adjacency=adj,
+            focus_idx=len(parts) - 1,
+            max_local_parts=self.model.cfg.backbone.max_local_parts,
+            num_global_blocks=self.model.cfg.backbone.num_global_blocks,
+            current_step=start_step_id,
+            device=self.device,
+        )
+        out = self.model.forward_step(
+            macro_e_part=ctx.macro_e_part,
+            macro_meta=ctx.macro_meta,
+            macro_mask=ctx.macro_mask,
+            local_e_part=ctx.local_e_part,
+            local_meta=ctx.local_meta,
+            local_pos_mm=ctx.local_pos_mm,
+            local_quat_xyzw=ctx.local_quat_xyzw,
+            local_mask=ctx.local_mask,
+            local_contact_types=ctx.local_contact_types,
+            e_vocab=e_vocab,
+            cached_pyramid=cached_pyramid,
+            num_loops=num_loops,
+        )
+        critic = tuple(float(x) for x in out.actions.critic_scores[0].cpu().tolist())
+
+        # Primary step via standard verified step_build
+        ir0, critic = self.step_build(
+            parts=parts,
+            step_id=start_step_id,
+            cached_pyramid=cached_pyramid,
+            num_loops=num_loops,
+            subassembly_id=subassembly_id,
+        )
+        if ir0 is None:
+            return emitted, critic
+        emitted.append(ir0)
+
+        # Speculative verify up to k MTP lookahead steps when predicted op is ADD
+        mtp = out.actions.mtp
+        if mtp.vocab_logits is None:
+            return emitted, critic
+
+        for k_idx in range(mtp.op_logits.shape[1]):
+            op_k = ASSEMBLY_OPS[int(torch.argmax(mtp.op_logits[0, k_idx]).item())]
+            if op_k != "ADD":
+                break
+            v_idx = int(torch.argmax(mtp.vocab_logits[0, k_idx]).item())
+            c_idx = int(torch.argmax(mtp.color_logits[0, k_idx]).item())
+            c_hex = SEMANTIC_ROLE_COLORS[SEMANTIC_COLOR_ROLES[c_idx]]
+            child_entry = self.vocab.get_by_index(v_idx)
+            anchor_parent = parts[-1]
+            pos_try, quat_try, app_try = self._top_stack_fallback_pose(anchor_parent, child_entry)
+            step_k = start_step_id + len(emitted)
+            cand_part = self._make_part_state(
+                entry=child_entry,
+                instance_id=step_k,
+                pos_mm=pos_try,
+                quat_xyzw=quat_try,
+                color_role=c_idx,
+                color_hex=c_hex,
+                step_placed=step_k,
+                grounded=False,
+                subassembly_id=subassembly_id,
+            )
+            check = self.verifier.check_placement(cand_part, parts)
+            if not check.valid:
+                break
+            cand_part.grounded = check.grounded
+            parts.append(cand_part)
+            deps = [parts[i].step_placed for i in check.support_indices]
+            ir_k = AssemblyActionIR(
+                step_id=step_k,
+                subassembly_id=subassembly_id,
+                op="PLACE",
+                part_id=cand_part.part_id,
+                color=c_hex,
+                target_pose_mm_quat=[float(x) for x in pos_try] + [float(x) for x in quat_try],
+                approach_vec=[float(x) for x in app_try],
+                n_support=max(len(check.support_indices), 1 if check.grounded else 0),
+                press_force_n=10.0,
+                grasp_hint=self._compute_grasp_hint(cand_part.bbox_size_mm),
+                depends_on=deps,
+            )
+            self.action_queue.push(ir_k)
+            emitted.append(ir_k)
+
+        return emitted, critic
 
     @torch.no_grad()
     def assemble(

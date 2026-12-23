@@ -9,7 +9,11 @@ from typing import Sequence
 import numpy as np
 import torch
 
-from creator_base.geometry.kinematics import quat_to_rotmat_np
+from creator_base.geometry.kinematics import (
+    mirror_quat_np,
+    mirror_rotation_matrix_np,
+    quat_to_rotmat_np,
+)
 from creator_base.geometry.mesh_io import (
     TriangleMesh,
     load_mesh,
@@ -21,16 +25,24 @@ from creator_base.models.mesh2token import Mesh2Token
 
 @dataclass
 class VocabPartEntry:
-    """Single registered part or recursively folded rigid subassembly in E_vocab."""
+    """Single registered part or recursively folded rigid subassembly in E_vocab.
+
+    All anchor coordinates (`anchor_pos_mm`), `obb_center_offset_mm`, and
+    `collision_boxes_local` share the EXACT same canonical local origin:
+    the part's surface centroid (`centroid_mm` in raw mesh coordinates).
+    """
 
     part_id: str
     vocab_index: int
     e_part: torch.Tensor              # [448]
-    anchor_pos_mm: torch.Tensor       # [16, 3]
+    anchor_pos_mm: torch.Tensor       # [16, 3] relative to part centroid
     anchor_normal: torch.Tensor       # [16, 3]
     anchor_type_logits: torch.Tensor  # [16, 6]
     anchor_feat: torch.Tensor         # [16, 64]
     bbox_size_mm: np.ndarray          # [3]
+    centroid_mm: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
+    obb_center_offset_mm: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
+    collision_boxes_local: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
     mesh: TriangleMesh | None = None
     is_folded: bool = False
     children_spec: list[dict] = field(default_factory=list)
@@ -106,6 +118,23 @@ class DynamicPartVocab:
         if was_training:
             self.encoder.train()
 
+        # Express collision boxes in the canonical centroid-centered local frame
+        c_mm = sampled.centroid_mm.astype(np.float32)
+        obb_offset = (sampled.bbox_center_mm - c_mm).astype(np.float32)
+        if mesh.collision_boxes is not None:
+            local_boxes = [
+                (
+                    (np.asarray(bc, dtype=np.float32) - c_mm).astype(np.float32),
+                    np.asarray(bsz, dtype=np.float32).copy(),
+                    np.asarray(brot, dtype=np.float32).copy(),
+                )
+                for bc, bsz, brot in mesh.collision_boxes
+            ]
+        else:
+            local_boxes = [
+                (obb_offset.copy(), sampled.bbox_size_mm.astype(np.float32).copy(), np.eye(3, dtype=np.float32))
+            ]
+
         idx = self._id_to_idx.get(part_id, len(self._entries))
         entry = VocabPartEntry(
             part_id=part_id,
@@ -116,6 +145,9 @@ class DynamicPartVocab:
             anchor_type_logits=out.anchor_type_logits[0].detach().cpu(),
             anchor_feat=out.anchor_feat[0].detach().cpu(),
             bbox_size_mm=sampled.bbox_size_mm,
+            centroid_mm=c_mm,
+            obb_center_offset_mm=obb_offset,
+            collision_boxes_local=local_boxes,
             mesh=mesh,
             is_folded=is_folded,
             children_spec=list(children_spec or []),
@@ -150,15 +182,16 @@ class DynamicPartVocab:
 
         Each item in placed_parts must contain:
             - part_id: str (must exist in this vocab with mesh)
-            - pos_mm: array-like [3]
+            - pos_mm: array-like [3] (world position of part centroid)
             - quat_xyzw: array-like [4]
             - color: optional str
 
         If mirror_axis is specified (0=X, 1=Y, 2=Z), produces the mirrored rigid
-        subassembly mesh so symmetrical modules (left/right suspension, scissor doors)
-        can be placed in 1 step with zero cumulative error.
+        subassembly mesh, mirrored constituent collision boxes, and mirrored child
+        orientations (`local_quat_xyzw`) so symmetrical modules can be placed in 1 step.
         """
         transformed_meshes: list[TriangleMesh] = []
+        world_boxes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         children_spec: list[dict] = []
 
         for item in placed_parts:
@@ -167,8 +200,30 @@ class DynamicPartVocab:
                 raise ValueError(f"Part '{item['part_id']}' has no cached mesh for folding.")
             R = quat_to_rotmat_np(np.asarray(item["quat_xyzw"], dtype=np.float32))
             t = np.asarray(item["pos_mm"], dtype=np.float32)
-            m = entry.mesh.transformed(R, t)
+
+            # Transform mesh around its canonical centroid so vertices align with pos_mm & anchors
+            centered_verts = entry.mesh.vertices - entry.centroid_mm[None, :]
+            centered_mesh = TriangleMesh(
+                vertices=centered_verts,
+                faces=entry.mesh.faces.copy(),
+                name=entry.part_id,
+            )
+            m = centered_mesh.transformed(R, t)
             transformed_meshes.append(m)
+
+            # Preserve exact constituent sub-boxes in world space for multi-OBB collision checks
+            src_boxes = entry.collision_boxes_local or [
+                (entry.obb_center_offset_mm, entry.bbox_size_mm, np.eye(3, dtype=np.float32))
+            ]
+            for bc, bsz, brot in src_boxes:
+                world_boxes.append(
+                    (
+                        (R @ bc + t).astype(np.float32),
+                        bsz.copy(),
+                        (R @ brot).astype(np.float32),
+                    )
+                )
+
             children_spec.append(
                 {
                     "part_id": item["part_id"],
@@ -184,17 +239,34 @@ class DynamicPartVocab:
         verts = merged.vertices - centroid[None, :]
         faces = merged.faces.copy()
 
+        local_boxes: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        for bc, bsz, brot in world_boxes:
+            rel_c = (bc - centroid).astype(np.float32)
+            rel_r = brot.astype(np.float32)
+            if mirror_axis is not None:
+                rel_c[mirror_axis] *= -1.0
+                rel_r = mirror_rotation_matrix_np(rel_r, mirror_axis)
+            local_boxes.append((rel_c, bsz.copy(), rel_r))
+
         if mirror_axis is not None:
             verts[:, mirror_axis] *= -1.0
             # Flip winding order to keep outward normals consistent after reflection.
             faces = faces[:, [0, 2, 1]]
 
-        folded_mesh = TriangleMesh(vertices=verts, faces=faces, name=subassembly_id)
+        folded_mesh = TriangleMesh(
+            vertices=verts,
+            faces=faces,
+            name=subassembly_id,
+            collision_boxes=local_boxes,
+        )
         for spec in children_spec:
             rel = np.asarray(spec["pos_mm"], dtype=np.float32) - centroid
+            q_local = np.asarray(spec["quat_xyzw"], dtype=np.float32)
             if mirror_axis is not None:
                 rel[mirror_axis] *= -1.0
+                q_local = mirror_quat_np(q_local, mirror_axis)
             spec["local_pos_mm"] = rel.tolist()
+            spec["local_quat_xyzw"] = q_local.tolist()
 
         return self.register_mesh(
             part_id=subassembly_id,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import numpy as np
@@ -29,6 +29,9 @@ class AssemblyPartState:
     step_placed: int = 0
     grounded: bool = False
     subassembly_id: str = "root"
+    obb_center_offset_mm: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float32))
+    # Optional multi-OBB decomposition in local centroid frame: (center_mm[3], size_mm[3], rot3x3[3,3])
+    collision_boxes_local: list[tuple[np.ndarray, np.ndarray, np.ndarray]] | None = None
 
 
 @dataclass
@@ -45,6 +48,7 @@ class MultiScaleContext:
     macro_e_part: torch.Tensor       # [1, 64, 448]
     macro_meta: torch.Tensor         # [1, 64, 13]
     macro_mask: torch.Tensor         # [1, 64] bool (True = valid block)
+    macro_clusters: list[np.ndarray] = field(default_factory=list)  # scene indices per valid macro-block
 
 
 def compute_bfs_hops(
@@ -138,6 +142,7 @@ def build_multiscale_context(
     macro_e = torch.zeros(1, num_global_blocks, d_vocab, device=dev)
     macro_meta = torch.zeros(1, num_global_blocks, 13, device=dev)
     macro_mask = torch.zeros(1, num_global_blocks, dtype=torch.bool, device=dev)
+    macro_clusters: list[np.ndarray] = []
 
     if N == 0:
         return MultiScaleContext(
@@ -151,6 +156,7 @@ def build_multiscale_context(
             macro_e_part=macro_e,
             macro_meta=macro_meta,
             macro_mask=macro_mask,
+            macro_clusters=macro_clusters,
         )
 
     positions = np.stack([p.pos_mm for p in parts], axis=0).astype(np.float32)  # [N, 3]
@@ -199,6 +205,7 @@ def build_multiscale_context(
     if len(outside_indices) > 0:
         scene_center = positions.mean(axis=0)
         clusters = _cluster_into_macro_blocks(outside_indices, positions, max_blocks=num_global_blocks)
+        macro_clusters = clusters
         for b_idx, cl in enumerate(clusters):
             v_indices = [parts[int(i)].vocab_index for i in cl]
             macro_e[0, b_idx] = e_vocab[v_indices].mean(dim=0).to(dev)
@@ -236,6 +243,7 @@ def build_multiscale_context(
         macro_e_part=macro_e,
         macro_meta=macro_meta,
         macro_mask=macro_mask,
+        macro_clusters=macro_clusters,
     )
 
 

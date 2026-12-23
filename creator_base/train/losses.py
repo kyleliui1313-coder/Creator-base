@@ -69,6 +69,12 @@ def stage0_mesh2token_loss(
     return LossBreakdown(total=total, terms=terms)
 
 
+def _masked_mean(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    mask_f = mask.to(dtype=values.dtype)
+    denom = mask_f.sum().clamp_min(1.0)
+    return (values * mask_f).sum() / denom
+
+
 def assembly_decision_loss(
     actions: ActionHeadsOutput,
     target_focus_idx: torch.Tensor,
@@ -87,10 +93,15 @@ def assembly_decision_loss(
     proj_vis_logit: torch.Tensor | None = None,
     target_proj_uv: torch.Tensor | None = None,
     target_proj_vis: torch.Tensor | None = None,
+    local_mask: torch.Tensor | None = None,
     mtp_weight: float = 0.2,
     proj_weight: float = 0.3,
 ) -> LossBreakdown:
-    """Unified Stage 1 & Stage 2 supervised loss across Focus, Op, Open Vocab, Contact, MTP, Critic."""
+    """Unified Stage 1 & Stage 2 supervised loss across Focus, Op, Open Vocab, Contact, MTP, Critic.
+
+    Applies op-conditional masking (DELETE/FOLD skip part-selection & contact losses)
+    and exact valid/visible token masking for 2D-3D projection alignment.
+    """
     terms: dict[str, float] = {}
 
     loss_focus = F.cross_entropy(actions.focus_logits, target_focus_idx)
@@ -99,33 +110,45 @@ def assembly_decision_loss(
     terms["focus_ce"] = float(loss_focus.detach().item())
     terms["op_ce"] = float(loss_op.detach().item())
 
-    if actions.vocab_logits is not None and target_vocab_idx is not None:
-        loss_vocab = F.cross_entropy(actions.vocab_logits, target_vocab_idx)
+    # Ops: 0=ADD, 1=MERGE, 2=REPLACE, 3=DELETE, 4=FOLD
+    needs_part_mask = (target_op <= 2)  # ADD / MERGE / REPLACE select a target part & color
+    needs_contact_mask = (target_op == 0)  # ADD uses contact manifold pose synthesis
+
+    if actions.vocab_logits is not None and target_vocab_idx is not None and needs_part_mask.any():
+        per_vocab = F.cross_entropy(actions.vocab_logits, target_vocab_idx, reduction="none")
+        loss_vocab = _masked_mean(per_vocab, needs_part_mask)
         total = total + loss_vocab
         terms["vocab_ce"] = float(loss_vocab.detach().item())
 
-    if target_color_role is not None:
-        loss_color = F.cross_entropy(actions.color_logits, target_color_role)
+    if target_color_role is not None and needs_part_mask.any():
+        per_color = F.cross_entropy(actions.color_logits, target_color_role, reduction="none")
+        loss_color = _masked_mean(per_color, needs_part_mask)
         total = total + 0.5 * loss_color
         terms["color_ce"] = float(loss_color.detach().item())
 
-    if actions.contact is not None:
+    if actions.contact is not None and needs_contact_mask.any():
         c = actions.contact
         if target_pair_flat_idx is not None:
-            loss_pair = F.cross_entropy(c.pair_logits.flatten(1), target_pair_flat_idx)
+            per_pair = F.cross_entropy(c.pair_logits.flatten(1), target_pair_flat_idx, reduction="none")
+            loss_pair = _masked_mean(per_pair, needs_contact_mask)
             total = total + loss_pair
             terms["contact_pair_ce"] = float(loss_pair.detach().item())
         if target_cos_sin is not None:
             t_cs = F.normalize(target_cos_sin, p=2, dim=-1)
-            loss_ang = (1.0 - (c.cos_sin * t_cs).sum(dim=-1)).mean()
+            per_ang = 1.0 - (c.cos_sin * t_cs).sum(dim=-1)
+            loss_ang = _masked_mean(per_ang, needs_contact_mask)
             total = total + loss_ang
             terms["angle_cos"] = float(loss_ang.detach().item())
         if target_delta_mm is not None:
-            loss_delta = F.smooth_l1_loss(c.delta_mm, target_delta_mm)
+            per_delta = F.smooth_l1_loss(c.delta_mm, target_delta_mm, reduction="none").mean(dim=-1)
+            loss_delta = _masked_mean(per_delta, needs_contact_mask)
             total = total + 0.5 * loss_delta
             terms["delta_l1"] = float(loss_delta.detach().item())
         if target_valid is not None:
-            loss_val = F.binary_cross_entropy_with_logits(c.p_valid_logit, target_valid.float())
+            per_val = F.binary_cross_entropy_with_logits(
+                c.p_valid_logit, target_valid.float(), reduction="none"
+            )
+            loss_val = _masked_mean(per_val, needs_contact_mask)
             total = total + 0.5 * loss_val
             terms["p_valid_bce"] = float(loss_val.detach().item())
 
@@ -159,16 +182,28 @@ def assembly_decision_loss(
         total = total + mtp_weight * mtp_loss
         terms["mtp"] = float(mtp_loss.detach().item())
 
-    # Stage 2 training-only 2D-3D projection alignment auxiliary loss
+    # Stage 2 training-only 2D-3D projection alignment auxiliary loss (strictly masked to valid/visible parts)
     if (
         proj_uv is not None
         and proj_vis_logit is not None
         and target_proj_uv is not None
         and target_proj_vis is not None
     ):
-        vis_mask = target_proj_vis.float().unsqueeze(-1)
-        uv_err = F.smooth_l1_loss(proj_uv * vis_mask, target_proj_uv * vis_mask)
-        vis_err = F.binary_cross_entropy_with_logits(proj_vis_logit, target_proj_vis.float())
+        valid_tok = (
+            local_mask.to(dtype=proj_uv.dtype)
+            if local_mask is not None
+            else torch.ones_like(target_proj_vis, dtype=proj_uv.dtype)
+        )
+        vis_tok = (target_proj_vis > 0.5).to(dtype=proj_uv.dtype) * valid_tok
+
+        raw_uv = F.smooth_l1_loss(proj_uv, target_proj_uv, reduction="none").mean(dim=-1)
+        uv_err = (raw_uv * vis_tok).sum() / vis_tok.sum().clamp_min(1.0)
+
+        raw_vis = F.binary_cross_entropy_with_logits(
+            proj_vis_logit, target_proj_vis.float(), reduction="none"
+        )
+        vis_err = (raw_vis * valid_tok).sum() / valid_tok.sum().clamp_min(1.0)
+
         loss_proj = uv_err + 0.5 * vis_err
         total = total + proj_weight * loss_proj
         terms["proj_2d3d"] = float(loss_proj.detach().item())
@@ -199,13 +234,13 @@ def grpo_policy_loss(
     std_r = rewards.std().clamp_min(1e-5)
     advantages = ((rewards - mean_r) / std_r).detach()
 
-    ratio = torch.exp(log_probs - old_log_probs.detach())
+    ratio = torch.exp((log_probs - old_log_probs.detach()).clamp(-20.0, 20.0))
     surr1 = ratio * advantages
     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
     policy_loss = -torch.min(surr1, surr2).mean()
 
-    # Exact low-variance Schulman KL approximation: exp(ref - cur) - (ref - cur) - 1
-    log_ratio_ref = ref_log_probs.detach() - log_probs
+    # Exact low-variance Schulman KL approximation (clamped against exp overflow)
+    log_ratio_ref = (ref_log_probs.detach() - log_probs).clamp(-20.0, 20.0)
     kl = (torch.exp(log_ratio_ref) - log_ratio_ref - 1.0).mean()
 
     total = policy_loss + kl_beta * kl
