@@ -39,7 +39,13 @@ class Mesh2TokenOutput:
     anchor_normal: torch.Tensor      # [B, 16, 3] local unit normal / axis vectors
     anchor_type_logits: torch.Tensor # [B, 16, 6] anchor physical role logits
     anchor_feat: torch.Tensor        # [B, 16, 64] local anchor geometric features
-    global_latent: torch.Tensor      # [B, 256] internal latent (used by Stage 0 aux heads)
+    global_latent: torch.Tensor      # [B, 256] internal global latent (Stage 0 aux heads)
+    anchor_latents: torch.Tensor     # [B, 16, 256] internal 16 local latents (Stage 0 aux heads)
+
+    @property
+    def all_latents(self) -> torch.Tensor:
+        """All 17 latent tokens [B, 17, 256] = [global_latent, anchor_latents]."""
+        return torch.cat([self.global_latent.unsqueeze(1), self.anchor_latents], dim=1)
 
 
 class Mesh2Token(nn.Module):
@@ -156,45 +162,116 @@ class Mesh2Token(nn.Module):
             anchor_type_logits=anchor_type_logits,
             anchor_feat=anchor_feat,
             global_latent=global_latent,
+            anchor_latents=anchor_latents,
         )
+
+
+class _ResMLPBlock(nn.Module):
+    """Pre-RMSNorm residual MLP block for high-precision 3D implicit geometry decoding."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.norm = RMSNorm(dim)
+        self.fc1 = nn.Linear(dim, dim)
+        self.fc2 = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.fc2(F.silu(self.fc1(self.norm(x))))
 
 
 class Mesh2TokenStage0AuxHeads(nn.Module):
     """Training-only Stage 0 auxiliary heads (removed when exporting part_encoder.onnx).
 
-    Provides strong geometric supervision:
-      1. Spatial occupancy prediction at arbitrary 3D query points (in mm/50).
-      2. Pairwise contact affinity heatmap between two parts' 16x16 anchor pairs.
+    Upgraded 3DShape2VecSet-style multi-latent decoder (0 extra inference params):
+      1. Cross-attends each 3D query point over ALL 17 Mesh2Token latents
+         ([global_latent, 16 anchor_latents]), eliminating the 256D single-vector
+         bottleneck and supervising all 16 local queries directly during Stage 0A.
+      2. Dual implicit geometric output:
+         - Spatial Occupancy logits (for flood-fill / watertight interior supervision)
+         - Normalized Truncated UDF in (0, 1) (100% immune to non-watertight LDraw
+           shells, open bottoms, and overlapping studs/ribs!)
+      3. Pairwise 16x16 contact affinity heatmap between two parts (Stage 0B).
     """
 
-    def __init__(self, cfg: Mesh2TokenConfig | None = None) -> None:
+    def __init__(self, cfg: Mesh2TokenConfig | None = None, max_udf_mm: float = 5.0) -> None:
         super().__init__()
         self.cfg = cfg or Mesh2TokenConfig()
+        self.max_udf_mm = float(max_udf_mm)
         c = self.cfg
-        self.query_fourier = MultiScaleFourier3D(num_bands=6)
-        occ_in = 3 + self.query_fourier.out_dim + c.d_mesh
-        self.occupancy_mlp = nn.Sequential(
-            nn.Linear(occ_in, 256),
+        d = c.d_mesh
+
+        # Anti-aliased 3D Fourier PE (max_freq_log2=4.0 avoids sub-mm MLP aliasing)
+        self.query_fourier = MultiScaleFourier3D(num_bands=8, max_freq_log2=4.0)
+        q_in = 3 + self.query_fourier.out_dim
+        self.query_proj = nn.Sequential(
+            nn.Linear(q_in, d),
             nn.SiLU(),
-            nn.Linear(256, 128),
-            nn.SiLU(),
-            nn.Linear(128, 1),
+            nn.Linear(d, d),
+            RMSNorm(d),
         )
+        # Cross-attention from Q query points to all 17 Mesh2Token latents (1 global + 16 local)
+        self.query_cross_attn = TransformerBlock(
+            dim=d,
+            n_heads=c.n_heads,
+            d_ff=d * 2,
+            kv_dim=d,
+            dropout=c.dropout,
+        )
+        self.res_blocks = nn.ModuleList([_ResMLPBlock(d) for _ in range(3)])
+        self.out_norm = RMSNorm(d)
+        self.occ_head = nn.Linear(d, 1)
+        self.udf_head = nn.Linear(d, 1)
+
         # Pairwise contact heatmap head on anchor features
         self.contact_proj_a = nn.Linear(c.anchor_feat_dim + 6, 64)
         self.contact_proj_b = nn.Linear(c.anchor_feat_dim + 6, 64)
+
+    def decode_queries(
+        self,
+        global_latent: torch.Tensor,
+        query_xyz_scaled: torch.Tensor,
+        anchor_latents: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decode (occ_logits [B, Q], udf_norm [B, Q]) by cross-attending over all 17 latents."""
+        pe = self.query_fourier(query_xyz_scaled)
+        q_tok = self.query_proj(torch.cat([query_xyz_scaled, pe], dim=-1))  # [B, Q, d]
+
+        if anchor_latents is not None:
+            latents = torch.cat([global_latent.unsqueeze(1), anchor_latents], dim=1)  # [B, 17, d]
+        else:
+            latents = global_latent.unsqueeze(1)  # [B, 1, d] backward-compatible fallback
+
+        h = self.query_cross_attn(q_tok, context=latents)
+        for block in self.res_blocks:
+            h = block(h)
+        h = self.out_norm(h)
+        occ_logits = self.occ_head(h).squeeze(-1)
+        udf_norm = torch.sigmoid(self.udf_head(h).squeeze(-1))
+        return occ_logits, udf_norm
 
     def predict_occupancy(
         self,
         global_latent: torch.Tensor,
         query_xyz_scaled: torch.Tensor,
+        anchor_latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict occupancy logits [B, Q] for 3D query points query_xyz_scaled [B, Q, 3]."""
-        Q = query_xyz_scaled.shape[1]
-        pe = self.query_fourier(query_xyz_scaled)
-        g = global_latent.unsqueeze(1).expand(-1, Q, -1)
-        x = torch.cat([query_xyz_scaled, pe, g], dim=-1)
-        return self.occupancy_mlp(x).squeeze(-1)
+        occ_logits, _ = self.decode_queries(
+            global_latent, query_xyz_scaled, anchor_latents=anchor_latents
+        )
+        return occ_logits
+
+    def predict_udf(
+        self,
+        global_latent: torch.Tensor,
+        query_xyz_scaled: torch.Tensor,
+        anchor_latents: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Predict normalized truncated UDF in (0, 1) [B, Q] (multiply by max_udf_mm for mm)."""
+        _, udf_norm = self.decode_queries(
+            global_latent, query_xyz_scaled, anchor_latents=anchor_latents
+        )
+        return udf_norm
 
     def predict_contact_heatmap(
         self,

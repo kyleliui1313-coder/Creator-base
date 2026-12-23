@@ -17,6 +17,10 @@ import torch.nn.functional as F
 
 from creator_base.context.multiscale_window import AssemblyPartState
 from creator_base.geometry.mesh_io import make_brick_mesh, sample_part_surface
+from creator_base.geometry.stage0_labels import (
+    compute_calibrated_occupancy_metrics,
+    sample_stage0_geometry_queries,
+)
 from creator_base.models.creator2 import Creator2Model
 from creator_base.models.mesh2token import Mesh2Token, Mesh2TokenStage0AuxHeads
 from creator_base.train.losses import (
@@ -117,7 +121,7 @@ class StageTrainConfig:
 
 
 class Stage0Mesh2TokenTrainer:
-    """Stage 0: Pretrain Mesh2Token (~4.2M) + Occupancy & Contact Heatmap (~1.5GB VRAM)."""
+    """Stage 0: Pretrain Mesh2Token (~4.2M) + 17-Latent Occupancy/UDF & Contact Heatmap (~1.5GB VRAM)."""
 
     def __init__(
         self,
@@ -144,8 +148,11 @@ class Stage0Mesh2TokenTrainer:
         gf_a = _to_device(batch["global_feat_a"], self.device)
         out_a = self.encoder(pts_a, gf_a)
 
-        occ_logits = self.aux_heads.predict_occupancy(
-            out_a.global_latent, _to_device(batch["occ_query_xyz"], self.device)
+        # Cross-attend over ALL 17 latents ([global_latent, 16 anchor_latents]) -> (occ_logits, udf_norm)
+        occ_logits, udf_pred = self.aux_heads.decode_queries(
+            out_a.global_latent,
+            _to_device(batch["occ_query_xyz"], self.device),
+            anchor_latents=out_a.anchor_latents,
         )
 
         contact_logits = None
@@ -162,6 +169,8 @@ class Stage0Mesh2TokenTrainer:
             out_a=out_a,
             occ_logits=occ_logits,
             occ_targets=_to_device(batch["occ_targets"], self.device),
+            udf_pred=udf_pred if "udf_targets" in batch else None,
+            udf_targets=_to_device(batch.get("udf_targets"), self.device),
             target_anchor_pos_mm=_to_device(batch.get("anchor_pos_mm"), self.device),
             target_anchor_normal=_to_device(batch.get("anchor_normal"), self.device),
             target_anchor_type=_to_device(batch.get("anchor_type"), self.device),
@@ -175,12 +184,53 @@ class Stage0Mesh2TokenTrainer:
         self.optimizer.step()
         return bd
 
+    @torch.no_grad()
+    def evaluate_batch(
+        self,
+        batch: dict[str, torch.Tensor],
+        train_pos_ratio: float | None = None,
+    ) -> dict[str, float]:
+        """Evaluate calibrated Occupancy Micro IoU/BCE and Truncated UDF MAE (in mm)."""
+        was_enc = self.encoder.training
+        was_aux = self.aux_heads.training
+        self.encoder.eval()
+        self.aux_heads.eval()
+        try:
+            pts_a = _to_device(batch["points_a"], self.device)
+            gf_a = _to_device(batch["global_feat_a"], self.device)
+            out_a = self.encoder(pts_a, gf_a)
+            occ_logits, udf_pred = self.aux_heads.decode_queries(
+                out_a.global_latent,
+                _to_device(batch["occ_query_xyz"], self.device),
+                anchor_latents=out_a.anchor_latents,
+            )
+            metrics = compute_calibrated_occupancy_metrics(
+                logits=occ_logits.cpu().numpy(),
+                targets=batch["occ_targets"].cpu().numpy(),
+                train_pos_ratio=train_pos_ratio,
+            )
+            if "udf_targets" in batch:
+                udf_tgt = batch["udf_targets"].to(self.device).float()
+                udf_mae_mm = float((udf_pred - udf_tgt).abs().mean().item() * self.aux_heads.max_udf_mm)
+                metrics["udf_mae_mm"] = udf_mae_mm
+            return metrics
+        finally:
+            if was_enc:
+                self.encoder.train()
+            if was_aux:
+                self.aux_heads.train()
+
     @staticmethod
-    def make_synthetic_batch(batch_size: int = 2, num_occ_queries: int = 32, seed: int = 0) -> dict[str, torch.Tensor]:
-        """Procedural LEGO-scale brick batch for out-of-the-box Stage 0 smoke verification."""
+    def make_synthetic_batch(
+        batch_size: int = 2,
+        num_occ_queries: int = 64,
+        seed: int = 0,
+        voxel_resolution: int = 32,
+    ) -> dict[str, torch.Tensor]:
+        """Procedural LEGO-scale brick batch with overlap-immune Flood-Fill Occupancy & exact UDF."""
         rng = random.Random(seed)
         pts_a, gf_a, pts_b, gf_b = [], [], [], []
-        occ_q, occ_y = [], []
+        occ_q, occ_y, udf_y = [], [], []
         for i in range(batch_size):
             ma = make_brick_mesh(rng.choice([1, 2, 4]), rng.choice([2, 4]), rng.choice([1, 3]))
             mb = make_brick_mesh(rng.choice([1, 2]), rng.choice([2, 3]), rng.choice([1, 3]))
@@ -191,11 +241,15 @@ class Stage0Mesh2TokenTrainer:
             pts_b.append(sb.points)
             gf_b.append(sb.global_feat)
 
-            half_ext = sa.bbox_size_mm / 100.0
-            q = np.random.default_rng(seed + i).uniform(-0.8, 0.8, size=(num_occ_queries, 3)).astype(np.float32)
-            inside = np.all(np.abs(q) <= half_ext[None, :], axis=1).astype(np.float32)
-            occ_q.append(q)
-            occ_y.append(inside)
+            geo = sample_stage0_geometry_queries(
+                ma,
+                num_queries=num_occ_queries,
+                voxel_resolution=voxel_resolution,
+                seed=seed + i,
+            )
+            occ_q.append(geo.query_xyz_scaled)
+            occ_y.append(geo.occupancy)
+            udf_y.append(geo.udf_norm)
 
         return {
             "points_a": torch.from_numpy(np.stack(pts_a)),
@@ -204,6 +258,7 @@ class Stage0Mesh2TokenTrainer:
             "global_feat_b": torch.from_numpy(np.stack(gf_b)),
             "occ_query_xyz": torch.from_numpy(np.stack(occ_q)),
             "occ_targets": torch.from_numpy(np.stack(occ_y)),
+            "udf_targets": torch.from_numpy(np.stack(udf_y)),
             "contact_heatmap_targets": torch.zeros(batch_size, 16, 16),
         }
 
