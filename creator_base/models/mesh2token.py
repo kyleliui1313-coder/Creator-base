@@ -222,9 +222,21 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
         self.occ_head = nn.Linear(d, 1)
         self.udf_head = nn.Linear(d, 1)
 
-        # Pairwise contact heatmap head on anchor features
+        # Pairwise contact heatmap head on anchor features (+ optional relative pose context)
         self.contact_proj_a = nn.Linear(c.anchor_feat_dim + 6, 64)
         self.contact_proj_b = nn.Linear(c.anchor_feat_dim + 6, 64)
+        self.rel_pose_proj = nn.Sequential(
+            nn.Linear(9, 64),  # [rel_pos_mm / 50 (3), rel_rot_6d (6)]
+            nn.SiLU(),
+            nn.Linear(64, 64),
+        )
+        # Global 448D e_part geometric & anchor-role supervision head:
+        # predicts [dx/50, dy/50, dz/50, vol_ratio, role_hist(6)] = 10 dims
+        self.e_part_geo_head = nn.Sequential(
+            nn.Linear(c.d_vocab, 128),
+            nn.SiLU(),
+            nn.Linear(128, 4 + c.num_anchor_types),
+        )
 
     def decode_queries(
         self,
@@ -273,12 +285,23 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
         )
         return udf_norm
 
+    def predict_e_part_geo(self, e_part: torch.Tensor) -> torch.Tensor:
+        """Predict [dx/50, dy/50, dz/50, vol_ratio, role_hist(6)] [B, 10] from 448D e_part."""
+        return self.e_part_geo_head(e_part)
+
     def predict_contact_heatmap(
         self,
         out_a: Mesh2TokenOutput,
         out_b: Mesh2TokenOutput,
+        rel_pos_mm: torch.Tensor | None = None,
+        rel_rot: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Predict 16x16 contact affinity logits [B, 16, 16] between part A and part B."""
+        """Predict 16x16 contact affinity logits [B, 16, 16] between part A and part B.
+
+        When `rel_pos_mm [B, 3]` and `rel_rot [B, 3, 3]` (B's pose in A's frame) are
+        provided, modulates anchor queries with relative pose context (matching
+        ContactManifoldHead) so single-placement OMR contacts are fully well-posed.
+        """
         scale = self.cfg.physical_scale_mm
         fa = torch.cat(
             [out_a.anchor_feat, out_a.anchor_pos_mm / scale, out_a.anchor_normal],
@@ -290,4 +313,9 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
         )
         qa = self.contact_proj_a(fa)
         kb = self.contact_proj_b(fb)
+        if rel_pos_mm is not None and rel_rot is not None:
+            rot_6d = torch.cat([rel_rot[..., :, 0], rel_rot[..., :, 1]], dim=-1)  # [B, 6]
+            pose_in = torch.cat([rel_pos_mm / scale, rot_6d], dim=-1)  # [B, 9]
+            pose_ctx = self.rel_pose_proj(pose_in).unsqueeze(1)  # [B, 1, 64]
+            qa = qa + pose_ctx
         return torch.matmul(qa, kb.transpose(-2, -1)) / math.sqrt(64.0)

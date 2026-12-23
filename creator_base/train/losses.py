@@ -20,70 +20,346 @@ class LossBreakdown:
     terms: dict[str, float]
 
 
+@torch.no_grad()
+def match_anchors_hungarian(
+    pred_pos_mm: torch.Tensor,
+    pred_normal: torch.Tensor,
+    pred_type_logits: torch.Tensor,
+    target_pos_mm: torch.Tensor,
+    target_normal: torch.Tensor,
+    target_type: torch.Tensor,
+    target_valid: torch.Tensor | None = None,
+    pos_cost_scale_mm: float = 10.0,
+    normal_cost_weight: float = 0.5,
+    type_cost_weight: float = 0.3,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Optimal 1-to-1 Hungarian bipartite matching between 16 predicted anchors and valid GT anchors.
+
+    Returns a list of length B where entry b is `(pred_idx, gt_idx)` (1D LongTensors on
+    `pred_pos_mm.device`) pairing each valid GT anchor with its optimal predicted slot.
+    """
+    try:
+        from scipy.optimize import linear_sum_assignment
+    except ImportError:
+        linear_sum_assignment = None
+
+    B, K, _ = pred_pos_mm.shape
+    device = pred_pos_mm.device
+    tgt_n = F.normalize(target_normal.float(), p=2, dim=-1, eps=1e-6)
+    pred_n = F.normalize(pred_normal.float(), p=2, dim=-1, eps=1e-6)
+    log_probs = F.log_softmax(pred_type_logits.float(), dim=-1)  # [B, K, C]
+
+    matches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for b in range(B):
+        if target_valid is not None:
+            valid_gt = torch.nonzero(target_valid[b].to(torch.bool), as_tuple=False).squeeze(-1)
+        else:
+            valid_gt = torch.arange(target_pos_mm.shape[1], device=device)
+
+        m = int(valid_gt.numel())
+        if m == 0:
+            empty = torch.zeros(0, dtype=torch.long, device=device)
+            matches.append((empty, empty))
+            continue
+
+        p_pos = pred_pos_mm[b].float()              # [K, 3]
+        t_pos = target_pos_mm[b, valid_gt].float()  # [M, 3]
+        pos_cost = torch.cdist(p_pos, t_pos, p=2) / float(pos_cost_scale_mm)  # [K, M]
+
+        cos = torch.matmul(pred_n[b], tgt_n[b, valid_gt].transpose(0, 1)).clamp(-1.0, 1.0)
+        norm_cost = 1.0 - cos  # [K, M]
+
+        t_cls = target_type[b, valid_gt].long()  # [M]
+        type_cost = (-log_probs[b][:, t_cls]).clamp(0.0, 5.0)  # [K, M]
+
+        cost = (pos_cost + normal_cost_weight * norm_cost + type_cost_weight * type_cost).cpu().numpy()
+        if linear_sum_assignment is not None:
+            row_ind, col_ind = linear_sum_assignment(cost)
+            p_idx = torch.as_tensor(row_ind, dtype=torch.long, device=device)
+            g_idx = valid_gt[torch.as_tensor(col_ind, dtype=torch.long, device=device)]
+        else:
+            # Deterministic greedy fallback if scipy is unavailable
+            used_r: set[int] = set()
+            used_c: set[int] = set()
+            p_list: list[int] = []
+            c_list: list[int] = []
+            flat_order = cost.reshape(-1).argsort()
+            n_cols = cost.shape[1]
+            for flat_i in flat_order:
+                r = int(flat_i // n_cols)
+                c = int(flat_i % n_cols)
+                if r in used_r or c in used_c:
+                    continue
+                used_r.add(r)
+                used_c.add(c)
+                p_list.append(r)
+                c_list.append(c)
+                if len(p_list) == min(K, m):
+                    break
+            p_idx = torch.as_tensor(p_list, dtype=torch.long, device=device)
+            g_idx = valid_gt[torch.as_tensor(c_list, dtype=torch.long, device=device)]
+        matches.append((p_idx, g_idx))
+    return matches
+
+
+def align_contact_heatmap_targets(
+    contact_targets: torch.Tensor,
+    matches_a: list[tuple[torch.Tensor, torch.Tensor]],
+    matches_b: list[tuple[torch.Tensor, torch.Tensor]],
+) -> torch.Tensor:
+    """Remap GT 16x16 contact targets from (gt_a, gt_b) into Hungarian-matched (pred_a, pred_b) slots."""
+    B, Ka, Kb = contact_targets.shape
+    aligned = torch.zeros_like(contact_targets, dtype=torch.float32)
+    for b in range(B):
+        pa, ga = matches_a[b]
+        pb, gb = matches_b[b]
+        if pa.numel() == 0 or pb.numel() == 0:
+            continue
+        sub = contact_targets[b].float()[ga][:, gb]  # [Ma, Mb]
+        aligned[b, pa[:, None], pb[None, :]] = sub
+    return aligned
+
+
+def _anchor_set_loss(
+    out: Mesh2TokenOutput,
+    target_pos_mm: torch.Tensor,
+    target_normal: torch.Tensor | None,
+    target_type: torch.Tensor | None,
+    target_valid: torch.Tensor | None,
+    use_hungarian: bool,
+    unmatched_chamfer_weight: float,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    list[tuple[torch.Tensor, torch.Tensor]] | None,
+]:
+    """Compute matched (pos, normal, type) anchor losses + optional unmatched Chamfer grounding."""
+    B, K, _ = out.anchor_pos_mm.shape
+    device = out.anchor_pos_mm.device
+
+    if not use_hungarian:
+        loss_pos = F.smooth_l1_loss(
+            out.anchor_pos_mm / PHYSICAL_SCALE_MM,
+            target_pos_mm / PHYSICAL_SCALE_MM,
+        )
+        loss_norm = None
+        if target_normal is not None:
+            cos_sim = (out.anchor_normal * F.normalize(target_normal, p=2, dim=-1)).sum(dim=-1)
+            loss_norm = (1.0 - cos_sim).mean()
+        loss_type = None
+        if target_type is not None:
+            loss_type = F.cross_entropy(
+                out.anchor_type_logits.reshape(-1, out.anchor_type_logits.shape[-1]),
+                target_type.reshape(-1),
+            )
+        return loss_pos, loss_norm, loss_type, None
+
+    t_norm = (
+        target_normal
+        if target_normal is not None
+        else torch.zeros_like(out.anchor_normal)
+    )
+    t_type = (
+        target_type
+        if target_type is not None
+        else torch.zeros((B, K), dtype=torch.long, device=device)
+    )
+    matches = match_anchors_hungarian(
+        pred_pos_mm=out.anchor_pos_mm,
+        pred_normal=out.anchor_normal,
+        pred_type_logits=out.anchor_type_logits,
+        target_pos_mm=target_pos_mm,
+        target_normal=t_norm,
+        target_type=t_type,
+        target_valid=target_valid,
+    )
+
+    pos_losses: list[torch.Tensor] = []
+    norm_losses: list[torch.Tensor] = []
+    type_losses: list[torch.Tensor] = []
+    chamfer_losses: list[torch.Tensor] = []
+
+    for b in range(B):
+        p_idx, g_idx = matches[b]
+        if p_idx.numel() == 0:
+            continue
+        pos_losses.append(
+            F.smooth_l1_loss(
+                out.anchor_pos_mm[b, p_idx] / PHYSICAL_SCALE_MM,
+                target_pos_mm[b, g_idx] / PHYSICAL_SCALE_MM,
+                beta=0.02,  # 1.0 mm L2->L1 transition for sub-mm anchor precision
+            )
+        )
+        if target_normal is not None:
+            tn = F.normalize(target_normal[b, g_idx].float(), p=2, dim=-1, eps=1e-6)
+            cos = (out.anchor_normal[b, p_idx] * tn).sum(dim=-1)
+            norm_losses.append((1.0 - cos).mean())
+        if target_type is not None:
+            type_losses.append(
+                F.cross_entropy(out.anchor_type_logits[b, p_idx], target_type[b, g_idx].long())
+            )
+
+        # Keep unmatched predicted slots grounded on real connectors (prevents drift to infinity)
+        if unmatched_chamfer_weight > 0.0 and p_idx.numel() < K:
+            matched_mask = torch.zeros(K, dtype=torch.bool, device=device)
+            matched_mask[p_idx] = True
+            unmatched_pos = out.anchor_pos_mm[b, ~matched_mask] / PHYSICAL_SCALE_MM
+            gt_valid_pos = target_pos_mm[b, g_idx] / PHYSICAL_SCALE_MM
+            dists = torch.cdist(unmatched_pos, gt_valid_pos, p=2)  # [U, M]
+            chamfer_losses.append(dists.min(dim=-1).values.mean())
+
+    zero = out.anchor_pos_mm.new_tensor(0.0)
+    loss_pos = torch.stack(pos_losses).mean() if pos_losses else zero
+    if chamfer_losses:
+        loss_pos = loss_pos + float(unmatched_chamfer_weight) * torch.stack(chamfer_losses).mean()
+    loss_norm = torch.stack(norm_losses).mean() if norm_losses else None
+    loss_type = torch.stack(type_losses).mean() if type_losses else None
+    return loss_pos, loss_norm, loss_type, matches
+
+
 def stage0_mesh2token_loss(
     out_a: Mesh2TokenOutput,
-    occ_logits: torch.Tensor,
-    occ_targets: torch.Tensor,
+    occ_logits: torch.Tensor | None = None,
+    occ_targets: torch.Tensor | None = None,
     udf_pred: torch.Tensor | None = None,
     udf_targets: torch.Tensor | None = None,
     target_anchor_pos_mm: torch.Tensor | None = None,
     target_anchor_normal: torch.Tensor | None = None,
     target_anchor_type: torch.Tensor | None = None,
+    target_anchor_valid: torch.Tensor | None = None,
+    out_b: Mesh2TokenOutput | None = None,
+    target_anchor_pos_mm_b: torch.Tensor | None = None,
+    target_anchor_normal_b: torch.Tensor | None = None,
+    target_anchor_type_b: torch.Tensor | None = None,
+    target_anchor_valid_b: torch.Tensor | None = None,
     contact_heatmap_logits: torch.Tensor | None = None,
     contact_heatmap_targets: torch.Tensor | None = None,
+    e_part_geo_pred: torch.Tensor | None = None,
+    target_e_part_geo: torch.Tensor | None = None,
+    e_part_view2: torch.Tensor | None = None,
+    occ_weight: float = 1.0,
     dice_weight: float = 0.5,
     udf_weight: float = 2.0,
+    anchor_pos_weight: float = 2.0,
+    anchor_normal_weight: float = 0.5,
+    anchor_type_weight: float = 0.5,
+    contact_weight: float = 1.5,
+    contact_pos_weight: float = 12.0,
+    e_part_geo_weight: float = 0.5,
+    e_part_inv_weight: float = 0.25,
+    use_hungarian: bool = False,
+    unmatched_chamfer_weight: float = 0.15,
 ) -> LossBreakdown:
-    """Stage 0 geometric supervision: Occupancy (BCE + Soft Dice) + Truncated UDF + Anchors + Contact."""
+    """Unified Stage 0A (Occupancy + UDF) and Stage 0B (Hungarian Anchors + Contact + e_part) loss."""
     terms: dict[str, float] = {}
-    occ_y = occ_targets.float()
-    loss_occ = F.binary_cross_entropy_with_logits(occ_logits, occ_y)
-    total = loss_occ
-    terms["occ_bce"] = float(loss_occ.detach().item())
+    total = out_a.e_part.new_tensor(0.0)
 
-    # Soft Dice directly optimizes IoU on natural imbalanced distributions without 50/50 prior shift
-    if dice_weight > 0.0:
-        probs = torch.sigmoid(occ_logits)
-        inter = (probs * occ_y).sum(dim=-1)
-        denom = probs.sum(dim=-1) + occ_y.sum(dim=-1)
-        loss_dice = (1.0 - (2.0 * inter + 1.0) / (denom + 1.0)).mean()
-        total = total + float(dice_weight) * loss_dice
-        terms["occ_dice"] = float(loss_dice.detach().item())
+    # 1) Stage 0A spatial Occupancy (BCE + Soft Dice) & Truncated UDF (also used for Stage 0B replay)
+    if occ_logits is not None and occ_targets is not None and occ_weight > 0.0:
+        occ_y = occ_targets.float()
+        loss_occ = F.binary_cross_entropy_with_logits(occ_logits, occ_y)
+        total = total + float(occ_weight) * loss_occ
+        terms["occ_bce"] = float(loss_occ.detach().item())
 
-    # Truncated UDF loss (100% immune to non-watertight LDraw meshes & overlapping sub-solids)
-    if udf_pred is not None and udf_targets is not None:
+        if dice_weight > 0.0:
+            probs = torch.sigmoid(occ_logits)
+            inter = (probs * occ_y).sum(dim=-1)
+            denom = probs.sum(dim=-1) + occ_y.sum(dim=-1)
+            loss_dice = (1.0 - (2.0 * inter + 1.0) / (denom + 1.0)).mean()
+            total = total + float(occ_weight) * float(dice_weight) * loss_dice
+            terms["occ_dice"] = float(loss_dice.detach().item())
+
+    if udf_pred is not None and udf_targets is not None and udf_weight > 0.0:
         loss_udf = F.smooth_l1_loss(udf_pred, udf_targets.float(), beta=0.05)
         total = total + float(udf_weight) * loss_udf
         terms["udf_l1"] = float(loss_udf.detach().item())
 
+    # 2) Stage 0B Local Contact Anchors (part A, and optionally part B)
+    matches_a: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+    matches_b: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+
+    pos_parts: list[torch.Tensor] = []
+    norm_parts: list[torch.Tensor] = []
+    type_parts: list[torch.Tensor] = []
+
     if target_anchor_pos_mm is not None:
-        loss_pos = F.smooth_l1_loss(
-            out_a.anchor_pos_mm / PHYSICAL_SCALE_MM,
-            target_anchor_pos_mm / PHYSICAL_SCALE_MM,
+        lp_a, ln_a, lt_a, matches_a = _anchor_set_loss(
+            out=out_a,
+            target_pos_mm=target_anchor_pos_mm,
+            target_normal=target_anchor_normal,
+            target_type=target_anchor_type,
+            target_valid=target_anchor_valid,
+            use_hungarian=use_hungarian,
+            unmatched_chamfer_weight=unmatched_chamfer_weight,
         )
-        total = total + loss_pos
+        pos_parts.append(lp_a)
+        if ln_a is not None:
+            norm_parts.append(ln_a)
+        if lt_a is not None:
+            type_parts.append(lt_a)
+
+    if out_b is not None and target_anchor_pos_mm_b is not None:
+        lp_b, ln_b, lt_b, matches_b = _anchor_set_loss(
+            out=out_b,
+            target_pos_mm=target_anchor_pos_mm_b,
+            target_normal=target_anchor_normal_b,
+            target_type=target_anchor_type_b,
+            target_valid=target_anchor_valid_b,
+            use_hungarian=use_hungarian,
+            unmatched_chamfer_weight=unmatched_chamfer_weight,
+        )
+        pos_parts.append(lp_b)
+        if ln_b is not None:
+            norm_parts.append(ln_b)
+        if lt_b is not None:
+            type_parts.append(lt_b)
+
+    if pos_parts:
+        loss_pos = torch.stack(pos_parts).mean()
+        total = total + float(anchor_pos_weight) * loss_pos
         terms["anchor_pos"] = float(loss_pos.detach().item())
-
-    if target_anchor_normal is not None:
-        cos_sim = (out_a.anchor_normal * F.normalize(target_anchor_normal, p=2, dim=-1)).sum(dim=-1)
-        loss_norm = (1.0 - cos_sim).mean()
-        total = total + 0.5 * loss_norm
+    if norm_parts:
+        loss_norm = torch.stack(norm_parts).mean()
+        total = total + float(anchor_normal_weight) * loss_norm
         terms["anchor_normal"] = float(loss_norm.detach().item())
-
-    if target_anchor_type is not None:
-        loss_type = F.cross_entropy(
-            out_a.anchor_type_logits.reshape(-1, out_a.anchor_type_logits.shape[-1]),
-            target_anchor_type.reshape(-1),
-        )
-        total = total + 0.5 * loss_type
+    if type_parts:
+        loss_type = torch.stack(type_parts).mean()
+        total = total + float(anchor_type_weight) * loss_type
         terms["anchor_type"] = float(loss_type.detach().item())
 
-    if contact_heatmap_logits is not None and contact_heatmap_targets is not None:
+    # 3) Stage 0B 16x16 Pairwise Contact Affinity Heatmap (Hungarian-slot-aligned when matched!)
+    if contact_heatmap_logits is not None and contact_heatmap_targets is not None and contact_weight > 0.0:
+        hm_targets = contact_heatmap_targets.float()
+        if use_hungarian and matches_a is not None and matches_b is not None:
+            hm_targets = align_contact_heatmap_targets(hm_targets, matches_a, matches_b)
+        pos_w = contact_heatmap_logits.new_tensor(float(contact_pos_weight))
         loss_hm = F.binary_cross_entropy_with_logits(
-            contact_heatmap_logits, contact_heatmap_targets.float()
+            contact_heatmap_logits, hm_targets, pos_weight=pos_w
         )
-        total = total + loss_hm
+        total = total + float(contact_weight) * loss_hm
         terms["contact_heatmap"] = float(loss_hm.detach().item())
+
+    # 4) Global 448D e_part geometric & resampling-invariance supervision (for E_vocab retrieval)
+    if e_part_geo_pred is not None and target_e_part_geo is not None and e_part_geo_weight > 0.0:
+        loss_eg = F.smooth_l1_loss(e_part_geo_pred, target_e_part_geo.float(), beta=0.05)
+        total = total + float(e_part_geo_weight) * loss_eg
+        terms["e_part_geo"] = float(loss_eg.detach().item())
+
+    if e_part_view2 is not None and e_part_inv_weight > 0.0:
+        z1 = F.normalize(out_a.e_part, p=2, dim=-1)
+        z2 = F.normalize(e_part_view2, p=2, dim=-1)
+        if z1.shape[0] >= 2:
+            # Symmetric InfoNCE across batch encourages part discrimination + sampling invariance
+            logits_12 = torch.matmul(z1, z2.transpose(0, 1)) / 0.1
+            labels = torch.arange(z1.shape[0], device=z1.device)
+            loss_inv = 0.5 * (
+                F.cross_entropy(logits_12, labels) + F.cross_entropy(logits_12.transpose(0, 1), labels)
+            )
+        else:
+            loss_inv = (1.0 - (z1 * z2).sum(dim=-1)).mean()
+        total = total + float(e_part_inv_weight) * loss_inv
+        terms["e_part_inv"] = float(loss_inv.detach().item())
 
     terms["total"] = float(total.detach().item())
     return LossBreakdown(total=total, terms=terms)
