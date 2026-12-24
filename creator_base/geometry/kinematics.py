@@ -178,3 +178,49 @@ def contact_manifold_to_world_pose(
     child_quat_xyzw = rotmat_to_quat_np(R_child)
     approach_vec = (-F_p_world[:, 2]).astype(np.float32)
     return child_pos_mm.astype(np.float32), child_quat_xyzw, approach_vec
+
+
+def world_pose_to_contact_manifold(
+    parent_pos_mm: np.ndarray,
+    parent_quat_xyzw: np.ndarray,
+    parent_anchor_pos_mm: np.ndarray,
+    parent_anchor_normal: np.ndarray,
+    child_pos_mm: np.ndarray,
+    child_quat_xyzw: np.ndarray,
+    child_anchor_pos_mm: np.ndarray,
+    child_anchor_normal: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact analytical inverse of `contact_manifold_to_world_pose`.
+
+    Recovers `(cos_sin [2], delta_mm [3])` in the parent anchor's local frame `F_p_world`
+    so Stage 1/2 contact-manifold supervision matches inference kinematics to `<1e-5 mm`.
+    """
+    R_parent = quat_to_rotmat_np(parent_quat_xyzw).astype(np.float64)
+    p_parent = np.asarray(parent_pos_mm, dtype=np.float64)
+    R_child = quat_to_rotmat_np(child_quat_xyzw).astype(np.float64)
+    p_child = np.asarray(child_pos_mm, dtype=np.float64)
+
+    F_p_local = _orthonormal_frame_from_normal(np.asarray(parent_anchor_normal, dtype=np.float64))
+    F_p_world = R_parent @ F_p_local
+    F_c_local = _orthonormal_frame_from_normal(-np.asarray(child_anchor_normal, dtype=np.float64))
+
+    # Invert R_child = F_p_world @ R_spin @ F_c_local.T -> R_spin = F_p_world.T @ R_child @ F_c_local
+    R_spin = F_p_world.T @ R_child @ F_c_local
+    cos_raw = 0.5 * (R_spin[0, 0] + R_spin[1, 1])
+    sin_raw = 0.5 * (R_spin[1, 0] - R_spin[0, 1])
+    norm_cs = math.hypot(cos_raw, sin_raw)
+    if norm_cs > 1e-8:
+        cos_theta = cos_raw / norm_cs
+        sin_theta = sin_raw / norm_cs
+    else:
+        cos_theta, sin_theta = 1.0, 0.0
+
+    # Invert anchor coincidence + micro-displacement delta in F_p_world
+    anchor_p_world = p_parent + R_parent @ np.asarray(parent_anchor_pos_mm, dtype=np.float64)
+    anchor_c_world = p_child + R_child @ np.asarray(child_anchor_pos_mm, dtype=np.float64)
+    delta_mm = F_p_world.T @ (anchor_c_world - anchor_p_world)
+
+    return (
+        np.array([cos_theta, sin_theta], dtype=np.float32),
+        delta_mm.astype(np.float32),
+    )

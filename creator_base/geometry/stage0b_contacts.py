@@ -49,6 +49,78 @@ _COAXIAL_ROLES: frozenset[int] = frozenset(
     {ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["tube_hole"]}
 )
 
+# Explicitly incompatible connector role pairs (negative supervision for pose-free compatibility).
+# Pairs in neither COMPATIBLE_ROLE_PAIRS nor INCOMPATIBLE_ROLE_PAIRS are masked out (ignored).
+INCOMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (ROLE_TO_ID["stud"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["stud"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["stud"], ROLE_TO_ID["ball_joint"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["ball_joint"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["flat_face"], ROLE_TO_ID["ball_joint"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["flat_face"]),
+        *[
+            (ROLE_TO_ID["smooth_outer"], r)
+            for r in range(len(ROLE_TO_ID))
+        ],
+        *[
+            (r, ROLE_TO_ID["smooth_outer"])
+            for r in range(len(ROLE_TO_ID))
+        ],
+    }
+)
+
+
+def _build_role_compat_lut() -> tuple[np.ndarray, np.ndarray]:
+    """Build [6, 6] (target, valid_mask) lookup tables for pose-free role compatibility."""
+    n = len(ROLE_TO_ID)
+    tgt = np.zeros((n, n), dtype=np.float32)
+    mask = np.zeros((n, n), dtype=np.float32)
+    for ra, rb in COMPATIBLE_ROLE_PAIRS:
+        tgt[ra, rb] = 1.0
+        mask[ra, rb] = 1.0
+    for ra, rb in INCOMPATIBLE_ROLE_PAIRS:
+        if (ra, rb) not in COMPATIBLE_ROLE_PAIRS:
+            tgt[ra, rb] = 0.0
+            mask[ra, rb] = 1.0
+    return tgt, mask
+
+
+_ROLE_COMPAT_TGT_NP, _ROLE_COMPAT_MASK_NP = _build_role_compat_lut()
+
+
+def build_pose_free_compatibility_targets(
+    role_a: np.ndarray,
+    valid_a: np.ndarray,
+    role_b: np.ndarray,
+    valid_b: np.ndarray,
+    observed_contact: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build three-state (target, mask) [..., Ka, Kb] for pose-free connector compatibility.
+
+    - Known physically compatible role pairs -> target=1, mask=1
+    - Known physically incompatible role pairs -> target=0, mask=1
+    - Uncertain role pairs or padded anchor slots -> mask=0 (ignored in loss)
+    - Any empirically observed real OMR positive contact -> overrides to target=1, mask=1
+    """
+    ra = np.asarray(role_a, dtype=np.int64)
+    rb = np.asarray(role_b, dtype=np.int64)
+    va = np.asarray(valid_a, dtype=bool)
+    vb = np.asarray(valid_b, dtype=bool)
+    pair_valid = va[..., :, None] & vb[..., None, :]
+
+    tgt = _ROLE_COMPAT_TGT_NP[ra[..., :, None], rb[..., None, :]].copy()
+    mask = (_ROLE_COMPAT_MASK_NP[ra[..., :, None], rb[..., None, :]] * pair_valid.astype(np.float32)).copy()
+
+    if observed_contact is not None:
+        obs = np.asarray(observed_contact, dtype=np.float32) > 0.5
+        tgt = np.where(obs & pair_valid, 1.0, tgt)
+        mask = np.where(obs & pair_valid, 1.0, mask)
+    return tgt.astype(np.float32), mask.astype(np.float32)
+
 
 @dataclass
 class PlacedPartInstance:

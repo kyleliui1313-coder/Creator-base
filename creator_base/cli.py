@@ -63,13 +63,37 @@ def cmd_prep_stage0b(args: argparse.Namespace) -> None:
         omr_dir=args.omr_dir,
         out_dir=args.out_dir,
         splits_lock_path=args.splits_lock,
+        stage0a_split_path=args.stage0a_split,
         num_replay_queries=args.num_replay_queries,
         voxel_resolution=args.voxel_resolution,
         neg_ratio=args.neg_ratio,
         max_pairs_per_set=args.max_pairs_per_set,
         max_sets=args.max_sets,
+        unseen_part_val_fraction=args.unseen_part_val_fraction,
+        unseen_part_test_fraction=args.unseen_part_test_fraction,
+        drop_sets_with_excluded_parts=args.drop_sets_with_excluded_parts,
     )
     print(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
+def _load_tier_loaders(
+    data_dir: str | Path,
+    split_prefix: str,
+    batch_size: int,
+    num_replay_queries: int,
+    num_workers: int,
+) -> dict:
+    from torch.utils.data import DataLoader
+
+    root = Path(data_dir)
+    loaders = {}
+    for tier in ("unseen_sets", "one_unseen", "both_unseen"):
+        name = f"{split_prefix}_{tier}"
+        if (root / f"pairs_{name}.pt").is_file():
+            ds = Stage0BDataset(root, split=name, num_replay_queries=num_replay_queries, augment_views=False)
+            if len(ds) > 0:
+                loaders[name] = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    return loaders
 
 
 def cmd_train_stage0b(args: argparse.Namespace) -> None:
@@ -86,6 +110,7 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         udf_replay_weight=args.udf_replay_weight,
         contact_pos_weight=args.contact_pos_weight,
         contact_distance_scale_mm=args.contact_distance_scale_mm,
+        compat_weight=args.compat_weight,
     )
     trainer = Stage0BContactTrainer(model.mesh2token, aux, s0b_cfg)
     if args.init_stage0a:
@@ -93,7 +118,7 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         print(f"Loaded Stage 0A checkpoint: {json.dumps(rep)}")
 
     train_ds = Stage0BDataset(args.data_dir, split="train", num_replay_queries=args.num_replay_queries)
-    val_ds = Stage0BDataset(args.data_dir, split="val", num_replay_queries=args.num_replay_queries)
+    val_ds = Stage0BDataset(args.data_dir, split="val", num_replay_queries=args.num_replay_queries, augment_views=False)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -106,9 +131,82 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         if len(val_ds) > 0
         else None
     )
-    history = trainer.fit(train_loader, val_loader=val_loader, epochs=args.epochs, out_dir=args.out_dir)
+    extra_val = _load_tier_loaders(
+        args.data_dir, "val", args.batch_size, args.num_replay_queries, args.num_workers
+    )
+    history = trainer.fit(
+        train_loader,
+        val_loader=val_loader,
+        epochs=args.epochs,
+        out_dir=args.out_dir,
+        extra_val_loaders=extra_val or None,
+        geo_retention_cache=args.geo_retention_cache,
+    )
     for row in history:
         print(json.dumps(row))
+
+
+def cmd_eval_stage0b(args: argparse.Namespace) -> None:
+    from torch.utils.data import DataLoader
+
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    s0b_cfg = Stage0BConfig(
+        device=args.device,
+        contact_distance_scale_mm=args.contact_distance_scale_mm,
+    )
+    trainer = Stage0BContactTrainer(model.mesh2token, aux, s0b_cfg)
+    rep = trainer.load_stage0a_checkpoint(args.ckpt)
+
+    results: dict = {"checkpoint_load": rep}
+    val_ds = Stage0BDataset(args.data_dir, split="val", num_replay_queries=args.num_replay_queries, augment_views=False)
+    thr = trainer.best_contact_threshold
+    if len(val_ds) > 0:
+        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+        val_res = trainer.evaluate_loader(val_loader, prefix="val", tune_threshold=True)
+        thr = float(val_res.get("val_cal_threshold", thr))
+        results["val"] = val_res
+        for name, loader in _load_tier_loaders(
+            args.data_dir, "val", args.batch_size, args.num_replay_queries, 0
+        ).items():
+            results[name] = trainer.evaluate_loader(loader, prefix=name, contact_threshold=thr, tune_threshold=False)
+
+    if args.include_test:
+        test_ds = Stage0BDataset(args.data_dir, split="test", num_replay_queries=args.num_replay_queries, augment_views=False)
+        if len(test_ds) > 0:
+            test_loader = DataLoader(test_ds, batch_size=args.batch_size, shuffle=False)
+            results["test"] = trainer.evaluate_loader(test_loader, prefix="test", contact_threshold=thr, tune_threshold=False)
+            for name, loader in _load_tier_loaders(
+                args.data_dir, "test", args.batch_size, args.num_replay_queries, 0
+            ).items():
+                results[name] = trainer.evaluate_loader(loader, prefix=name, contact_threshold=thr, tune_threshold=False)
+
+    if args.geo_retention_cache:
+        results["geometry_retention"] = trainer.evaluate_geometry_retention(args.geo_retention_cache)
+
+    parts_path = Path(args.data_dir) / "parts_cache.pt"
+    if parts_path.is_file():
+        results["epart_retrieval"] = trainer.evaluate_epart_retrieval(parts_path)
+
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2, ensure_ascii=False)
+    print(json.dumps(results, indent=2, ensure_ascii=False))
+
+
+def cmd_eval_epart(args: argparse.Namespace) -> None:
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    trainer = Stage0BContactTrainer(model.mesh2token, aux, Stage0BConfig(device=args.device))
+    rep = trainer.load_stage0a_checkpoint(args.ckpt)
+    res = {
+        "checkpoint_load": rep,
+        "epart_retrieval": trainer.evaluate_epart_retrieval(args.parts_cache, max_parts=args.max_parts),
+    }
+    print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 def cmd_demo_assemble(steps: int, out_jsonl: str | None) -> None:
@@ -152,18 +250,22 @@ def main() -> None:
     p_s0b = sub.add_parser("smoke-stage0b", help="Run synthetic Stage 0B anchor & contact smoke training")
     p_s0b.add_argument("--steps", type=int, default=3)
 
-    p_prep = sub.add_parser("prep-stage0b", help="Prepare Stage 0B cached parts, anchors & OMR contact pairs")
+    p_prep = sub.add_parser("prep-stage0b", help="Prepare zero-leakage 4-tier Stage 0B parts & OMR contact pairs")
     p_prep.add_argument("--ldraw-dir", type=str, required=True)
     p_prep.add_argument("--omr-dir", type=str, required=True)
     p_prep.add_argument("--out-dir", type=str, required=True)
     p_prep.add_argument("--splits-lock", type=str, default=None)
+    p_prep.add_argument("--stage0a-split", type=str, default=None)
     p_prep.add_argument("--num-replay-queries", type=int, default=512)
     p_prep.add_argument("--voxel-resolution", type=int, default=64)
     p_prep.add_argument("--neg-ratio", type=float, default=0.5)
     p_prep.add_argument("--max-pairs-per-set", type=int, default=512)
     p_prep.add_argument("--max-sets", type=int, default=None)
+    p_prep.add_argument("--unseen-part-val-fraction", type=float, default=0.08)
+    p_prep.add_argument("--unseen-part-test-fraction", type=float, default=0.08)
+    p_prep.add_argument("--drop-sets-with-excluded-parts", action="store_true")
 
-    p_tr = sub.add_parser("train-stage0b", help="Train Stage 0B anchors + 16x16 contact manifold")
+    p_tr = sub.add_parser("train-stage0b", help="Train Stage 0B anchors + pose-free compat + 16x16 contact")
     p_tr.add_argument("--data-dir", type=str, required=True)
     p_tr.add_argument("--out-dir", type=str, required=True)
     p_tr.add_argument("--init-stage0a", type=str, default=None)
@@ -177,8 +279,29 @@ def main() -> None:
     p_tr.add_argument("--num-replay-queries", type=int, default=256)
     p_tr.add_argument("--occ-replay-weight", type=float, default=0.25)
     p_tr.add_argument("--udf-replay-weight", type=float, default=0.5)
-    p_tr.add_argument("--contact-pos-weight", type=float, default=12.0)
-    p_tr.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
+    p_tr.add_argument("--contact-pos-weight", type=float, default=16.0)
+    p_tr.add_argument("--contact-distance-scale-mm", type=float, default=5.0)
+    p_tr.add_argument("--compat-weight", type=float, default=0.5)
+    p_tr.add_argument("--geo-retention-cache", type=str, default=None)
+
+    p_ev = sub.add_parser("eval-stage0b", help="Run 4-tier calibrated Stage 0B + geometry retention evaluation")
+    p_ev.add_argument("--ckpt", type=str, required=True)
+    p_ev.add_argument("--data-dir", type=str, required=True)
+    p_ev.add_argument("--config", type=str, default=None)
+    p_ev.add_argument("--batch-size", type=int, default=32)
+    p_ev.add_argument("--device", type=str, default="cuda")
+    p_ev.add_argument("--num-replay-queries", type=int, default=256)
+    p_ev.add_argument("--contact-distance-scale-mm", type=float, default=5.0)
+    p_ev.add_argument("--geo-retention-cache", type=str, default=None)
+    p_ev.add_argument("--include-test", action="store_true")
+    p_ev.add_argument("--out-json", type=str, default=None)
+
+    p_ep = sub.add_parser("eval-epart", help="Measure 448D e_part cross-view retrieval Top-1/Top-5/MRR")
+    p_ep.add_argument("--ckpt", type=str, required=True)
+    p_ep.add_argument("--parts-cache", type=str, required=True)
+    p_ep.add_argument("--config", type=str, default=None)
+    p_ep.add_argument("--device", type=str, default="cuda")
+    p_ep.add_argument("--max-parts", type=int, default=None)
 
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
@@ -199,6 +322,10 @@ def main() -> None:
         cmd_prep_stage0b(args)
     elif args.command == "train-stage0b":
         cmd_train_stage0b(args)
+    elif args.command == "eval-stage0b":
+        cmd_eval_stage0b(args)
+    elif args.command == "eval-epart":
+        cmd_eval_epart(args)
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":

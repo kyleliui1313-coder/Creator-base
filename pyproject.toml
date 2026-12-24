@@ -42,4 +42,5 @@ include = ["creator_base*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
