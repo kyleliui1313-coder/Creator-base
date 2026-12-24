@@ -22,7 +22,20 @@ from creator_base.train.stage0b import (
     prepare_stage0b_dataset,
     repartition_stage0b_cache,
 )
-from creator_base.train.stages import Stage0Mesh2TokenTrainer
+from creator_base.train.stage1 import (
+    Stage1PartBank,
+    Stage1SequenceDataset,
+    collate_stage1_batch,
+    evaluate_stage1_loader,
+    evaluate_stage1_rollout,
+    fit_stage1,
+    prepare_stage1_dataset,
+)
+from creator_base.train.stages import (
+    Stage0Mesh2TokenTrainer,
+    Stage1MicrostructureTrainer,
+    StageTrainConfig,
+)
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab
 
 
@@ -233,6 +246,153 @@ def cmd_eval_epart(args: argparse.Namespace) -> None:
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_prep_stage1(args: argparse.Namespace) -> None:
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    connector = None
+    if getattr(args, "connector_dir", None):
+        from creator_base.connectors import Pilot
+
+        connector = Pilot(args.connector_dir)
+    meta = prepare_stage1_dataset(
+        omr_dir=args.omr_dir,
+        parts_cache_path=args.parts_cache,
+        stage0b_ckpt=args.stage0b_ckpt,
+        out_dir=args.out_dir,
+        encoder=model.mesh2token,
+        splits_lock_path=args.splits_lock,
+        stage0b_meta_path=args.stage0b_meta,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        connector=connector,
+        allow_unassigned_sets=bool(getattr(args, "allow_unassigned_sets", False)),
+        device=args.device,
+        max_sets=args.max_sets,
+        max_steps_per_set=args.max_steps_per_set,
+        max_prior_parts=args.max_prior_parts,
+        seed=args.seed,
+    )
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
+def cmd_train_stage1(args: argparse.Namespace) -> None:
+    from functools import partial
+    from torch.utils.data import DataLoader
+
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    s1_cfg = StageTrainConfig(
+        device=args.device,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        fp16=args.fp16,
+        gradient_checkpointing=args.gradient_checkpointing,
+        muon_lr=args.muon_lr,
+        adamw_lr=args.adamw_lr,
+        freeze_mesh2token=args.freeze_mesh2token,
+    )
+    trainer = Stage1MicrostructureTrainer(model, s1_cfg)
+    if args.init_stage0b:
+        rep = trainer.load_stage0b_checkpoint(args.init_stage0b)
+        print(f"Loaded Stage 0B checkpoint: {json.dumps(rep)}")
+    elif args.resume:
+        rep = trainer.load_checkpoint(args.resume)
+        print(f"Resumed Stage 1 checkpoint: {json.dumps(rep)}")
+
+    train_ds = Stage1SequenceDataset(
+        args.data_dir,
+        split="train",
+        max_local_parts=args.max_local_parts,
+        hard_neg_prob=args.hard_neg_prob,
+    )
+    val_ds = Stage1SequenceDataset(
+        args.data_dir,
+        split="val",
+        max_local_parts=args.max_local_parts,
+        hard_neg_prob=args.hard_neg_prob,
+    )
+    collate_fn = partial(collate_stage1_batch, e_vocab=train_ds.part_bank.e_vocab)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        collate_fn=collate_fn,
+    )
+    val_loader = (
+        DataLoader(
+            val_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+        )
+        if len(val_ds) > 0
+        else None
+    )
+    history = fit_stage1(
+        trainer,
+        train_loader,
+        val_loader=val_loader,
+        epochs=args.epochs,
+        num_loops=args.num_loops,
+        out_dir=args.out_dir,
+    )
+    for row in history:
+        print(json.dumps(row))
+
+
+def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    trainer = Stage1MicrostructureTrainer(
+        model, StageTrainConfig(device=args.device, freeze_mesh2token=True)
+    )
+    rep = trainer.load_checkpoint(args.ckpt)
+    bank = Stage1PartBank.load(args.part_bank)
+    part_ids = bank.part_ids[: args.max_vocab_parts] if args.max_vocab_parts else None
+    connector = None
+    if getattr(args, "connector_dir", None):
+        from creator_base.connectors import Pilot
+
+        connector = Pilot(args.connector_dir)
+    vocab = bank.to_dynamic_vocab(
+        model.mesh2token,
+        device=args.device,
+        part_ids=part_ids,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        connector=connector,
+    )
+
+    strict = evaluate_stage1_rollout(
+        model=model,
+        vocab=vocab,
+        num_episodes=args.episodes,
+        num_steps=args.steps,
+        num_loops=args.num_loops,
+        top_k_candidates=args.top_k,
+        allow_fallback=False,
+        device=args.device,
+        export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
+    )
+    assisted = evaluate_stage1_rollout(
+        model=model,
+        vocab=vocab,
+        num_episodes=args.episodes,
+        num_steps=args.steps,
+        num_loops=args.num_loops,
+        top_k_candidates=args.top_k,
+        allow_fallback=True,
+        device=args.device,
+        export_dir=Path(args.export_dir) / "assisted" if args.export_dir else None,
+    )
+    out = {"checkpoint_load": rep, "strict_model_only": strict, "engine_assisted": assisted}
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
 def cmd_demo_assemble(steps: int, out_jsonl: str | None) -> None:
     cfg = Creator2Config()
     model = Creator2Model(cfg)
@@ -359,6 +519,76 @@ def main() -> None:
     p_rep.add_argument("--unseen-part-test-fraction", type=float, default=0.08)
     p_rep.add_argument("--seed", type=int, default=42)
 
+    p_ps1 = sub.add_parser(
+        "prep-stage1",
+        help="Pre-encode Stage 0B part bank & extract leak-free Stage 1 OMR assembly sequences",
+    )
+    p_ps1.add_argument("--omr-dir", type=str, required=True)
+    p_ps1.add_argument("--parts-cache", type=str, required=True)
+    p_ps1.add_argument("--stage0b-ckpt", type=str, required=True)
+    p_ps1.add_argument("--out-dir", type=str, required=True)
+    p_ps1.add_argument("--config", type=str, default=None)
+    p_ps1.add_argument("--splits-lock", type=str, default=None)
+    p_ps1.add_argument("--stage0b-meta", type=str, default=None)
+    p_ps1.add_argument("--ldraw-dir", type=str, default=None)
+    p_ps1.add_argument("--connector-dir", type=str, default=None)
+    p_ps1.add_argument(
+        "--allow-unassigned-sets",
+        action="store_true",
+        help="Also include OMR sets not listed in Stage 0B metadata.json (default: strict inheritance only)",
+    )
+    p_ps1.add_argument("--device", type=str, default="cuda")
+    p_ps1.add_argument("--max-sets", type=int, default=None)
+    p_ps1.add_argument("--max-steps-per-set", type=int, default=128)
+    p_ps1.add_argument("--max-prior-parts", type=int, default=96)
+    p_ps1.add_argument("--seed", type=int, default=42)
+
+    p_ts1 = sub.add_parser(
+        "train-stage1",
+        help="Train Stage 1 20.7M Backbone + ActionHeads with frozen Stage 0B Mesh2Token",
+    )
+    p_ts1.add_argument("--data-dir", type=str, required=True)
+    p_ts1.add_argument("--out-dir", type=str, required=True)
+    p_ts1.add_argument("--init-stage0b", type=str, default=None)
+    p_ts1.add_argument("--resume", type=str, default=None)
+    p_ts1.add_argument("--config", type=str, default=None)
+    p_ts1.add_argument("--epochs", type=int, default=10)
+    p_ts1.add_argument("--batch-size", type=int, default=8)
+    p_ts1.add_argument("--grad-accum-steps", type=int, default=4)
+    p_ts1.add_argument("--muon-lr", type=float, default=1e-2)
+    p_ts1.add_argument("--adamw-lr", type=float, default=3e-4)
+    p_ts1.add_argument("--num-loops", type=int, default=2)
+    p_ts1.add_argument("--max-local-parts", type=int, default=32)
+    p_ts1.add_argument("--hard-neg-prob", type=float, default=0.25)
+    p_ts1.add_argument(
+        "--freeze-mesh2token",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Freeze Stage 0B Mesh2Token weights during Stage 1 to lock geometry IoU (default: True)",
+    )
+    p_ts1.add_argument("--device", type=str, default="cuda")
+    p_ts1.add_argument("--fp16", action="store_true")
+    p_ts1.add_argument("--gradient-checkpointing", action="store_true")
+    p_ts1.add_argument("--num-workers", type=int, default=0)
+
+    p_r1 = sub.add_parser(
+        "eval-stage1-rollout",
+        help="Run pose-free 20-50 step closed-loop autonomous assembly rollout benchmark",
+    )
+    p_r1.add_argument("--ckpt", type=str, required=True)
+    p_r1.add_argument("--part-bank", type=str, required=True)
+    p_r1.add_argument("--ldraw-dir", type=str, default=None)
+    p_r1.add_argument("--connector-dir", type=str, default=None)
+    p_r1.add_argument("--config", type=str, default=None)
+    p_r1.add_argument("--episodes", type=int, default=5)
+    p_r1.add_argument("--steps", type=int, default=30)
+    p_r1.add_argument("--num-loops", type=int, default=2)
+    p_r1.add_argument("--top-k", type=int, default=4)
+    p_r1.add_argument("--max-vocab-parts", type=int, default=None)
+    p_r1.add_argument("--device", type=str, default="cuda")
+    p_r1.add_argument("--export-dir", type=str, default=None)
+    p_r1.add_argument("--out-json", type=str, default=None)
+
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
     p_demo.add_argument("--out-jsonl", type=str, default=None)
@@ -384,6 +614,12 @@ def main() -> None:
         cmd_eval_stage0b(args)
     elif args.command == "eval-epart":
         cmd_eval_epart(args)
+    elif args.command == "prep-stage1":
+        cmd_prep_stage1(args)
+    elif args.command == "train-stage1":
+        cmd_train_stage1(args)
+    elif args.command == "eval-stage1-rollout":
+        cmd_eval_stage1_rollout(args)
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":

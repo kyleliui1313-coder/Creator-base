@@ -122,14 +122,14 @@ _PRIMARY_ROLES: frozenset[int] = frozenset(
 def _select_canonical_anchors(
     raw_anchors: list[_RawAnchor],
     centroid_mm: np.ndarray,
-    num_anchors: int = 16,
+    num_anchors: int | None = 16,
     source: str = "geometry",
 ) -> PartAnchors:
-    """Select up to `num_anchors` diverse anchors prioritizing active mechanical connectors."""
+    """Select up to `num_anchors` diverse anchors (or ALL deduplicated anchors if `num_anchors is None`)."""
     dedup = _deduplicate_anchors(raw_anchors)
     centroid64 = np.asarray(centroid_mm, dtype=np.float64)
 
-    if len(dedup) > num_anchors:
+    if num_anchors is not None and len(dedup) > num_anchors:
         pts = np.stack([a.pos_mm for a in dedup], axis=0)
         norms = np.stack([a.normal for a in dedup], axis=0)
         prios = np.array([a.priority for a in dedup], dtype=np.float64)
@@ -191,13 +191,14 @@ def _select_canonical_anchors(
         )
     )
 
-    pos_out = np.zeros((num_anchors, 3), dtype=np.float32)
-    norm_out = np.zeros((num_anchors, 3), dtype=np.float32)
+    out_slots = int(num_anchors) if num_anchors is not None else max(len(chosen), 1)
+    pos_out = np.zeros((out_slots, 3), dtype=np.float32)
+    norm_out = np.zeros((out_slots, 3), dtype=np.float32)
     norm_out[:, 1] = 1.0  # safe unit default for padded slots
-    role_out = np.zeros((num_anchors,), dtype=np.int64)
-    mask_out = np.zeros((num_anchors,), dtype=bool)
+    role_out = np.zeros((out_slots,), dtype=np.int64)
+    mask_out = np.zeros((out_slots,), dtype=bool)
 
-    for i, a in enumerate(chosen[:num_anchors]):
+    for i, a in enumerate(chosen[:out_slots]):
         pos_out[i] = (a.pos_mm - centroid64).astype(np.float32)
         norm_out[i] = _unit_vec(a.normal).astype(np.float32)
         role_out[i] = int(a.role_id)
@@ -457,7 +458,7 @@ def extract_ldraw_part_anchors(
     dat_path: str | Path,
     ldraw_search_dirs: Sequence[str | Path] = (),
     mesh: TriangleMesh | None = None,
-    num_anchors: int = 16,
+    num_anchors: int | None = 16,
 ) -> PartAnchors:
     """Extract hybrid LDraw-primitive + geometric contact anchors for an LDraw `.dat` part.
 

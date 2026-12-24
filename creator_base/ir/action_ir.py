@@ -92,6 +92,15 @@ class AsyncAssemblyQueue:
         except queue.Empty:
             return None
 
+    def clear(self) -> None:
+        """Reset queued items and action history (e.g. between rollout episodes)."""
+        self._history.clear()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
     def export_jsonl(self, path: str | Path) -> Path:
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

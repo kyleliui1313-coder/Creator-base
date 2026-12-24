@@ -72,6 +72,7 @@ class Creator2AssemblyEngine:
         if self.vocab.connector is not None:
             self.verifier.bind_connector_vocab(self.vocab)
         self.action_queue = AsyncAssemblyQueue()
+        self.last_placement_source: str | None = None
 
     def connector_pose(self, parent: AssemblyPartState, child: VocabPartEntry):
         """Map a cached local stud/socket proposal into the parent's world frame."""
@@ -270,8 +271,11 @@ class Creator2AssemblyEngine:
         subassembly_id: str = "root",
         focus_hint_idx: int | None = None,
         force_op: str | None = None,
+        allow_fallback: bool = True,
+        prefer_model_pose: bool = False,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
+        self.last_placement_source = None
         if len(self.vocab) == 0:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
 
@@ -585,16 +589,23 @@ class Creator2AssemblyEngine:
                 child_anchors=child_anchors,
             )
 
-            # Check the cached proposal first when available. Keep legacy fallbacks.
-            candidate_poses = [
-                (child_pos, child_quat, approach),
-                *self._fallback_contact_poses(parent_part, child_entry),
+            # Check the cached proposal first when available unless evaluating model pose directly.
+            candidate_poses: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = [
+                ("model_contact", child_pos, child_quat, approach),
             ]
+            if allow_fallback:
+                for pos_fb, quat_fb, app_fb in self._fallback_contact_poses(parent_part, child_entry):
+                    candidate_poses.append(("fallback_face", pos_fb, quat_fb, app_fb))
             proposed = self.connector_pose(parent_part, child_entry)
             if proposed is not None:
-                candidate_poses.insert(0, proposed)
+                pos_c, quat_c, app_c = proposed
+                if prefer_model_pose:
+                    if allow_fallback:
+                        candidate_poses.insert(1, ("connector_align", pos_c, quat_c, app_c))
+                else:
+                    candidate_poses.insert(0, ("connector_align", pos_c, quat_c, app_c))
 
-            for pos_try, quat_try, app_try in candidate_poses:
+            for src_name, pos_try, quat_try, app_try in candidate_poses:
                 cand_part = self._make_part_state(
                     entry=child_entry,
                     instance_id=step_id,
@@ -610,6 +621,7 @@ class Creator2AssemblyEngine:
                 if check.valid:
                     cand_part.grounded = check.grounded
                     parts.append(cand_part)
+                    self.last_placement_source = src_name
                     deps = [parts[i].step_placed for i in check.support_indices]
                     ir = AssemblyActionIR(
                         step_id=step_id,
