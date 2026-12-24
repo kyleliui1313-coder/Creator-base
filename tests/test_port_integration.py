@@ -68,6 +68,28 @@ def test_unbounded_centered_cache(engine):
     assert np.max(abs(world[:,1])) < .1
 
 
+def test_step_uses_detected_port_indices_and_child_width(engine):
+    from creator_base.train.omr_steps import LocalStep, step_batch, make_hard_negative_step_batch
+    p, c = engine.vocab.get("3001"), engine.vocab.get("3029")
+    parent = engine._make_part_state(p, 0, [0., 20., 0.], [0, 0, 0, 1], 0, "grey", 0, True, "a")
+    pos, rot, _ = engine.connector_pose(parent, c)
+    child = engine._make_part_state(c, 1, pos, rot, 0, "grey", 1, False, "a")
+    cache = {}
+    for e, idx in ((p, 2), (c, 65)):
+        cache[e.part_id] = dict(anchor_valid=np.array([True]),
+                                anchor_type=np.array([e.ports[idx]["role"] - 1]),
+                                anchor_pos_mm=e.port_pos_mm[[idx]].numpy(),
+                                anchor_normal=e.port_normal[[idx]].numpy())
+    step = LocalStep("test", [parent], 0, child, (0, 0))
+    batch = step_batch(step, cache, engine)
+    assert batch["target_pair_flat_idx"].item() == 2 * 96 + 65
+    for kind in ("wrong_anchor", "wrong_part"):
+        neg = make_hard_negative_step_batch(step, cache, engine, kind=kind, verify=False)
+        width = neg["child_anchors"]["pos_mm"].shape[1]
+        assert divmod(neg["target_pair_flat_idx"].item(), width) == (
+            neg["parent_anchor_idx"].item(), neg["child_anchor_idx"].item())
+
+
 def test_actual_pose_and_obstruction(engine):
     from creator_base.verifier.physics_verifier import PhysicsVerifier
     from creator_base.geometry.kinematics import quat_to_rotmat_np
