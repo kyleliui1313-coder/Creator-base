@@ -10,7 +10,7 @@ Key guarantees:
   2. Exterior Flood-Fill Voxel Occupancy: rasterizes surface triangles onto a padded voxel grid
      and flood-fills exterior air from the outer boundary -> completely immune to internal
      overlapping sub-solids (never flips overlapping solid regions to 0 via `2 % 2 == 0`).
-  3. Mixed near-surface (50%) + bounding-box uniform (50%) query sampling + prior-calibrated
+  3. Mixed near-surface (67.5%) + bounding-box uniform (32.5%) query sampling + prior-calibrated
      evaluation helpers to prevent 50/50-train vs 25/75-eval prior shift.
 """
 
@@ -323,10 +323,10 @@ def flood_fill_voxel_occupancy(
 def sample_stage0_geometry_queries(
     mesh: TriangleMesh,
     num_queries: int = 4096,
-    near_surface_ratio: float = 0.50,
-    near_sigma_small_mm: float = 0.8,
-    near_sigma_med_mm: float = 2.5,
-    max_udf_mm: float = 5.0,
+    near_surface_ratio: float = 0.675,
+    near_sigma_small_mm: float = 0.4,
+    near_sigma_med_mm: float = 1.5,
+    max_udf_mm: float = 3.0,
     voxel_resolution: int = 64,
     bbox_pad_ratio: float = 0.10,
     physical_scale_mm: float = PHYSICAL_SCALE_MM,
@@ -346,8 +346,9 @@ def sample_stage0_geometry_queries(
     n_near = int(round(num_queries * float(near_surface_ratio)))
     n_uni = num_queries - n_near
 
-    # 1) Near-surface queries (half tight +/-0.8 mm for crisp walls/studs, half +/-2.5 mm)
+    # 1) Near-surface queries (half tight +/-0.4 mm for crisp walls/studs, half +/-1.5 mm)
     _, areas = mesh.face_normals_and_areas()
+    areas = areas.astype(np.float64) ** .75
     total_area = float(areas.sum())
     probs = areas / total_area if total_area > 1e-12 else np.full(len(areas), 1.0 / max(len(areas), 1))
 

@@ -1,7 +1,7 @@
 """Composable Split ONNX Export & INT8 Quantization for ToyCreator Offline Deployment.
 
 Exports the complete end-to-end executable ONNX pipeline (training aux heads stripped):
-  1. part_encoder.onnx         : Mesh2Token (512 pts -> e_part[448] + 16 contact anchors)
+  1. part_encoder.onnx         : Mesh2Token (1024 pts -> e_part[448] + 16 contact anchors)
   2. vision_encoder.onnx       : ConvNeXt-Pico pyramid (640x640 -> 40x40 + 20x20 + global[100])
   3. vision_foveation.onnx     : Pose-Free Deformable Foveation (cached pyramid + focus -> 136 tokens)
   4. assembly_prelude.onnx     : Sequence assembly + shared 3D pairwise bias + Prelude (2L) -> h_anchor

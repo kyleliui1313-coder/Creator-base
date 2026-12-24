@@ -84,6 +84,8 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         lr=args.lr,
         occ_replay_weight=args.occ_replay_weight,
         udf_replay_weight=args.udf_replay_weight,
+        contact_pos_weight=args.contact_pos_weight,
+        contact_distance_scale_mm=args.contact_distance_scale_mm,
     )
     trainer = Stage0BContactTrainer(model.mesh2token, aux, s0b_cfg)
     if args.init_stage0a:
@@ -175,6 +177,8 @@ def main() -> None:
     p_tr.add_argument("--num-replay-queries", type=int, default=256)
     p_tr.add_argument("--occ-replay-weight", type=float, default=0.25)
     p_tr.add_argument("--udf-replay-weight", type=float, default=0.5)
+    p_tr.add_argument("--contact-pos-weight", type=float, default=12.0)
+    p_tr.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
 
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)

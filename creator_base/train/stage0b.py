@@ -1,12 +1,11 @@
 """Stage 0B: Local Contact Anchor & Pairwise 16x16 Contact Manifold Pretraining Pipeline.
 
 Bridges Stage 0A (spatial Occupancy + Truncated UDF) to Stage 1–3 (`DynamicPartVocab` +
-`ContactManifoldHead`) while keeping `Mesh2Token` inference parameters strictly unchanged
-(`4,237,004`) so Stage 0A checkpoints load directly with zero architectural mismatch.
+`ContactManifoldHead`) with direct loading of spatial Stage 0A checkpoints.
 
 Key capabilities:
   1. `prepare_stage0b_dataset`: offline extraction of LDraw primitive + geometric anchors,
-     dual-view 512-point surfaces, Stage 0A replay queries, and ZeroLeakage-filtered OMR
+     dual-view 1024-point surfaces, Stage 0A replay queries, and ZeroLeakage-filtered OMR
      pairwise contact heatmaps (`16x16` + relative pose).
   2. `Stage0BDataset`: lightweight PyTorch dataset yielding matched contacting & hard
      negative pairs with random view augmentation.
@@ -70,6 +69,7 @@ class Stage0BConfig:
     anchor_type_weight: float = 0.5
     contact_weight: float = 1.5
     contact_pos_weight: float = 12.0
+    contact_distance_scale_mm: float = 0.0
     unmatched_chamfer_weight: float = 0.15
     # Global 448D e_part prototype supervision (for E_vocab retrieval)
     e_part_geo_weight: float = 0.5
@@ -115,7 +115,7 @@ def prepare_stage0b_dataset(
     Guarantees:
       - Zero leakage: skips heldout OMR sets and excluded LDraw parts from `splits_lock.json`.
       - Set-disjoint splits: train / val / test are split at OMR assembly level.
-      - Each cached part stores two independent 512-pt surface samplings, 16 canonical anchors,
+      - Each cached part stores two independent 1024-pt surface samplings, 16 canonical anchors,
         global descriptors, and compact Stage 0A Occupancy/UDF replay queries.
     """
     ldraw_root = Path(ldraw_dir)
@@ -143,7 +143,7 @@ def prepare_stage0b_dataset(
     skipped_sets = 0
 
     for omr_path in omr_files:
-        set_id = omr_path.stem.lower()
+        set_id = ZeroLeakageFilter.set_key(omr_path.stem)
         if zl_filter is not None and not zl_filter.is_omr_set_allowed(set_id):
             skipped_sets += 1
             continue
@@ -158,6 +158,7 @@ def prepare_stage0b_dataset(
             referenced_parts.add(pid)
 
     # Phase 2: Extract surface clouds, canonical 16 anchors, and Stage 0A replay queries per part
+    skipped_reasons: dict[str, str] = {}
     parts_cache: dict[str, dict[str, np.ndarray]] = {}
     anchors_map: dict[str, PartAnchors] = {}
     extents_map: dict[str, np.ndarray] = {}
@@ -170,12 +171,12 @@ def prepare_stage0b_dataset(
             skipped_parts += 1
             continue
         try:
-            mesh = load_mesh(dat_path, ldraw_search_dirs=[ldraw_root])
+            mesh = load_mesh(dat_path, ldraw_search_dirs=[ldraw_root], strict=True)
             if len(mesh.faces) < 4:
                 skipped_parts += 1
                 continue
-            s1 = sample_part_surface(mesh, num_points=512, seed=seed + idx * 2)
-            s2 = sample_part_surface(mesh, num_points=512, seed=seed + idx * 2 + 1)
+            s1 = sample_part_surface(mesh, seed=seed + idx * 2)
+            s2 = sample_part_surface(mesh, seed=seed + idx * 2 + 1)
             anc = extract_ldraw_part_anchors(dat_path, ldraw_search_dirs=[ldraw_root], mesh=mesh)
             if anc.num_valid == 0:
                 skipped_parts += 1
@@ -186,7 +187,8 @@ def prepare_stage0b_dataset(
                 voxel_resolution=voxel_resolution,
                 seed=seed + idx,
             )
-        except Exception:
+        except (ValueError, OSError) as exc:
+            skipped_reasons[pid] = str(exc)
             skipped_parts += 1
             continue
 
@@ -197,6 +199,8 @@ def prepare_stage0b_dataset(
 
         e_part_geo = np.concatenate([s1.global_feat, anc.role_histogram()], axis=0).astype(np.float32)
         parts_cache[pid] = {
+            "centroid_mm": s1.centroid_mm,
+            "bbox_size_mm": s1.bbox_size_mm,
             "points_v1": s1.points.astype(np.float32),
             "points_v2": s2.points.astype(np.float32),
             "global_feat": s1.global_feat.astype(np.float32),
@@ -212,15 +216,16 @@ def prepare_stage0b_dataset(
 
     # Phase 3: Split OMR assemblies into disjoint train / val / test sets and extract contact pairs
     rng = np.random.default_rng(seed)
-    perm = rng.permutation(len(allowed_assemblies))
-    n_total = len(allowed_assemblies)
+    set_ids = sorted({sid for sid, _ in allowed_assemblies})
+    perm = rng.permutation(set_ids)
+    n_total = len(set_ids)
     n_test = int(round(n_total * float(test_fraction))) if n_total >= 5 else 0
     n_val = int(round(n_total * float(val_fraction))) if n_total >= 3 else 0
     if n_total >= 3 and n_val == 0 and val_fraction > 0:
         n_val = 1
 
-    test_idx = set(int(i) for i in perm[:n_test])
-    val_idx = set(int(i) for i in perm[n_test : n_test + n_val])
+    test_ids = set(perm[:n_test])
+    val_ids = set(perm[n_test : n_test + n_val])
 
     split_pairs: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
     for i, (set_id, omr_path) in enumerate(allowed_assemblies):
@@ -235,7 +240,7 @@ def prepare_stage0b_dataset(
             max_pos_pairs=max_pairs_per_set,
             seed=seed + i,
         )
-        split = "test" if i in test_idx else ("val" if i in val_idx else "train")
+        split = "test" if set_id in test_ids else ("val" if set_id in val_ids else "train")
         for rec in records:
             split_pairs[split].append(
                 {
@@ -255,6 +260,9 @@ def prepare_stage0b_dataset(
         torch.save(items, out_root / f"pairs_{split}.pt")
 
     meta = {
+        "set_ids": {"train": sorted(set(set_ids) - test_ids - val_ids),
+                    "val": sorted(val_ids), "test": sorted(test_ids)},
+        "skipped_reasons": skipped_reasons,
         "num_assemblies_scanned": len(omr_files),
         "num_assemblies_allowed": len(allowed_assemblies),
         "num_assemblies_skipped_leakage": skipped_sets,
@@ -312,7 +320,8 @@ class Stage0BDataset(Dataset):
 
         q_total = len(pa["occ_query_xyz"])
         if q_total > self.num_replay_queries:
-            sel = np.random.choice(q_total, size=self.num_replay_queries, replace=False)
+            sel = (np.random.choice(q_total, size=self.num_replay_queries, replace=False)
+                   if self.augment_views else np.arange(self.num_replay_queries))
             occ_xyz = pa["occ_query_xyz"][sel]
             occ_y = pa["occ_targets"][sel]
             udf_y = pa["udf_targets"][sel]
@@ -343,6 +352,22 @@ class Stage0BDataset(Dataset):
             "occ_targets": torch.from_numpy(occ_y.copy()),
             "udf_targets": torch.from_numpy(udf_y.copy()),
         }
+
+
+def summarize_validation(metrics: dict[str, list[float]]) -> dict[str, float]:
+    """Micro-average contact cells and top-1 hits across the entire split."""
+    summary = {f"val_{k}": float(np.mean(vs)) for k, vs in metrics.items()}
+    if "contact_tp" in metrics:
+        for key in ("contact_tp", "contact_fp", "contact_fn", "positive_pairs", "top1_hits"):
+            summary["val_" + key] = float(sum(metrics.get(key, [])))
+        tp = summary["val_contact_tp"]
+        fp = summary["val_contact_fp"]
+        fn = summary["val_contact_fn"]
+        summary["val_contact_f1"] = 2 * tp / max(1., 2 * tp + fp + fn)
+        summary["val_contact_precision"] = tp / max(1., tp + fp)
+        summary["val_contact_recall"] = tp / max(1., tp + fn)
+        summary["val_contact_top1_acc"] = summary["val_top1_hits"] / max(1., summary["val_positive_pairs"])
+    return summary
 
 
 class Stage0BContactTrainer:
@@ -432,6 +457,21 @@ class Stage0BContactTrainer:
             p,
         )
 
+    def _contact_logits(self, out_a, out_b, rel_pos, rel_rot):
+        logits = self.aux_heads.predict_contact_heatmap(
+            out_a, out_b, rel_pos_mm=rel_pos, rel_rot=rel_rot
+        )
+        scale = self.cfg.contact_distance_scale_mm
+        if scale > 0 and rel_pos is not None and rel_rot is not None:
+            # Poses are expressed in centroid frames. Use predicted anchors only.
+            # Keep the heatmap from pulling anchor positions away from their targets.
+            with torch.no_grad():
+                b_in_a = out_b.anchor_pos_mm @ rel_rot.transpose(-1, -2) + rel_pos[:, None]
+                d2 = (out_a.anchor_pos_mm[:, :, None] - b_in_a[:, None]).square().sum(-1)
+                bias = (1.5 - 0.5 * d2 / scale**2).clamp_min(-8.0)
+            logits = logits + bias
+        return logits
+
     def _forward_and_loss(self, batch: dict[str, torch.Tensor]) -> LossBreakdown:
         pts_a = _to_device(batch["points_a"], self.device)
         gf_a = _to_device(batch["global_feat_a"], self.device)
@@ -456,19 +496,13 @@ class Stage0BContactTrainer:
                     if self.cfg.use_rel_pose_for_contact
                     else None
                 )
-                contact_logits = self.aux_heads.predict_contact_heatmap(
-                    out_a, out_b, rel_pos_mm=rel_pos, rel_rot=rel_rot
-                )
+                contact_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
                 contact_targets = _to_device(batch["contact_heatmap_targets"], self.device)
 
         occ_logits = None
         udf_pred = None
         if "occ_query_xyz" in batch and "occ_targets" in batch:
-            occ_logits, udf_pred = self.aux_heads.decode_queries(
-                out_a.global_latent,
-                _to_device(batch["occ_query_xyz"], self.device),
-                anchor_latents=out_a.anchor_latents,
-            )
+            occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
 
         e_part_geo_pred = None
         target_e_part_geo = _to_device(batch.get("e_part_geo"), self.device)
@@ -521,6 +555,8 @@ class Stage0BContactTrainer:
 
         with _make_autocast(self.device, self.cfg.fp16):
             bd = self._forward_and_loss(batch)
+        if not torch.isfinite(bd.total).item():
+            raise FloatingPointError("Non-finite Stage 0B loss before optimizer update")
 
         if self.scaler is not None:
             self.scaler.scale(bd.total).backward()
@@ -632,9 +668,7 @@ class Stage0BContactTrainer:
                         if self.cfg.use_rel_pose_for_contact
                         else None
                     )
-                    hm_logits = self.aux_heads.predict_contact_heatmap(
-                        out_a, out_b, rel_pos_mm=rel_pos, rel_rot=rel_rot
-                    )
+                    hm_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
                     hm_tgt = _to_device(batch["contact_heatmap_targets"], self.device).float()
                     if matches_a is not None and matches_b is not None:
                         hm_tgt = align_contact_heatmap_targets(hm_tgt, matches_a, matches_b)
@@ -647,6 +681,7 @@ class Stage0BContactTrainer:
                     fp = float((pred_pos & (~true_pos)).sum().item())
                     fn = float(((~pred_pos) & true_pos).sum().item())
                     metrics["contact_f1"] = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
+                    metrics.update(contact_tp=tp, contact_fp=fp, contact_fn=fn)
 
                     # Top-1 contact accuracy on positive pairs
                     top1_hits: list[float] = []
@@ -656,6 +691,8 @@ class Stage0BContactTrainer:
                             top1_hits.append(float(true_pos[b].reshape(-1)[flat_top].item()))
                     if top1_hits:
                         metrics["contact_top1_acc"] = float(np.mean(top1_hits))
+                        metrics["top1_hits"] = float(sum(top1_hits))
+                        metrics["positive_pairs"] = float(len(top1_hits))
 
             if all_pos_errs:
                 metrics["anchor_pos_mae_mm"] = float(np.mean(all_pos_errs))
@@ -663,11 +700,7 @@ class Stage0BContactTrainer:
                 metrics["anchor_role_acc"] = float(np.mean(all_role_hits))
 
             if "occ_query_xyz" in batch and "occ_targets" in batch:
-                occ_logits, udf_pred = self.aux_heads.decode_queries(
-                    out_a.global_latent,
-                    _to_device(batch["occ_query_xyz"], self.device),
-                    anchor_latents=out_a.anchor_latents,
-                )
+                occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
                 occ_m = compute_calibrated_occupancy_metrics(
                     occ_logits.cpu().numpy(),
                     batch["occ_targets"].cpu().numpy(),
@@ -732,7 +765,7 @@ class Stage0BContactTrainer:
                     vm = self.evaluate_batch(v_batch)
                     for k, v in vm.items():
                         val_acc.setdefault(k, []).append(float(v))
-                val_summary = {f"val_{k}": float(np.mean(vs)) for k, vs in val_acc.items()}
+                val_summary = summarize_validation(val_acc)
 
             row: dict[str, Any] = {"epoch": epoch, **train_summary, **val_summary}
             history.append(row)

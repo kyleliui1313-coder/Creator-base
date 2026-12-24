@@ -74,6 +74,7 @@ class MultiHeadAttentionQKNorm(nn.Module):
         kv_in: torch.Tensor | None = None,
         attn_bias: torch.Tensor | None = None,
         key_padding_mask: torch.Tensor | None = None,
+        key_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -88,7 +89,7 @@ class MultiHeadAttentionQKNorm(nn.Module):
         Lk = kv_in.shape[1]
 
         q = self.q_proj(q_in).view(B, Lq, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(kv_in).view(B, Lk, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(kv_in if key_pos is None else kv_in + key_pos).view(B, Lk, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(kv_in).view(B, Lk, self.n_heads, self.head_dim).transpose(1, 2)
 
         q = self.q_norm(q)
@@ -133,12 +134,13 @@ class TransformerBlock(nn.Module):
         context: torch.Tensor | None = None,
         attn_bias: torch.Tensor | None = None,
         key_padding_mask: torch.Tensor | None = None,
+        key_pos: torch.Tensor | None = None,
     ) -> torch.Tensor:
         q_in = self.norm1(x)
         if context is not None:
             kv_in = self.kv_norm(context) if self.kv_norm is not None else context
         else:
             kv_in = None
-        x = x + self.attn(q_in, kv_in=kv_in, attn_bias=attn_bias, key_padding_mask=key_padding_mask)
+        x = x + self.attn(q_in, kv_in=kv_in, attn_bias=attn_bias, key_padding_mask=key_padding_mask, key_pos=key_pos)
         x = x + self.ffn(self.norm2(x))
         return x

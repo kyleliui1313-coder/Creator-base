@@ -1,8 +1,8 @@
 # Creator 2 Foundation (V2.0, ~39.8M) Canonical Architecture Specification
 mesh2token:
-  num_surface_points: 512
-  uniform_ratio: 0.70
-  sharp_edge_ratio: 0.30
+  num_surface_points: 1024
+  uniform_ratio: 0.60
+  sharp_edge_ratio: 0.40
   physical_scale_mm: 50.0
   point_feat_dim: 7
   global_feat_dim: 4
@@ -11,7 +11,7 @@ mesh2token:
   d_mesh: 256
   n_heads: 4
   d_ff: 896
-  num_self_attn_layers: 3
+  num_self_attn_layers: 2
   num_anchors: 16
   num_anchor_types: 6
   anchor_feat_dim: 64

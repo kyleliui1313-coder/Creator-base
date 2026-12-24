@@ -48,9 +48,9 @@ SEMANTIC_COLOR_ROLES: tuple[str, ...] = (
 class Mesh2TokenConfig:
     """Module 1: Open 3D part encoder (~4.2M)."""
 
-    num_surface_points: int = 512
-    uniform_ratio: float = 0.70
-    sharp_edge_ratio: float = 0.30
+    num_surface_points: int = 1024
+    uniform_ratio: float = 0.60
+    sharp_edge_ratio: float = 0.40
     physical_scale_mm: float = PHYSICAL_SCALE_MM
     point_feat_dim: int = 7        # [x/50, y/50, z/50, nx, ny, nz, edge_sharpness]
     global_feat_dim: int = 4       # [dx/50, dy/50, dz/50, vol_ratio]
@@ -59,7 +59,7 @@ class Mesh2TokenConfig:
     d_mesh: int = 256
     n_heads: int = 4
     d_ff: int = 896                # SwiGLU hidden size (~4.24M total for Mesh2Token)
-    num_self_attn_layers: int = 3
+    num_self_attn_layers: int = 2
     num_anchors: int = 16
     num_anchor_types: int = len(ANCHOR_ROLES)
     anchor_feat_dim: int = 64

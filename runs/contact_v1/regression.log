@@ -1,0 +1,15 @@
+None {'total': 684, 'matched': 684, 'p95': np.float64(0.03954857064963423), 'within_01': 684}
+622500 {'total': 684, 'matched': 684, 'p95': np.float64(0.039548658192721894), 'within_01': 684}
+13240 {'total': 684, 'matched': 684, 'p95': np.float64(0.03954861765160167), 'within_01': 684}
+88312 {'total': 684, 'matched': 684, 'p95': np.float64(0.03954870686446299), 'within_01': 684}
+420 {'total': 684, 'matched': 684, 'p95': np.float64(0.0395485689798819), 'within_01': 684}
+two aligned 72 72
+two within .1 72
+diameter 4.4 proposed 0 /20
+diameter 4.6 proposed 0 /20
+diameter 4.8 proposed 20 /20
+diameter 5.0 proposed 0 /20
+diameter 5.2 proposed 0 /20
+[[60 60 60  0]
+ [40 40 40 20]
+ [ 0  0  0  0]]

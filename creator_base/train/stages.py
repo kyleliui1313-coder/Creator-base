@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,11 +72,25 @@ class ZeroLeakageFilter:
     """Read-only training-data blacklist synced with Creator-Benchmark `splits_lock.json`."""
 
     def __init__(self, lock_data: dict[str, Any]) -> None:
+        if "zero_leakage_exclusions" in lock_data:
+            summary = lock_data.get("corpus_summary", {})
+            lock_data = lock_data["zero_leakage_exclusions"]
+            for key, field in (("heldout_omr_sets_count", "heldout_omr_set_ids"),
+                               ("t4_unseen_ldraw_parts_count", "excluded_ldraw_part_ids")):
+                if not lock_data.get(field):
+                    raise ValueError(f"Missing benchmark exclusions: {field}")
+                group = lock_data[field]
+                values = [x for ids in group.values() for x in ids] if isinstance(group, dict) else group
+                if key in summary and len(set(values)) != summary[key]:
+                    raise ValueError(f"Benchmark exclusion count mismatch: {field}")
+        heldout = lock_data.get("heldout_omr_set_ids", [])
+        if isinstance(heldout, dict):
+            heldout = [x for ids in heldout.values() for x in ids]
         self.excluded_ldraw_part_ids: set[str] = {
-            str(x).lower() for x in lock_data.get("excluded_ldraw_part_ids", [])
+            self._part_key(str(x)) for x in lock_data.get("excluded_ldraw_part_ids", [])
         }
         self.heldout_omr_set_ids: set[str] = {
-            str(x).lower() for x in lock_data.get("heldout_omr_set_ids", [])
+            self.set_key(str(x)) for x in heldout
         }
         self.heldout_real_world_image_hashes: set[str] = {
             str(x).lower() for x in lock_data.get("heldout_real_world_image_hashes", [])
@@ -89,15 +104,25 @@ class ZeroLeakageFilter:
         with open(path, "r", encoding="utf-8") as f:
             return cls(json.load(f))
 
+    @staticmethod
+    def _part_key(name: str) -> str:
+        return Path(name.replace("\\", "/")).name.lower().removesuffix(".dat") + ".dat"
+
+    @staticmethod
+    def set_key(name: str) -> str:
+        stem = Path(name.replace("\\", "/")).name.lower().removesuffix(".mpd").removesuffix(".ldr")
+        match = re.match(r"^(\d+-\d+)(?=$|[ _.-])", stem)
+        return match[1] if match else stem
+
     def is_part_allowed(self, part_id: str | None = None, mesh_sha256: str | None = None) -> bool:
-        if part_id is not None and part_id.lower() in self.excluded_ldraw_part_ids:
+        if part_id is not None and self._part_key(part_id) in self.excluded_ldraw_part_ids:
             return False
         if mesh_sha256 is not None and mesh_sha256.lower() in self.excluded_external_mesh_hashes:
             return False
         return True
 
     def is_omr_set_allowed(self, set_id: str) -> bool:
-        return set_id.lower() not in self.heldout_omr_set_ids
+        return self.set_key(set_id) not in self.heldout_omr_set_ids
 
     def is_image_allowed(self, image_sha256: str) -> bool:
         return image_sha256.lower() not in self.heldout_real_world_image_hashes
@@ -121,7 +146,7 @@ class StageTrainConfig:
 
 
 class Stage0Mesh2TokenTrainer:
-    """Stage 0: Pretrain Mesh2Token (~4.2M) + 17-Latent Occupancy/UDF & Contact Heatmap (~1.5GB VRAM)."""
+    """Pretrain Mesh2Token with 33-token Occupancy/UDF and contact heatmap supervision."""
 
     def __init__(
         self,
@@ -148,12 +173,8 @@ class Stage0Mesh2TokenTrainer:
         gf_a = _to_device(batch["global_feat_a"], self.device)
         out_a = self.encoder(pts_a, gf_a)
 
-        # Cross-attend over ALL 17 latents ([global_latent, 16 anchor_latents]) -> (occ_logits, udf_norm)
-        occ_logits, udf_pred = self.aux_heads.decode_queries(
-            out_a.global_latent,
-            _to_device(batch["occ_query_xyz"], self.device),
-            anchor_latents=out_a.anchor_latents,
-        )
+        # Cross-attend over all 33 spatial tokens -> (occ_logits, udf_norm)
+        occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
 
         contact_logits = None
         contact_targets = None
@@ -199,11 +220,7 @@ class Stage0Mesh2TokenTrainer:
             pts_a = _to_device(batch["points_a"], self.device)
             gf_a = _to_device(batch["global_feat_a"], self.device)
             out_a = self.encoder(pts_a, gf_a)
-            occ_logits, udf_pred = self.aux_heads.decode_queries(
-                out_a.global_latent,
-                _to_device(batch["occ_query_xyz"], self.device),
-                anchor_latents=out_a.anchor_latents,
-            )
+            occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
             metrics = compute_calibrated_occupancy_metrics(
                 logits=occ_logits.cpu().numpy(),
                 targets=batch["occ_targets"].cpu().numpy(),

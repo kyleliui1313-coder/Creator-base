@@ -1,0 +1,35 @@
+{
+  "dev0b_0.0": {
+    "val_contact_tp": 0.0,
+    "val_contact_fp": 1.0,
+    "val_contact_fn": 1911.0,
+    "val_positive_pairs": 773.0,
+    "val_top1_hits": 21.0,
+    "val_contact_f1": 0.0,
+    "val_contact_precision": 0.0,
+    "val_contact_recall": 0.0,
+    "val_contact_top1_acc": 0.027166882276843468
+  },
+  "distance0b_0.0": {
+    "val_contact_tp": 1732.0,
+    "val_contact_fp": 251693.0,
+    "val_contact_fn": 179.0,
+    "val_positive_pairs": 773.0,
+    "val_top1_hits": 15.0,
+    "val_contact_f1": 0.013566437948428737,
+    "val_contact_precision": 0.006834369142744402,
+    "val_contact_recall": 0.9063317634746206,
+    "val_contact_top1_acc": 0.019404915912031046
+  },
+  "distance0b_5.0": {
+    "val_contact_tp": 1413.0,
+    "val_contact_fp": 59142.0,
+    "val_contact_fn": 498.0,
+    "val_positive_pairs": 773.0,
+    "val_top1_hits": 112.0,
+    "val_contact_f1": 0.04524061089232542,
+    "val_contact_precision": 0.023334159028981918,
+    "val_contact_recall": 0.7394034536891679,
+    "val_contact_top1_acc": 0.1448900388098318
+  }
+}

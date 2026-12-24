@@ -19,3 +19,7 @@ checkpoints/
 runs/
 .DS_Store
 Thumbs.db
+
+data/full0a/
+data/flood64/
+data/spatial_v1/

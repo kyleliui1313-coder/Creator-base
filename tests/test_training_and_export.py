@@ -165,7 +165,7 @@ def test_four_package_onnx_export_and_ort_execution(tmp_path: Path) -> None:
     part_outs = sess_part.run(
         None,
         {
-            "points": np.random.randn(1, 512, 7).astype(np.float32),
+            "points": np.random.randn(1, 1024, 7).astype(np.float32),
             "global_feat": np.random.randn(1, 4).astype(np.float32),
         },
     )
@@ -378,7 +378,7 @@ def test_stage0_prior_shift_calibration_and_17_latent_grads() -> None:
     # while keeping Mesh2Token inference parameter count unchanged (<= 4.3M)
     cfg = Creator2Config()
     model = Creator2Model(cfg, include_aux_heads=True)
-    assert model.parameter_summary()["mesh2token"] == 4_237_004
+    assert model.parameter_summary()["mesh2token"] == 4_241_357
 
     trainer = Stage0Mesh2TokenTrainer(model.mesh2token, model.stage0_aux, lr=1e-3, device="cpu")
     batch = trainer.make_synthetic_batch(batch_size=2, num_occ_queries=32, seed=3, voxel_resolution=24)

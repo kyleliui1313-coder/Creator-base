@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    from creator_base.connectors import Pilot
 
 import numpy as np
 import torch
@@ -46,6 +49,8 @@ class VocabPartEntry:
     mesh: TriangleMesh | None = None
     is_folded: bool = False
     children_spec: list[dict] = field(default_factory=list)
+    # Unbounded CPU connector records, expressed relative to centroid_mm.
+    ports: list[dict] = field(default_factory=list)
 
 
 class DynamicPartVocab:
@@ -58,8 +63,10 @@ class DynamicPartVocab:
       for 1-step mirrored or arbitrary-angle placement.
     """
 
-    def __init__(self, encoder: Mesh2Token, device: torch.device | str = "cpu") -> None:
+    def __init__(self, encoder: Mesh2Token, device: torch.device | str = "cpu",
+                 *, connector: Pilot | None = None) -> None:
         self.encoder = encoder
+        self.connector = connector
         self.device = torch.device(device)
         self._entries: list[VocabPartEntry] = []
         self._id_to_idx: dict[str, int] = {}
@@ -135,6 +142,10 @@ class DynamicPartVocab:
                 (obb_offset.copy(), sampled.bbox_size_mm.astype(np.float32).copy(), np.eye(3, dtype=np.float32))
             ]
 
+        ports = []
+        if self.connector is not None:
+            ports = [dict(p, point=p["point"] - c_mm)
+                     for p in self.connector.ports(mesh.vertices, mesh.faces)]
         idx = self._id_to_idx.get(part_id, len(self._entries))
         entry = VocabPartEntry(
             part_id=part_id,
@@ -151,6 +162,7 @@ class DynamicPartVocab:
             mesh=mesh,
             is_folded=is_folded,
             children_spec=list(children_spec or []),
+            ports=ports,
         )
 
         if part_id in self._id_to_idx:
@@ -169,7 +181,8 @@ class DynamicPartVocab:
         scale_to_mm: float = 1.0,
     ) -> VocabPartEntry:
         """Load any .glb / .fbx / .stl / .dat file and register it into E_vocab."""
-        mesh = load_mesh(path, ldraw_search_dirs=ldraw_search_dirs, scale_to_mm=scale_to_mm)
+        mesh = load_mesh(path, ldraw_search_dirs=ldraw_search_dirs, scale_to_mm=scale_to_mm,
+                         strict=self.connector is not None)
         return self.register_mesh(part_id or mesh.name, mesh)
 
     def fold_subassembly(

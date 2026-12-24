@@ -271,10 +271,10 @@ def test_stage0b_prep_dataset_trainer_and_stage0a_ckpt_loading(tmp_path: Path) -
     assert meta["num_parts_cached"] == 1
     assert meta["pairs"]["train"]["positive"] >= 1
 
-    # Verify parameter count invariant: Mesh2Token stays exactly 4,237,004 (<= 40M total)
+    # Verify parameter count invariant: Mesh2Token stays exactly 4,241,357 (<= 40M total)
     cfg = Creator2Config()
     model = Creator2Model(cfg, include_aux_heads=True)
-    assert model.parameter_summary()["mesh2token"] == 4_237_004
+    assert model.parameter_summary()["mesh2token"] == 4_241_357
     assert model.parameter_summary()["total_inference"] <= 40_000_000
 
     # Save a simulated Stage 0A checkpoint (without Stage 0B aux heads) and verify seamless load

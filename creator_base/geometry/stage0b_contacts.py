@@ -58,6 +58,8 @@ class PlacedPartInstance:
     color_id: int               # LDraw color code
     rotation: np.ndarray        # [3, 3] float32 rotation matrix in Creator 2 Y-up frame
     translation_mm: np.ndarray  # [3] float32 translation in mm in Creator 2 Y-up frame
+    step_index: int = 0         # explicit STEP/ROTSTEP within this submodel instance
+    scope: tuple[int, ...] = () # reference path, distinguishes repeated submodels
 
 
 @dataclass
@@ -139,10 +141,15 @@ def parse_ldraw_assembly(
 
     instances: list[PlacedPartInstance] = []
 
-    def _walk(model_name: str, parent_mat: np.ndarray, parent_color: int, depth: int) -> None:
+    def _walk(model_name: str, parent_mat: np.ndarray, parent_color: int,
+              depth: int, scope: tuple[int, ...] = ()) -> None:
         if depth > max_depth:
             return
-        for line in submodels.get(model_name, ()):
+        step = 0
+        for line_no, line in enumerate(submodels.get(model_name, ())):
+            if line.upper().split()[:2] in (["0", "STEP"], ["0", "ROTSTEP"]):
+                step += 1
+                continue
             if not line.startswith("1 "):
                 continue
             parts = line.split()
@@ -162,7 +169,7 @@ def parse_ldraw_assembly(
             world_mat = parent_mat @ sub_mat
 
             if ref_name in submodels:
-                _walk(ref_name, world_mat, color, depth + 1)
+                _walk(ref_name, world_mat, color, depth + 1, scope + (line_no,))
             else:
                 # Skip strongly scaled / mirrored non-rigid transforms if requested
                 det = float(np.linalg.det(world_mat[:3, :3]))
@@ -177,6 +184,8 @@ def parse_ldraw_assembly(
                         color_id=color,
                         rotation=R_w,
                         translation_mm=t_w,
+                        step_index=step,
+                        scope=scope,
                     )
                 )
 

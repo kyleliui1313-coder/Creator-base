@@ -251,6 +251,7 @@ def _parse_ldraw_dat(
     transform: np.ndarray | None = None,
     depth: int = 0,
     max_depth: int = 16,
+    strict: bool = False,
     invert_winding: bool = False,
 ) -> tuple[list[np.ndarray], list[np.ndarray]]:
     """Parse LDraw .dat/.ldr/.mpd geometry (line types 1, 3, 4) into right-handed Y-up mm triangles.
@@ -263,6 +264,8 @@ def _parse_ldraw_dat(
         negative determinant or is preceded by `0 BFC INVERTNEXT`.
     """
     if depth > max_depth:
+        if strict:
+            raise ValueError(f'Too deep: {path}')
         return [], []
     if transform is None:
         transform = np.diag([LDU_TO_MM, -LDU_TO_MM, -LDU_TO_MM, 1.0]).astype(np.float64)
@@ -326,6 +329,8 @@ def _parse_ldraw_dat(
                 sub_path = _resolve_ldraw_subfile(sub_name, path.parent, search_dirs)
                 sub_invert = invert_winding ^ bfc_invert_next
                 bfc_invert_next = False
+                if strict and sub_path is None:
+                    raise ValueError(f'Missing {sub_name} in {path.name}')
                 if sub_path is not None:
                     sub_v, sub_f = _parse_ldraw_dat(
                         sub_path,
@@ -333,6 +338,7 @@ def _parse_ldraw_dat(
                         transform=transform @ sub_mat,
                         depth=depth + 1,
                         max_depth=max_depth,
+                        strict=strict,
                         invert_winding=sub_invert,
                     )
                     if sub_v:
@@ -369,13 +375,14 @@ def load_mesh(
     path: str | Path,
     ldraw_search_dirs: Sequence[str | Path] = (),
     scale_to_mm: float = 1.0,
+    strict: bool = False,
 ) -> TriangleMesh:
     """Load arbitrary .glb / .fbx / .stl / .obj / .ply / .dat mesh into mm TriangleMesh."""
     p = Path(path)
     ext = p.suffix.lower()
     if ext in {".dat", ".ldr", ".mpd"}:
         dirs = [Path(d) for d in ldraw_search_dirs]
-        verts, faces = _parse_ldraw_dat(p, search_dirs=dirs)
+        verts, faces = _parse_ldraw_dat(p, search_dirs=dirs, strict=strict)
         if not verts:
             raise ValueError(f"No triangle/quad geometry parsed from LDraw file: {p}")
         return TriangleMesh(
@@ -498,12 +505,12 @@ def _extract_sharp_edges(
 
 def sample_part_surface(
     mesh: TriangleMesh,
-    num_points: int = 512,
-    uniform_ratio: float = 0.70,
+    num_points: int = 1024,
+    uniform_ratio: float = 0.60,
     physical_scale_mm: float = PHYSICAL_SCALE_MM,
     seed: int | None = 42,
 ) -> SampledPartSurface:
-    """Sample 512 surface points (70% area-uniform + 30% sharp-edge weighted) in true mm.
+    """Sample 1024 surface points (60% area-uniform + 40% sharp-edge weighted) in true mm.
 
     Per-point 7D descriptor: [x/50, y/50, z/50, nx, ny, nz, edge_sharpness]
     Global 4D descriptor:    [dx/50, dy/50, dz/50, vol_ratio]
@@ -540,10 +547,10 @@ def sample_part_surface(
         sharp = np.zeros((count, 1), dtype=np.float32)
         return xyz, norms, sharp
 
-    # 1) 70% area-uniform surface sampling
+    # 1) Area-uniform surface sampling (60% by default)
     uni_xyz, uni_norm, uni_sharp = _sample_uniform(n_uniform)
 
-    # 2) 30% sharp-edge weighted sampling (with guaranteed fallback to exact num_points)
+    # 2) Sharp-edge weighted sampling (40% by default)
     if n_sharp > 0:
         edge_v0, edge_v1, edge_norm, edge_sharp = _extract_sharp_edges(centered_mesh, face_normals)
         edge_lens = np.linalg.norm(edge_v1 - edge_v0, axis=1) if len(edge_v0) > 0 else np.zeros((0,), dtype=np.float32)
@@ -588,6 +595,16 @@ def sample_part_surface(
         dtype=np.float32,
     )
 
+    # Edge-biased FPS prefix, preserving all original samples.
+    chosen = []
+    d = np.full(len(points), np.inf)
+    idx = int(points[:,6].argmax())
+    for _ in range(min(32, len(points))):
+        chosen.append(idx)
+        d = np.minimum(d, ((points[:,:3]-points[idx,:3])**2).sum(1))
+        d[chosen] = -1
+        idx = int((d * (1 + .25 * points[:,6])).argmax())
+    points = np.concatenate([points[chosen], np.delete(points, chosen, axis=0)])
     return SampledPartSurface(
         points=points,
         global_feat=global_feat,

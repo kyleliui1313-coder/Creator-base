@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import copy
 from dataclasses import dataclass
 
 import torch
@@ -40,11 +41,13 @@ class Mesh2TokenOutput:
     anchor_type_logits: torch.Tensor # [B, 16, 6] anchor physical role logits
     anchor_feat: torch.Tensor        # [B, 16, 64] local anchor geometric features
     global_latent: torch.Tensor      # [B, 256] internal global latent (Stage 0 aux heads)
+    spatial: torch.Tensor
+    seed_xyz: torch.Tensor
     anchor_latents: torch.Tensor     # [B, 16, 256] internal 16 local latents (Stage 0 aux heads)
 
     @property
     def all_latents(self) -> torch.Tensor:
-        """All 17 latent tokens [B, 17, 256] = [global_latent, anchor_latents]."""
+        """Legacy 17 contact tokens [B, 17, 256] = [global_latent, anchor_latents]."""
         return torch.cat([self.global_latent.unsqueeze(1), self.anchor_latents], dim=1)
 
 
@@ -52,7 +55,7 @@ class Mesh2Token(nn.Module):
     """Open 3D part encoder (~4.2M, pure standard ONNX ops).
 
     Inputs:
-        points:      [B, 512, 7]  ([x/50, y/50, z/50, nx, ny, nz, edge_sharpness])
+        points:      [B, 1024, 7]  ([x/50, y/50, z/50, nx, ny, nz, edge_sharpness])
         global_feat: [B, 4]       ([dx/50, dy/50, dz/50, vol_ratio])
 
     Outputs:
@@ -63,6 +66,9 @@ class Mesh2Token(nn.Module):
         super().__init__()
         self.cfg = cfg or Mesh2TokenConfig()
         c = self.cfg
+
+        if c.num_self_attn_layers != 2 or not 1 <= c.num_anchors <= 32:
+            raise ValueError("Spatial encoder requires 2 self-attention layers and 1..32 contact slots")
 
         self.fourier = MultiScaleFourier3D(num_bands=c.fourier_num_bands)
         point_in_dim = c.point_feat_dim + self.fourier.out_dim
@@ -82,11 +88,11 @@ class Mesh2Token(nn.Module):
             RMSNorm(c.d_mesh),
         )
 
-        # 1 global query + 16 local geometric queries
-        num_queries = 1 + c.num_anchors
+        # 1 global + 16 contact + 16 detail queries
+        num_queries = 1 + 32
         self.queries = nn.Parameter(torch.randn(1, num_queries, c.d_mesh) * 0.02)
 
-        # Perceiver Cross-Attention: (1 + 16) queries attend to 512 surface points
+        # Perceiver Cross-Attention: 33 queries attend to 1024 surface points
         self.cross_attn = TransformerBlock(
             dim=c.d_mesh,
             n_heads=c.n_heads,
@@ -95,7 +101,8 @@ class Mesh2Token(nn.Module):
             dropout=c.dropout,
         )
 
-        # 3 Self-Attention layers among the 17 queries (d=256, 4 heads)
+        self.cross2 = copy.deepcopy(self.cross_attn)
+        self.log_precision = nn.Parameter(torch.tensor(4.0))
         self.self_attn_layers = nn.ModuleList(
             [
                 TransformerBlock(
@@ -134,18 +141,22 @@ class Mesh2Token(nn.Module):
         xyz_scaled = points[..., :3]
         fourier_pe = self.fourier(xyz_scaled)
         pt_in = torch.cat([points, fourier_pe], dim=-1)
-        pt_tokens = self.point_mlp(pt_in)  # [B, 512, 256]
+        pt_tokens = self.point_mlp(pt_in)  # [B, 1024, 256]
 
         g_ctx = self.global_mlp(global_feat)  # [B, 256]
         q = self.queries.expand(B, -1, -1) + g_ctx.unsqueeze(1)
 
-        q = self.cross_attn(q, context=pt_tokens)
-        for layer in self.self_attn_layers:
-            q = layer(q)
+        seeds = xyz_scaled[:, :32]
+        q = torch.cat([q[:, :1], q[:, 1:] + pt_tokens[:, :32]], 1)
+        dist = (seeds[:, :, None] - xyz_scaled[:, None]).square().sum(-1)
+        local = -self.log_precision.exp() * dist
+        bias = torch.cat([torch.zeros_like(local[:, :1]), local], 1)[:, None]
+        q = self.self_attn_layers[0](self.cross_attn(q, context=pt_tokens, attn_bias=bias))
+        q = self.self_attn_layers[1](self.cross2(q, context=pt_tokens, attn_bias=bias))
         q = self.final_norm(q)
 
         global_latent = q[:, 0]         # [B, 256]
-        anchor_latents = q[:, 1:]       # [B, 16, 256]
+        anchor_latents = q[:, 1:1+self.cfg.num_anchors]       # [B, 16, 256]
 
         e_part = self.part_proj(global_latent)
 
@@ -162,7 +173,7 @@ class Mesh2Token(nn.Module):
             anchor_type_logits=anchor_type_logits,
             anchor_feat=anchor_feat,
             global_latent=global_latent,
-            anchor_latents=anchor_latents,
+            anchor_latents=anchor_latents, spatial=q[:, 1:], seed_xyz=seeds,
         )
 
 
@@ -183,9 +194,9 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
     """Training-only Stage 0 auxiliary heads (removed when exporting part_encoder.onnx).
 
     Upgraded 3DShape2VecSet-style multi-latent decoder (0 extra inference params):
-      1. Cross-attends each 3D query point over ALL 17 Mesh2Token latents
-         ([global_latent, 16 anchor_latents]), eliminating the 256D single-vector
-         bottleneck and supervising all 16 local queries directly during Stage 0A.
+      1. Cross-attends each 3D query point over 33 Mesh2Token latents
+         ([global_latent, 32 spatial slots]), eliminating the 256D single-vector
+         bottleneck and supervising all 32 local queries directly during Stage 0A.
       2. Dual implicit geometric output:
          - Spatial Occupancy logits (for flood-fill / watertight interior supervision)
          - Normalized Truncated UDF in (0, 1) (100% immune to non-watertight LDraw
@@ -193,15 +204,18 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
       3. Pairwise 16x16 contact affinity heatmap between two parts (Stage 0B).
     """
 
-    def __init__(self, cfg: Mesh2TokenConfig | None = None, max_udf_mm: float = 5.0) -> None:
+    def __init__(self, cfg: Mesh2TokenConfig | None = None, max_udf_mm: float = 3.0) -> None:
         super().__init__()
         self.cfg = cfg or Mesh2TokenConfig()
         self.max_udf_mm = float(max_udf_mm)
+        self.part_to_context = nn.Linear(self.cfg.d_vocab, self.cfg.d_mesh, bias=False)
         c = self.cfg
         d = c.d_mesh
 
-        # Anti-aliased 3D Fourier PE (max_freq_log2=4.0 avoids sub-mm MLP aliasing)
-        self.query_fourier = MultiScaleFourier3D(num_bands=8, max_freq_log2=4.0)
+        # Shortest Fourier wavelength is 1.5625 mm at scale 50 mm.
+        self.query_fourier = MultiScaleFourier3D(num_bands=10, max_freq_log2=6.0)
+        self.pos_proj = nn.Linear(self.query_fourier.out_dim, d)
+        self.log_precision = nn.Parameter(torch.tensor(4.0))
         q_in = 3 + self.query_fourier.out_dim
         self.query_proj = nn.Sequential(
             nn.Linear(q_in, d),
@@ -209,7 +223,7 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
             nn.Linear(d, d),
             RMSNorm(d),
         )
-        # Cross-attention from Q query points to all 17 Mesh2Token latents (1 global + 16 local)
+        # Cross-attention from Q query points to all 33 Mesh2Token latents
         self.query_cross_attn = TransformerBlock(
             dim=d,
             n_heads=c.n_heads,
@@ -238,22 +252,35 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
             nn.Linear(128, 4 + c.num_anchor_types),
         )
 
+    def decode_part(self, out: Mesh2TokenOutput, xyz: torch.Tensor):
+        """Route geometry gradients through the deployed vocabulary projection."""
+        context = out.global_latent + self.part_to_context(out.e_part)
+        return self.decode_queries(context, xyz, out.spatial, out.seed_xyz)
+
     def decode_queries(
         self,
         global_latent: torch.Tensor,
         query_xyz_scaled: torch.Tensor,
         anchor_latents: torch.Tensor | None = None,
+        seeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Decode (occ_logits [B, Q], udf_norm [B, Q]) by cross-attending over all 17 latents."""
+        """Decode (occ_logits [B, Q], udf_norm [B, Q]) by cross-attending over supplied latents."""
         pe = self.query_fourier(query_xyz_scaled)
         q_tok = self.query_proj(torch.cat([query_xyz_scaled, pe], dim=-1))  # [B, Q, d]
 
         if anchor_latents is not None:
-            latents = torch.cat([global_latent.unsqueeze(1), anchor_latents], dim=1)  # [B, 17, d]
+            latents = torch.cat([global_latent.unsqueeze(1), anchor_latents], dim=1)  # [B, L, d]
         else:
             latents = global_latent.unsqueeze(1)  # [B, 1, d] backward-compatible fallback
 
-        h = self.query_cross_attn(q_tok, context=latents)
+        bias = pos = None
+        if seeds is not None:
+            k = self.pos_proj(self.query_fourier(seeds))
+            pos = torch.cat([torch.zeros_like(k[:, :1]), k], 1)
+            dist = (query_xyz_scaled[:, :, None] - seeds[:, None]).square().sum(-1)
+            local = -self.log_precision.exp() * dist
+            bias = torch.cat([torch.zeros_like(local[:, :, :1]), local], 2)[:, None]
+        h = self.query_cross_attn(q_tok, context=latents, key_pos=pos, attn_bias=bias)
         for block in self.res_blocks:
             h = block(h)
         h = self.out_norm(h)

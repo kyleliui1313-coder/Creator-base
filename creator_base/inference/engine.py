@@ -15,6 +15,7 @@ from creator_base.context.multiscale_window import (
 from creator_base.geometry.kinematics import (
     contact_manifold_to_world_pose,
     quat_to_rotmat_np,
+    rotmat_to_quat_np,
 )
 from creator_base.ir.action_ir import AssemblyActionIR, AsyncAssemblyQueue, GraspHint
 from creator_base.models.creator2 import Creator2Model
@@ -68,7 +69,30 @@ class Creator2AssemblyEngine:
         self.model = model.to(self.device).eval()
         self.vocab = vocab
         self.verifier = verifier or PhysicsVerifier(model.cfg.verifier)
+        if self.vocab.connector is not None:
+            self.verifier.bind_connector_vocab(self.vocab)
         self.action_queue = AsyncAssemblyQueue()
+
+    def connector_pose(self, parent: AssemblyPartState, child: VocabPartEntry):
+        """Map a cached local stud/socket proposal into the parent's world frame."""
+        if self.vocab.connector is None:
+            return None
+        base = self.vocab.get_by_index(parent.vocab_index)
+        result = self.vocab.connector.align_ports(base.ports, child.ports)
+        if result is None:
+            return None
+        _, rotation, translation = result
+        world = quat_to_rotmat_np(parent.quat_xyzw)
+        # Use the normal of an actual aligned site, including side-facing studs.
+        for a in base.ports:
+            if a["role"] != 1:
+                continue
+            for b in child.ports:
+                if (b["role"] == 2 and a["normal"] @ rotation @ b["normal"] < -0.999
+                        and np.linalg.norm(a["point"] - rotation @ b["point"] - translation) < 0.2):
+                    return (parent.pos_mm + world @ translation,
+                            rotmat_to_quat_np(world @ rotation), -world @ a["normal"])
+        return None
 
     def _pack_anchors(self, vocab_idx: int) -> dict[str, torch.Tensor]:
         entry = self.vocab.get_by_index(vocab_idx)
@@ -560,11 +584,14 @@ class Creator2AssemblyEngine:
                 child_anchors=child_anchors,
             )
 
-            # Try exact 2-stage contact manifold pose first, then flush local-frame fallbacks
+            # Check the cached proposal first when available. Keep legacy fallbacks.
             candidate_poses = [
                 (child_pos, child_quat, approach),
                 *self._fallback_contact_poses(parent_part, child_entry),
             ]
+            proposed = self.connector_pose(parent_part, child_entry)
+            if proposed is not None:
+                candidate_poses.insert(0, proposed)
 
             for pos_try, quat_try, app_try in candidate_poses:
                 cand_part = self._make_part_state(
