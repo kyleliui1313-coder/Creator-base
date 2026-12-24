@@ -50,10 +50,12 @@ _COAXIAL_ROLES: frozenset[int] = frozenset(
 )
 
 # Explicitly incompatible connector role pairs (negative supervision for pose-free compatibility).
-# Pairs in neither COMPATIBLE_ROLE_PAIRS nor INCOMPATIBLE_ROLE_PAIRS are masked out (ignored).
+# Pairs in neither positive nor negative pose-free sets are masked out (mask=0) unless observed
+# empirically in a real OMR assembly contact.
 INCOMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
     {
         (ROLE_TO_ID["stud"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["tube_hole"]),
         (ROLE_TO_ID["stud"], ROLE_TO_ID["axle_hinge"]),
         (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["stud"]),
         (ROLE_TO_ID["stud"], ROLE_TO_ID["ball_joint"]),
@@ -73,17 +75,33 @@ INCOMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
     }
 )
 
+# Strict interlocking role pairs for pose-free compatibility supervision (excludes non-interlocking
+# `flat_face` rests and `tube_hole <-> tube_hole` so pose-free labels stay physically grounded and
+# well balanced; empirically observed OMR contacts still override to target=1, mask=1).
+POSE_FREE_COMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (ROLE_TO_ID["stud"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["ball_joint"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["ball_joint"]),
+    }
+)
+
 
 def _build_role_compat_lut() -> tuple[np.ndarray, np.ndarray]:
     """Build [6, 6] (target, valid_mask) lookup tables for pose-free role compatibility."""
     n = len(ROLE_TO_ID)
     tgt = np.zeros((n, n), dtype=np.float32)
     mask = np.zeros((n, n), dtype=np.float32)
-    for ra, rb in COMPATIBLE_ROLE_PAIRS:
+    for ra, rb in POSE_FREE_COMPATIBLE_ROLE_PAIRS:
         tgt[ra, rb] = 1.0
         mask[ra, rb] = 1.0
     for ra, rb in INCOMPATIBLE_ROLE_PAIRS:
-        if (ra, rb) not in COMPATIBLE_ROLE_PAIRS:
+        if (ra, rb) not in POSE_FREE_COMPATIBLE_ROLE_PAIRS:
             tgt[ra, rb] = 0.0
             mask[ra, rb] = 1.0
     return tgt, mask

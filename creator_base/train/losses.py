@@ -20,6 +20,30 @@ class LossBreakdown:
     terms: dict[str, float]
 
 
+def class_balanced_masked_bce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor,
+) -> torch.Tensor:
+    """Compute 50/50 class-balanced BCE over valid masked cells.
+
+    Prevents trivial all-positive or all-negative collapse when positive/negative
+    connector pairs are skewed within a batch.
+    """
+    valid = mask.to(dtype=torch.bool)
+    if not bool(valid.any()):
+        return logits.new_tensor(0.0)
+    tgt_f = targets.to(dtype=logits.dtype)
+    raw = F.binary_cross_entropy_with_logits(logits, tgt_f, reduction="none")
+    pos = valid & (tgt_f > 0.5)
+    neg = valid & (tgt_f <= 0.5)
+    has_pos = bool(pos.any())
+    has_neg = bool(neg.any())
+    if has_pos and has_neg:
+        return 0.5 * (raw[pos].mean() + raw[neg].mean())
+    return raw[valid].mean()
+
+
 @torch.no_grad()
 def match_anchors_hungarian(
     pred_pos_mm: torch.Tensor,
@@ -344,7 +368,7 @@ def stage0_mesh2token_loss(
         total = total + float(contact_weight) * loss_hm
         terms["contact_heatmap"] = float(loss_hm.detach().item())
 
-    # 3b) Dedicated SE(3) Pose-Free Connector Compatibility Loss (masked: ignores uncertain/padded cells)
+    # 3b) Dedicated SE(3) Pose-Free Connector Compatibility Loss (50/50 class-balanced over valid cells)
     if compat_logits is not None and compat_targets is not None and compat_weight > 0.0:
         c_tgt = compat_targets.float()
         c_msk = (
@@ -356,8 +380,7 @@ def stage0_mesh2token_loss(
             c_tgt = align_contact_heatmap_targets(c_tgt, matches_a, matches_b)
             c_msk = align_contact_heatmap_targets(c_msk, matches_a, matches_b)
         if bool((c_msk > 0.5).any()):
-            raw_compat = F.binary_cross_entropy_with_logits(compat_logits, c_tgt, reduction="none")
-            loss_compat = _masked_mean(raw_compat, c_msk)
+            loss_compat = class_balanced_masked_bce(compat_logits, c_tgt, c_msk > 0.5)
             total = total + float(compat_weight) * loss_compat
             terms["compat_bce"] = float(loss_compat.detach().item())
 
