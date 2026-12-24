@@ -264,6 +264,61 @@ class ContactManifoldHead(nn.Module):
             p_valid=p_valid,
         )
 
+    @torch.no_grad()
+    def decode_topk_pairs(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_anchor_pos_mm: torch.Tensor,
+        parent_anchor_normal: torch.Tensor,
+        parent_anchor_type_logits: torch.Tensor,
+        parent_anchor_feat: torch.Tensor,
+        child_anchor_pos_mm: torch.Tensor,
+        child_anchor_normal: torch.Tensor,
+        child_anchor_type_logits: torch.Tensor,
+        child_anchor_feat: torch.Tensor,
+        top_p: int = 4,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute `pair_logits` once (B=1) and decode Top-P `(p_a, c_a)` poses in a single batch.
+
+        Returns `(p_idx, c_idx, pair_scores, cos_sin, delta_mm, p_valid)` with leading dim `P`.
+        """
+        p_raw = self._pack_anchor(
+            parent_anchor_pos_mm, parent_anchor_normal, parent_anchor_type_logits, parent_anchor_feat
+        )
+        c_raw = self._pack_anchor(
+            child_anchor_pos_mm, child_anchor_normal, child_anchor_type_logits, child_anchor_feat
+        )
+        ctx_scale, ctx_shift = self.ctx_to_pair(
+            torch.cat([summary_token, focus_feat], dim=-1)
+        ).chunk(2, dim=-1)
+        p_emb = (
+            self.parent_anchor_proj(p_raw) * (1.0 + torch.tanh(ctx_scale).unsqueeze(1))
+            + ctx_shift.unsqueeze(1)
+        )
+        c_emb = self.child_anchor_proj(c_raw)
+
+        pair_logits = torch.matmul(p_emb, c_emb.transpose(-2, -1)) / math.sqrt(
+            self.cfg.contact_hidden_dim
+        )
+        n_c = int(pair_logits.shape[2])
+        flat = pair_logits[0].flatten()
+        k = max(1, min(int(top_p), int(flat.numel())))
+        scores, flat_idx = torch.topk(flat, k=k)
+        p_idx = torch.div(flat_idx, n_c, rounding_mode="floor")
+        c_idx = flat_idx % n_c
+
+        p_sel = p_emb[0, p_idx]
+        c_sel = c_emb[0, c_idx]
+        focus_rep = focus_feat[0:1].expand(k, -1)
+        m_h = self.manifold_mlp(torch.cat([p_sel, c_sel, focus_rep], dim=-1))
+        cos_sin = F.normalize(self.angle_head(m_h), p=2, dim=-1, eps=1e-6)
+        delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        scale_delta = max(float(self.cfg.max_delta_mm), 1e-4)
+        valid_in = torch.cat([m_h, cos_sin, delta_mm / scale_delta], dim=-1)
+        p_valid = torch.sigmoid(self.valid_head(valid_in).squeeze(-1))
+        return p_idx, c_idx, scores, cos_sin, delta_mm, p_valid
+
 
 class MTPHead(nn.Module):
     """Lightweight k=2 Multi-Token Prediction lookahead head (<0.8M).

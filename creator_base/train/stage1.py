@@ -1647,6 +1647,9 @@ def evaluate_stage1_rollout(
     num_steps: int = 20,
     num_loops: int = 2,
     top_k_candidates: int = 4,
+    top_f_focus: int = 3,
+    top_p_pairs: int = 4,
+    max_consecutive_stalls: int = 3,
     allow_fallback: bool = False,
     device: str = "cpu",
     export_dir: str | Path | None = None,
@@ -1654,8 +1657,8 @@ def evaluate_stage1_rollout(
     """Zero-cheat pose-free autonomous closed-loop rollout evaluation (no GT poses or hints).
 
     When `allow_fallback=False` (strict mode), ONLY placements directly predicted by the
-    Stage 1 model (`ContactManifoldHead`) and verified by the 0.05 mm `PhysicsVerifier` are
-    accepted — providing an honest benchmark of autonomous physical assembly capability.
+    Stage 1 model (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x
+    Top-P port pairs) and verified by the 0.05 mm `PhysicsVerifier` are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -1677,6 +1680,17 @@ def evaluate_stage1_rollout(
     ep_unique_parts: list[float] = []
     ep_bbox_spans: list[float] = []
     ep_critics: list[tuple[float, float, float]] = []
+    ep_first_stall: list[float] = []
+
+    total_tried = 0
+    rej_pen = 0
+    rej_pen_delta_gt = 0
+    rej_float = 0
+    rej_ground = 0
+    delta_samples: list[float] = []
+    acc_focus_ranks: list[float] = []
+    acc_vocab_ranks: list[float] = []
+    acc_pair_ranks: list[float] = []
 
     for ep in range(max(1, int(num_episodes))):
         engine.action_queue.clear()
@@ -1699,7 +1713,10 @@ def evaluate_stage1_rollout(
         steps_ok = 0
         direct_ok = 0
         fallback_ok = 0
+        consec_stalls = 0
+        first_stall_step = float(num_steps + 1)
         last_critic = (0.0, 0.0, 0.0)
+        episode_failed: set[tuple[int, int, int, int]] = set()
 
         for step_id in range(1, int(num_steps) + 1):
             ir, last_critic = engine.step_build(
@@ -1707,15 +1724,41 @@ def evaluate_stage1_rollout(
                 step_id=step_id,
                 num_loops=num_loops,
                 top_k_candidates=top_k_candidates,
+                top_f_focus=top_f_focus,
+                top_p_pairs=top_p_pairs,
                 force_op="ADD",
                 allow_fallback=allow_fallback,
                 prefer_model_pose=True,
+                failed_actions=episode_failed,
             )
+            diag = engine.last_step_diagnostics
+            total_tried += int(diag.get("model_candidates_tried", 0))
+            rej_pen += int(diag.get("reject_penetration", 0))
+            rej_pen_delta_gt += int(diag.get("reject_penetration_delta_gt_0p1mm", 0))
+            rej_float += int(diag.get("reject_floating", 0))
+            rej_ground += int(diag.get("reject_below_ground", 0))
+            d_list = diag.get("model_delta_mm_samples", [])
+            if isinstance(d_list, list):
+                delta_samples.extend(float(x) for x in d_list)
+
             if ir is None:
+                consec_stalls += 1
+                if first_stall_step > float(num_steps):
+                    first_stall_step = float(step_id)
+                if max_consecutive_stalls > 0 and consec_stalls >= int(max_consecutive_stalls):
+                    break
                 continue
+            consec_stalls = 0
+            episode_failed.clear()
             steps_ok += 1
             if engine.last_placement_source == "model_contact":
                 direct_ok += 1
+                if diag.get("accepted_focus_rank") is not None:
+                    acc_focus_ranks.append(float(diag["accepted_focus_rank"]))
+                if diag.get("accepted_vocab_rank") is not None:
+                    acc_vocab_ranks.append(float(diag["accepted_vocab_rank"]))
+                if diag.get("accepted_pair_rank") is not None:
+                    acc_pair_ranks.append(float(diag["accepted_pair_rank"]))
             elif engine.last_placement_source in ("fallback_face", "connector_align"):
                 fallback_ok += 1
 
@@ -1731,6 +1774,7 @@ def evaluate_stage1_rollout(
         ep_unique_parts.append(float(len({p.part_id for p in parts})))
         ep_bbox_spans.append(span_mm)
         ep_critics.append(last_critic)
+        ep_first_stall.append(first_stall_step)
 
         if out_dir is not None:
             engine.action_queue.export_jsonl(out_dir / f"rollout_ep{ep:02d}.jsonl")
@@ -1742,6 +1786,9 @@ def evaluate_stage1_rollout(
         "episodes": float(max(1, int(num_episodes))),
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
+        "top_f_focus": float(top_f_focus),
+        "top_k_candidates": float(top_k_candidates),
+        "top_p_pairs": float(top_p_pairs),
         "fine_mesh_ratio": float(n_with_mesh) / float(n_vocab),
         "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
         "max_ports_per_part": float(max(port_counts)) if port_counts else 0.0,
@@ -1754,7 +1801,314 @@ def evaluate_stage1_rollout(
         "single_connected_rate": float(np.mean(ep_connected)),
         "mean_unique_parts": float(np.mean(ep_unique_parts)),
         "mean_bbox_span_mm": float(np.mean(ep_bbox_spans)),
+        "first_stall_step_mean": float(np.mean(ep_first_stall)),
+        "total_model_candidates_tried": float(total_tried),
+        "mean_model_delta_mm": float(np.mean(delta_samples)) if delta_samples else 0.0,
+        "reject_penetration_count": float(rej_pen),
+        "reject_penetration_delta_gt_0p1mm_count": float(rej_pen_delta_gt),
+        "reject_floating_count": float(rej_float),
+        "reject_below_ground_count": float(rej_ground),
+        "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
+        "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
+        "mean_accepted_pair_rank": float(np.mean(acc_pair_ranks)) if acc_pair_ranks else -1.0,
         "mean_critic_stability": float(np.mean([c[0] for c in ep_critics])),
         "mean_critic_parsimony": float(np.mean([c[1] for c in ep_critics])),
         "mean_critic_aesthetics": float(np.mean([c[2] for c in ep_critics])),
+    }
+
+
+def _snap_cos_sin_90(cs: np.ndarray, tol_deg: float = 10.0) -> np.ndarray:
+    """Snap `(cos, sin)` to nearest 90-degree multiple ONLY if within `tol_deg` (preserves angled builds)."""
+    theta = math.atan2(float(cs[1]), float(cs[0]))
+    nearest = round(theta / (0.5 * math.pi)) * (0.5 * math.pi)
+    diff = abs(math.atan2(math.sin(theta - nearest), math.cos(theta - nearest)))
+    if math.degrees(diff) <= float(tol_deg):
+        return np.array([math.cos(nearest), math.sin(nearest)], dtype=np.float32)
+    return np.asarray(cs, dtype=np.float32)
+
+
+@torch.no_grad()
+def diagnose_stage1_pose(
+    model: Creator2Model,
+    vocab: DynamicPartVocab,
+    steps: Sequence[dict[str, Any]],
+    part_bank: Stage1PartBank,
+    *,
+    max_steps: int = 64,
+    num_loops: int = 1,
+    top_f_focus: int = 3,
+    top_k_candidates: int = 4,
+    top_p_pairs: int = 4,
+    snap_angle_tol_deg: float = 10.0,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """4-level controlled pose-replay diagnostic isolating physics, pose, port-pair, and full policy bottlenecks.
+
+    Levels evaluated on identical real OMR prior scenes + PhysicsVerifier:
+      - L1_gt_all:                              GT parts + GT ports + GT (cos_sin, delta_mm)
+      - L2_gt_ports_model_pose:                 GT parts + GT ports + Model (cos_sin, delta_mm)
+      - L2b_gt_ports_model_angle_zero_delta:    GT parts + GT ports + Model cos_sin + zero delta_mm
+      - L2c_gt_ports_model_snap90_zero_delta:   GT parts + GT ports + 90-deg snapped cos_sin (±tol) + zero delta_mm
+      - L3_gt_part_model_pair_pose:             GT parent & child + Model Top-1 / Top-P pairs & poses
+      - L4_full_model:                          Full autonomous model (zero GT hints, allow_fallback=False)
+    """
+    dev = torch.device(device)
+    model = model.to(dev).eval()
+    verifier = PhysicsVerifier(model.cfg.verifier)
+    engine = Creator2AssemblyEngine(model=model, vocab=vocab, verifier=verifier, device=dev)
+    e_vocab = vocab.e_vocab.to(dev)
+    max_local = model.cfg.backbone.max_local_parts
+    n_macro = model.cfg.backbone.num_global_blocks
+
+    def _new_bucket() -> dict[str, int]:
+        return {"pass": 0, "penetration": 0, "pen_delta_gt_0p1": 0, "below_ground": 0, "floating": 0}
+
+    def _record(bucket: dict[str, int], chk: Any, delta_norm: float = 0.0) -> None:
+        if chk.valid:
+            bucket["pass"] += 1
+        elif chk.reason.startswith("below_ground_plane"):
+            bucket["below_ground"] += 1
+        elif chk.reason.startswith("penetration"):
+            bucket["penetration"] += 1
+            if delta_norm > 0.1:
+                bucket["pen_delta_gt_0p1"] += 1
+        else:
+            bucket["floating"] += 1
+
+    b_l1 = _new_bucket()
+    b_l2 = _new_bucket()
+    b_l2b = _new_bucket()
+    b_l2c = _new_bucket()
+    b_l3_top1 = _new_bucket()
+    b_l3_topp = _new_bucket()
+    b_l4 = _new_bucket()
+    l2_angle_errs: list[float] = []
+    l2_delta_norms: list[float] = []
+    l2_delta_errs: list[float] = []
+    evaluated = 0
+    skipped_missing_vocab = 0
+
+    for rec in steps:
+        if evaluated >= int(max_steps):
+            break
+        vidxs = rec["prior_vocab_idx"]
+        focus_j = int(rec["focus_idx_in_prior"])
+        child_pid = part_bank.part_ids[int(rec["child_vocab_idx"])]
+        prior_pids = [part_bank.part_ids[int(v)] for v in vidxs]
+        if child_pid not in vocab or any(pid not in vocab for pid in prior_pids):
+            skipped_missing_vocab += 1
+            continue
+
+        prior_parts: list[AssemblyPartState] = []
+        for i, pid in enumerate(prior_pids):
+            ve = vocab.get(pid)
+            prior_parts.append(
+                engine._make_part_state(
+                    entry=ve,
+                    instance_id=i,
+                    pos_mm=np.asarray(rec["prior_pos_mm"][i], dtype=np.float32),
+                    quat_xyzw=np.asarray(rec["prior_quat_xyzw"][i], dtype=np.float32),
+                    color_role=int(rec["prior_color_role"][i]),
+                    color_hex="#e85d19",
+                    step_placed=int(rec["prior_step"][i]),
+                    grounded=(i == 0),
+                    subassembly_id="root",
+                )
+            )
+
+        parent_part = prior_parts[focus_j]
+        parent_ve = vocab.get(parent_part.part_id)
+        child_ve = vocab.get(child_pid)
+        pa_idx = int(rec["parent_port_idx"])
+        cb_idx = int(rec["child_port_idx"])
+        p_pos_all, p_nrm_all, _, _ = parent_ve.active_anchors()
+        c_pos_all, c_nrm_all, _, _ = child_ve.active_anchors()
+        if pa_idx >= int(p_pos_all.shape[0]) or cb_idx >= int(c_pos_all.shape[0]):
+            skipped_missing_vocab += 1
+            continue
+
+        evaluated += 1
+        gt_cs = np.asarray(rec["target_cos_sin"], dtype=np.float32)
+        gt_delta = np.asarray(rec["target_delta_mm"], dtype=np.float32)
+        p_a_pos = p_pos_all[pa_idx].cpu().numpy()
+        p_a_nrm = p_nrm_all[pa_idx].cpu().numpy()
+        c_a_pos = c_pos_all[cb_idx].cpu().numpy()
+        c_a_nrm = c_nrm_all[cb_idx].cpu().numpy()
+
+        def _check_pose(cs_vec: np.ndarray, d_vec: np.ndarray) -> Any:
+            pw, qw, _ = contact_manifold_to_world_pose(
+                parent_pos_mm=parent_part.pos_mm,
+                parent_quat_xyzw=parent_part.quat_xyzw,
+                parent_anchor_pos_mm=p_a_pos,
+                parent_anchor_normal=p_a_nrm,
+                child_anchor_pos_mm=c_a_pos,
+                child_anchor_normal=c_a_nrm,
+                cos_theta=float(cs_vec[0]),
+                sin_theta=float(cs_vec[1]),
+                delta_mm=d_vec,
+            )
+            cand = engine._make_part_state(
+                entry=child_ve,
+                instance_id=len(prior_parts),
+                pos_mm=pw,
+                quat_xyzw=qw,
+                color_role=int(rec["child_color_role"]),
+                color_hex="#e85d19",
+                step_placed=len(prior_parts),
+                grounded=False,
+                subassembly_id="root",
+            )
+            return verifier.check_placement(cand, prior_parts)
+
+        # Level 1: GT parts + GT ports + GT pose
+        _record(b_l1, _check_pose(gt_cs, gt_delta), float(np.linalg.norm(gt_delta)))
+
+        # Build multiscale context around GT focus for Level 2 & Level 3
+        adj = verifier.build_contact_graph(prior_parts)
+        ctx = build_multiscale_context(
+            parts=prior_parts,
+            e_vocab=e_vocab,
+            adjacency=adj,
+            focus_idx=focus_j,
+            max_local_parts=max_local,
+            num_global_blocks=n_macro,
+            current_step=int(rec["child_step"]),
+            device=dev,
+        )
+        hits = np.flatnonzero(ctx.local_indices == focus_j)
+        gt_local_slot = int(hits[0]) if len(hits) > 0 else 0
+        out = model.forward_step(
+            macro_e_part=ctx.macro_e_part,
+            macro_meta=ctx.macro_meta,
+            macro_mask=ctx.macro_mask,
+            local_e_part=ctx.local_e_part,
+            local_meta=ctx.local_meta,
+            local_pos_mm=ctx.local_pos_mm,
+            local_quat_xyzw=ctx.local_quat_xyzw,
+            local_mask=ctx.local_mask,
+            local_contact_types=ctx.local_contact_types,
+            e_vocab=e_vocab,
+            num_loops=num_loops,
+            focus_index=torch.tensor([n_macro + gt_local_slot], dtype=torch.long, device=dev),
+        )
+        gt_focus_feat = out.backbone.local_tokens[:, gt_local_slot]
+        p_anc = engine._pack_anchors(parent_ve.vocab_index)
+        c_anc = engine._pack_anchors(child_ve.vocab_index)
+
+        # Level 2: GT parts + GT ports + Model (cos_sin, delta_mm)
+        cm = model.heads.contact_manifold(
+            summary_token=out.backbone.summary_token,
+            focus_feat=gt_focus_feat,
+            parent_anchor_pos_mm=p_anc["pos_mm"],
+            parent_anchor_normal=p_anc["normal"],
+            parent_anchor_type_logits=p_anc["type_logits"],
+            parent_anchor_feat=p_anc["feat"],
+            child_anchor_pos_mm=c_anc["pos_mm"],
+            child_anchor_normal=c_anc["normal"],
+            child_anchor_type_logits=c_anc["type_logits"],
+            child_anchor_feat=c_anc["feat"],
+            parent_anchor_idx=torch.tensor([pa_idx], dtype=torch.long, device=dev),
+            child_anchor_idx=torch.tensor([cb_idx], dtype=torch.long, device=dev),
+        )
+        pred_cs = cm.cos_sin[0].cpu().numpy().astype(np.float32)
+        pred_delta = cm.delta_mm[0].cpu().numpy().astype(np.float32)
+        cos_err = float(np.clip(np.dot(pred_cs, gt_cs) / max(float(np.linalg.norm(gt_cs)), 1e-6), -1.0, 1.0))
+        l2_angle_errs.append(float(math.degrees(math.acos(cos_err))))
+        l2_delta_norms.append(float(np.linalg.norm(pred_delta)))
+        l2_delta_errs.append(float(np.linalg.norm(pred_delta - gt_delta)))
+
+        _record(b_l2, _check_pose(pred_cs, pred_delta), float(np.linalg.norm(pred_delta)))
+        # Level 2b: zero delta_mm (isolates delta > 0.1 mm bypassing mating_gap)
+        zero_d = np.zeros(3, dtype=np.float32)
+        _record(b_l2b, _check_pose(pred_cs, zero_d), 0.0)
+        # Level 2c: 90-deg local compliance snap + zero delta_mm (isolates 4.7 deg lever-arm)
+        snap_cs = _snap_cos_sin_90(pred_cs, tol_deg=snap_angle_tol_deg)
+        _record(b_l2c, _check_pose(snap_cs, zero_d), 0.0)
+
+        # Level 3: GT parent & child + Model Top-1 / Top-P port pair & pose
+        proposals = engine._predict_contact_poses_topk(
+            summary_token=out.backbone.summary_token,
+            focus_feat=gt_focus_feat,
+            parent_part=parent_part,
+            parent_anchors=p_anc,
+            child_anchors=c_anc,
+            top_p_pairs=top_p_pairs,
+        )
+        l3_passed = False
+        first_chk = None
+        first_dnorm = 0.0
+        for p_rank, (pw, qw, _app, _pv, dnorm, _pa, _ca) in enumerate(proposals):
+            cand = engine._make_part_state(
+                entry=child_ve,
+                instance_id=len(prior_parts),
+                pos_mm=pw,
+                quat_xyzw=qw,
+                color_role=int(rec["child_color_role"]),
+                color_hex="#e85d19",
+                step_placed=len(prior_parts),
+                grounded=False,
+                subassembly_id="root",
+            )
+            chk = verifier.check_placement(cand, prior_parts)
+            if p_rank == 0:
+                first_chk = chk
+                first_dnorm = dnorm
+            if chk.valid:
+                l3_passed = True
+                _record(b_l3_topp, chk, dnorm)
+                break
+        if first_chk is not None:
+            _record(b_l3_top1, first_chk, first_dnorm)
+            if not l3_passed:
+                _record(b_l3_topp, first_chk, first_dnorm)
+
+        # Level 4: Full autonomous model (zero GT hints, allow_fallback=False)
+        trial_parts = list(prior_parts)
+        engine.action_queue.clear()
+        ir, _ = engine.step_build(
+            parts=trial_parts,
+            step_id=len(prior_parts) + 1,
+            num_loops=num_loops,
+            top_k_candidates=top_k_candidates,
+            top_f_focus=top_f_focus,
+            top_p_pairs=top_p_pairs,
+            force_op="ADD",
+            allow_fallback=False,
+            prefer_model_pose=True,
+        )
+        if ir is not None:
+            b_l4["pass"] += 1
+        else:
+            d4 = engine.last_step_diagnostics
+            if int(d4.get("reject_below_ground", 0)) > int(d4.get("reject_penetration", 0)):
+                b_l4["below_ground"] += 1
+            elif int(d4.get("reject_penetration", 0)) > 0:
+                b_l4["penetration"] += 1
+                if int(d4.get("reject_penetration_delta_gt_0p1mm", 0)) > 0:
+                    b_l4["pen_delta_gt_0p1"] += 1
+            else:
+                b_l4["floating"] += 1
+
+    def _summarize(bucket: dict[str, int]) -> dict[str, Any]:
+        return {
+            "pass_rate": float(bucket["pass"]) / max(float(evaluated), 1.0),
+            **bucket,
+        }
+
+    n_mesh = sum(1 for i in range(len(vocab)) if vocab.get_by_index(i).mesh is not None)
+    return {
+        "steps_evaluated": evaluated,
+        "steps_skipped_missing_vocab": skipped_missing_vocab,
+        "fine_mesh_ratio": float(n_mesh) / max(float(len(vocab)), 1.0),
+        "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
+        "L2_mean_angle_err_deg": float(np.mean(l2_angle_errs)) if l2_angle_errs else 0.0,
+        "L2_mean_pred_delta_norm_mm": float(np.mean(l2_delta_norms)) if l2_delta_norms else 0.0,
+        "L2_mean_delta_err_mm": float(np.mean(l2_delta_errs)) if l2_delta_errs else 0.0,
+        "L1_gt_all": _summarize(b_l1),
+        "L2_gt_ports_model_pose": _summarize(b_l2),
+        "L2b_gt_ports_model_angle_zero_delta": _summarize(b_l2b),
+        "L2c_gt_ports_model_snap90_zero_delta": _summarize(b_l2c),
+        "L3_gt_part_model_pair_top1": _summarize(b_l3_top1),
+        "L3_gt_part_model_pair_topp": _summarize(b_l3_topp),
+        "L4_full_model": _summarize(b_l4),
     }

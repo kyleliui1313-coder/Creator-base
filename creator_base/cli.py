@@ -26,6 +26,7 @@ from creator_base.train.stage1 import (
     Stage1PartBank,
     Stage1SequenceDataset,
     collate_stage1_batch,
+    diagnose_stage1_pose,
     evaluate_stage1_loader,
     evaluate_stage1_rollout,
     fit_stage1,
@@ -370,6 +371,9 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         num_steps=args.steps,
         num_loops=args.num_loops,
         top_k_candidates=args.top_k,
+        top_f_focus=args.top_f,
+        top_p_pairs=args.top_p,
+        max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=False,
         device=args.device,
         export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
@@ -381,11 +385,68 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         num_steps=args.steps,
         num_loops=args.num_loops,
         top_k_candidates=args.top_k,
+        top_f_focus=args.top_f,
+        top_p_pairs=args.top_p,
+        max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=True,
         device=args.device,
         export_dir=Path(args.export_dir) / "assisted" if args.export_dir else None,
     )
     out = {"checkpoint_load": rep, "strict_model_only": strict, "engine_assisted": assisted}
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def cmd_diagnose_stage1_pose(args: argparse.Namespace) -> None:
+    import torch
+
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg)
+    trainer = Stage1MicrostructureTrainer(
+        model, StageTrainConfig(device=args.device, freeze_mesh2token=True)
+    )
+    rep = trainer.load_checkpoint(args.ckpt)
+    data_dir = Path(args.data_dir)
+    bank = Stage1PartBank.load(data_dir / "part_bank.pt")
+    steps = torch.load(data_dir / f"steps_{args.split}.pt", map_location="cpu", weights_only=False)
+    # Restrict vocab to parts actually referenced by the diagnostic slice for fast mesh loading
+    used_pids: list[str] = []
+    seen: set[str] = set()
+    for rec in steps[: args.max_steps]:
+        for v in list(rec["prior_vocab_idx"]) + [int(rec["child_vocab_idx"])]:
+            pid = bank.part_ids[int(v)]
+            if pid not in seen:
+                seen.add(pid)
+                used_pids.append(pid)
+    connector = None
+    if getattr(args, "connector_dir", None):
+        from creator_base.connectors import Pilot
+
+        connector = Pilot(args.connector_dir)
+    vocab = bank.to_dynamic_vocab(
+        model.mesh2token,
+        device=args.device,
+        part_ids=used_pids if used_pids else None,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        connector=connector,
+    )
+    diag = diagnose_stage1_pose(
+        model=model,
+        vocab=vocab,
+        steps=steps,
+        part_bank=bank,
+        max_steps=args.max_steps,
+        num_loops=args.num_loops,
+        top_f_focus=args.top_f,
+        top_k_candidates=args.top_k,
+        top_p_pairs=args.top_p,
+        snap_angle_tol_deg=args.snap_angle_tol_deg,
+        device=args.device,
+    )
+    out = {"checkpoint_load": rep, "split": args.split, **diag}
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out_json, "w", encoding="utf-8") as f:
@@ -584,10 +645,32 @@ def main() -> None:
     p_r1.add_argument("--steps", type=int, default=30)
     p_r1.add_argument("--num-loops", type=int, default=2)
     p_r1.add_argument("--top-k", type=int, default=4)
+    p_r1.add_argument("--top-f", type=int, default=3)
+    p_r1.add_argument("--top-p", type=int, default=4)
+    p_r1.add_argument("--max-consecutive-stalls", type=int, default=3)
     p_r1.add_argument("--max-vocab-parts", type=int, default=None)
     p_r1.add_argument("--device", type=str, default="cuda")
     p_r1.add_argument("--export-dir", type=str, default=None)
     p_r1.add_argument("--out-json", type=str, default=None)
+
+    p_d1 = sub.add_parser(
+        "diagnose-stage1-pose",
+        help="Run 4-level controlled OMR pose-replay diagnostic (L1 GT -> L2 pose -> L3 pair -> L4 full model)",
+    )
+    p_d1.add_argument("--ckpt", type=str, required=True)
+    p_d1.add_argument("--data-dir", type=str, required=True)
+    p_d1.add_argument("--split", type=str, default="train", choices=["train", "val", "test"])
+    p_d1.add_argument("--ldraw-dir", type=str, default=None)
+    p_d1.add_argument("--connector-dir", type=str, default=None)
+    p_d1.add_argument("--config", type=str, default=None)
+    p_d1.add_argument("--max-steps", type=int, default=64)
+    p_d1.add_argument("--num-loops", type=int, default=1)
+    p_d1.add_argument("--top-f", type=int, default=3)
+    p_d1.add_argument("--top-k", type=int, default=4)
+    p_d1.add_argument("--top-p", type=int, default=4)
+    p_d1.add_argument("--snap-angle-tol-deg", type=float, default=10.0)
+    p_d1.add_argument("--device", type=str, default="cpu")
+    p_d1.add_argument("--out-json", type=str, default=None)
 
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
@@ -620,6 +703,8 @@ def main() -> None:
         cmd_train_stage1(args)
     elif args.command == "eval-stage1-rollout":
         cmd_eval_stage1_rollout(args)
+    elif args.command == "diagnose-stage1-pose":
+        cmd_diagnose_stage1_pose(args)
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":
