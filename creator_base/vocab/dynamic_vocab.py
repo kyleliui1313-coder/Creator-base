@@ -51,13 +51,39 @@ class VocabPartEntry:
     children_spec: list[dict] = field(default_factory=list)
     # Unbounded CPU connector records, expressed relative to centroid_mm.
     ports: list[dict] = field(default_factory=list)
+    # Variable-length real ports enriched with Mesh2Token.query_ports semantics (Plan B)
+    port_pos_mm: torch.Tensor | None = None      # [M, 3]
+    port_normal: torch.Tensor | None = None      # [M, 3]
+    port_type_logits: torch.Tensor | None = None # [M, 6]
+    port_feat: torch.Tensor | None = None        # [M, 64]
+
+    def active_anchors(
+        self,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (pos_mm, normal, type_logits, feat), preferring exact real ports when present."""
+        if (
+            self.port_pos_mm is not None
+            and self.port_normal is not None
+            and self.port_type_logits is not None
+            and self.port_feat is not None
+            and self.port_pos_mm.shape[0] > 0
+        ):
+            return self.port_pos_mm, self.port_normal, self.port_type_logits, self.port_feat
+        return (
+            self.anchor_pos_mm,
+            self.anchor_normal,
+            self.anchor_type_logits,
+            self.anchor_feat,
+        )
 
 
 class DynamicPartVocab:
     """Open-vocabulary 3D part cache separating static geometry memory from reasoning.
 
     - Any .glb/.fbx/.stl/.dat mesh is encoded ONCE via Mesh2Token into E_vocab [V_dyn, 448].
-    - During assembly, part embeddings & 16 contact anchors are retrieved in O(1).
+    - When a connector detector (`creator_base.connectors.Pilot`) is bound, variable-length
+      exact 3D ports (`0.0395 mm` P95) are queried through `Mesh2Token.query_ports` over all
+      33 spatial tokens to produce exact `(port_pos_mm, port_normal, port_type_logits, port_feat)`.
     - Supports 3D BPE recursive folding: verified rigid subassemblies are merged,
       encoded in ~2 ms, and temporarily registered into the active session E_vocab
       for 1-step mirrored or arbitrary-angle placement.
@@ -119,12 +145,6 @@ class DynamicPartVocab:
         pts = torch.from_numpy(sampled.points).unsqueeze(0).to(self.device)
         gf = torch.from_numpy(sampled.global_feat).unsqueeze(0).to(self.device)
 
-        was_training = self.encoder.training
-        self.encoder.eval()
-        out = self.encoder(pts, gf)
-        if was_training:
-            self.encoder.train()
-
         # Express collision boxes in the canonical centroid-centered local frame
         c_mm = sampled.centroid_mm.astype(np.float32)
         obb_offset = (sampled.bbox_center_mm - c_mm).astype(np.float32)
@@ -142,10 +162,38 @@ class DynamicPartVocab:
                 (obb_offset.copy(), sampled.bbox_size_mm.astype(np.float32).copy(), np.eye(3, dtype=np.float32))
             ]
 
-        ports = []
+        ports: list[dict] = []
         if self.connector is not None:
-            ports = [dict(p, point=p["point"] - c_mm)
-                     for p in self.connector.ports(mesh.vertices, mesh.faces)]
+            ports = [
+                dict(p, point=np.asarray(p["point"], dtype=np.float32) - c_mm)
+                for p in self.connector.ports(mesh.vertices, mesh.faces)
+            ]
+
+        was_training = self.encoder.training
+        self.encoder.eval()
+        out = self.encoder(pts, gf)
+
+        port_pos_mm = None
+        port_normal = None
+        port_type_logits = None
+        port_feat = None
+        if ports:
+            p_pos_np = np.stack([np.asarray(p["point"], dtype=np.float32) for p in ports], axis=0)
+            p_nrm_np = np.stack([np.asarray(p["normal"], dtype=np.float32) for p in ports], axis=0)
+            p_pos_t = torch.from_numpy(p_pos_np).unsqueeze(0).to(self.device)
+            p_nrm_t = torch.from_numpy(p_nrm_np).unsqueeze(0).to(self.device)
+            pq = self.encoder.query_ports(out, p_pos_t, p_nrm_t)
+            port_pos_mm = pq.anchor_pos_mm[0].detach().cpu()
+            port_normal = pq.anchor_normal[0].detach().cpu()
+            port_type_logits = pq.anchor_type_logits[0].detach().cpu()
+            port_feat = pq.anchor_feat[0].detach().cpu()
+            for idx_p, rec in enumerate(ports):
+                rec["role_logits"] = port_type_logits[idx_p].numpy()
+                rec["port_feat"] = port_feat[idx_p].numpy()
+
+        if was_training:
+            self.encoder.train()
+
         idx = self._id_to_idx.get(part_id, len(self._entries))
         entry = VocabPartEntry(
             part_id=part_id,
@@ -163,6 +211,10 @@ class DynamicPartVocab:
             is_folded=is_folded,
             children_spec=list(children_spec or []),
             ports=ports,
+            port_pos_mm=port_pos_mm,
+            port_normal=port_normal,
+            port_type_logits=port_type_logits,
+            port_feat=port_feat,
         )
 
         if part_id in self._id_to_idx:

@@ -374,11 +374,10 @@ def test_stage0_prior_shift_calibration_and_17_latent_grads() -> None:
     assert m["calibrated_bce"] < m["raw_bce"]
     assert m["calibrated_iou"] > m["raw_iou"]
 
-    # Verify 17-latent Stage 0A auxiliary decoder supervises ALL 17 queries (global + 16 anchors)
-    # while keeping Mesh2Token inference parameter count unchanged (<= 4.3M)
+    # Verify Stage 0A auxiliary decoder supervises all spatial queries while staying <= 4.6M
     cfg = Creator2Config()
     model = Creator2Model(cfg, include_aux_heads=True)
-    assert model.parameter_summary()["mesh2token"] == 4_241_357
+    assert model.parameter_summary()["mesh2token"] == 4_483_924
 
     trainer = Stage0Mesh2TokenTrainer(model.mesh2token, model.stage0_aux, lr=1e-3, device="cpu")
     batch = trainer.make_synthetic_batch(batch_size=2, num_occ_queries=32, seed=3, voxel_resolution=24)

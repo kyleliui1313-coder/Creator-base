@@ -32,6 +32,21 @@ class MultiScaleFourier3D(nn.Module):
 
 
 @dataclass
+class PortQueryOutput:
+    """Per-port queried role & semantic features for arbitrary variable-length M 3D ports.
+
+    Duck-types the anchor fields of `Mesh2TokenOutput` so downstream heads
+    (`predict_compatibility_heatmap`, `predict_contact_heatmap`, `ContactManifoldHead`)
+    operate directly on variable-length high-precision ports (e.g. 0.0395 mm detector output).
+    """
+
+    anchor_pos_mm: torch.Tensor      # [B, M, 3] port coordinates relative to part centroid (mm)
+    anchor_normal: torch.Tensor      # [B, M, 3] unit port outward normals / axes
+    anchor_type_logits: torch.Tensor # [B, M, 6] predicted physical connector role logits
+    anchor_feat: torch.Tensor        # [B, M, 64] queried local port semantic embedding
+
+
+@dataclass
 class Mesh2TokenOutput:
     """Dual output of Mesh2Token for dynamic vocabulary E_vocab and contact manifolds."""
 
@@ -51,15 +66,96 @@ class Mesh2TokenOutput:
         return torch.cat([self.global_latent.unsqueeze(1), self.anchor_latents], dim=1)
 
 
+class SpatialPortQueryHead(nn.Module):
+    """Cross-attends arbitrary variable-length 3D port queries `(pos_mm, normal)` over Mesh2Token's 33 latents.
+
+    Separates exact geometric localization (provided by the 28.5K 6-view depth port detector
+    or exact CAD/LDraw ports) from 3D semantic understanding (provided by Stage 0A's dense
+    33-token spatial field). Pure standard ONNX ops (~0.24M params).
+    """
+
+    def __init__(self, cfg: Mesh2TokenConfig, d_port: int = 128) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.d_port = int(d_port)
+        self.fourier = MultiScaleFourier3D(num_bands=cfg.fourier_num_bands)
+        q_in = 3 + 3 + self.fourier.out_dim
+        self.query_proj = nn.Sequential(
+            nn.Linear(q_in, self.d_port),
+            nn.SiLU(),
+            nn.Linear(self.d_port, self.d_port),
+            RMSNorm(self.d_port),
+        )
+        self.seed_pos_proj = nn.Linear(self.fourier.out_dim, cfg.d_mesh)
+        self.log_precision = nn.Parameter(torch.tensor(4.0))
+        self.cross_attn = TransformerBlock(
+            dim=self.d_port,
+            n_heads=4,
+            d_ff=self.d_port * 2,
+            kv_dim=cfg.d_mesh,
+            dropout=cfg.dropout,
+        )
+        self.out_norm = RMSNorm(self.d_port)
+        self.type_head = nn.Linear(self.d_port, cfg.num_anchor_types)
+        self.feat_head = nn.Linear(self.d_port, cfg.anchor_feat_dim)
+
+    def forward(
+        self,
+        out: Mesh2TokenOutput,
+        port_pos_mm: torch.Tensor,
+        port_normal: torch.Tensor,
+    ) -> PortQueryOutput:
+        B, M, _ = port_pos_mm.shape
+        device = port_pos_mm.device
+        dtype = out.global_latent.dtype
+        pos_mm = port_pos_mm.to(device=device, dtype=dtype)
+        norm_unit = F.normalize(port_normal.to(device=device, dtype=dtype), p=2, dim=-1, eps=1e-6)
+
+        if M == 0:
+            return PortQueryOutput(
+                anchor_pos_mm=pos_mm,
+                anchor_normal=norm_unit,
+                anchor_type_logits=torch.empty(
+                    B, 0, self.cfg.num_anchor_types, device=device, dtype=dtype
+                ),
+                anchor_feat=torch.empty(
+                    B, 0, self.cfg.anchor_feat_dim, device=device, dtype=dtype
+                ),
+            )
+
+        xyz_scaled = pos_mm / float(self.cfg.physical_scale_mm)
+        q_pe = self.fourier(xyz_scaled)
+        q_tok = self.query_proj(torch.cat([xyz_scaled, norm_unit, q_pe], dim=-1))  # [B, M, d_port]
+
+        latents = torch.cat([out.global_latent.unsqueeze(1), out.spatial], dim=1)  # [B, 33, d_mesh]
+        seed_k = self.seed_pos_proj(self.fourier(out.seed_xyz))  # [B, 32, d_mesh]
+        key_pos = torch.cat([torch.zeros_like(seed_k[:, :1]), seed_k], dim=1)  # [B, 33, d_mesh]
+
+        dist2 = (xyz_scaled[:, :, None] - out.seed_xyz[:, None]).square().sum(-1)  # [B, M, 32]
+        local_bias = -self.log_precision.exp() * dist2
+        attn_bias = torch.cat([torch.zeros_like(local_bias[:, :, :1]), local_bias], dim=2)[:, None]
+
+        h = self.out_norm(
+            self.cross_attn(q_tok, context=latents, attn_bias=attn_bias, key_pos=key_pos)
+        )
+        return PortQueryOutput(
+            anchor_pos_mm=pos_mm,
+            anchor_normal=norm_unit,
+            anchor_type_logits=self.type_head(h),
+            anchor_feat=self.feat_head(h),
+        )
+
+
 class Mesh2Token(nn.Module):
-    """Open 3D part encoder (~4.2M, pure standard ONNX ops).
+    """Open 3D part encoder (~4.48M, pure standard ONNX ops).
 
     Inputs:
         points:      [B, 1024, 7]  ([x/50, y/50, z/50, nx, ny, nz, edge_sharpness])
         global_feat: [B, 4]       ([dx/50, dy/50, dz/50, vol_ratio])
 
     Outputs:
-        e_part [B, 448] + 16 local contact anchors {p_m, n_m, type_m, f_m}.
+        e_part [B, 448] + 16 implicit anchors + spatial field supporting arbitrary
+        variable-length 3D port queries via `query_ports(out, port_pos_mm, port_normal)`.
     """
 
     def __init__(self, cfg: Mesh2TokenConfig | None = None) -> None:
@@ -122,7 +218,7 @@ class Mesh2Token(nn.Module):
             RMSNorm(c.d_vocab),
         )
 
-        # Output 2: 16 local contact anchors {p_m, n_m, type_m, f_m}
+        # Output 2: 16 legacy implicit contact anchors {p_m, n_m, type_m, f_m}
         self.anchor_trunk = nn.Sequential(
             nn.Linear(c.d_mesh, c.d_mesh),
             nn.SiLU(),
@@ -131,6 +227,18 @@ class Mesh2Token(nn.Module):
         self.anchor_normal_head = nn.Linear(c.d_mesh, 3)
         self.anchor_type_head = nn.Linear(c.d_mesh, c.num_anchor_types)
         self.anchor_feat_head = nn.Linear(c.d_mesh, c.anchor_feat_dim)
+
+        # Output 3 (Plan B dual-branch): variable-length 3D spatial port query head
+        self.port_query_head = SpatialPortQueryHead(c, d_port=128)
+
+    def query_ports(
+        self,
+        out: Mesh2TokenOutput,
+        port_pos_mm: torch.Tensor,
+        port_normal: torch.Tensor,
+    ) -> PortQueryOutput:
+        """Query per-port role logits and 64D semantic features at exact 3D port coordinates."""
+        return self.port_query_head(out, port_pos_mm, port_normal)
 
     def forward(
         self,
