@@ -169,9 +169,9 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
         encoding="utf-8",
     )
 
-    # 1) Build Stage 0B cache first (reused by Stage 1 prep!)
+    # 1) Build Stage 0B cache first (writes metadata.json with set_ids!)
     s0b_dir = tmp_path / "s0b_cache"
-    prepare_stage0b_dataset(
+    s0b_meta = prepare_stage0b_dataset(
         ldraw_dir=lib,
         omr_dir=omr,
         out_dir=s0b_dir,
@@ -183,6 +183,19 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
         test_fraction=0.25,
         seed=7,
     )
+    assert (s0b_dir / "metadata.json").is_file()
+
+    # Also drop a brand-new OMR set that was NOT in Stage 0B metadata.json
+    (omr / "2099-1.ldr").write_text(
+        "\n".join(
+            [
+                "1 4 0 0 0      1 0 0 0 1 0 0 0 1 3001.dat",
+                "0 STEP",
+                "1 1 20 -24 20  1 0 0 0 1 0 0 0 1 3003.dat",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
     cfg = Creator2Config()
     model = Creator2Model(cfg)
@@ -190,6 +203,8 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
     torch.save({"mesh2token": model.mesh2token.state_dict()}, s0b_ckpt)
 
     # 2) Prepare Stage 1 pre-encoded part bank & chronological OMR step splits
+    #    - Auto-discovers s0b_dir/metadata.json (`set_ids`) with ZERO silent re-splitting
+    #    - Extracts unbounded variable-length ports (>16 on 3001.dat!) via ldraw_dir=lib
     s1_dir = tmp_path / "s1_cache"
     meta = prepare_stage1_dataset(
         omr_dir=omr,
@@ -198,15 +213,25 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
         out_dir=s1_dir,
         encoder=model.mesh2token,
         splits_lock_path=lock_path,
-        stage0b_meta_path=s0b_dir / "stage0b_meta.json",
+        stage0b_meta_path=None,  # auto-discover metadata.json!
+        ldraw_dir=lib,
+        allow_unassigned_sets=False,
         device="cpu",
         max_steps_per_set=32,
         seed=7,
     )
     assert meta["audit_counts"]["skipped_leakage"] == 1
     assert meta["audit_counts"]["skipped_duplicate"] == 1
+    assert meta["audit_counts"]["skipped_unassigned"] == 1  # 2099-1 skipped under strict inheritance
     assert meta["set_overlap_audit"] == {"train_val": 0, "train_test": 0, "val_test": 0}
+    inh = meta["stage0b_inheritance_audit"]
+    assert inh["source_meta_path"].endswith("metadata.json")
+    assert inh["leaked_stage0b_val_or_test_into_train"] == 0
+    # Every Stage 0B split set present in Stage 1 MUST keep its exact Stage 0B split
+    for sp in ("train", "val", "test"):
+        assert set(meta["set_ids"][sp]).issubset(set(s0b_meta["set_ids"][sp]))
     assert meta["num_parts_in_bank"] == 3
+    assert meta["max_ports_per_part"] > 16  # 3001.dat unbounded LDraw ports exceed 16!
     assert meta["step_counts"]["train"] >= 3
 
     # 3) Variable-length padded batching + Stage 1 training with frozen Mesh2Token
@@ -256,10 +281,12 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
     for key in ("val_total", "val_valid_acc"):
         assert key in history[-1] and np.isfinite(history[-1][key])
 
-    # 4) Zero-cheat closed-loop rollout evaluation (strict model-only + assisted + JSONL export)
+    # 4) Zero-cheat closed-loop rollout evaluation WITH restored real meshes & unbounded ports
     bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
-    vocab = bank.to_dynamic_vocab(model.mesh2token, device="cpu")
+    vocab = bank.to_dynamic_vocab(model.mesh2token, device="cpu", ldraw_dir=lib)
     assert len(vocab) == 3
+    assert all(vocab.get_by_index(i).mesh is not None for i in range(len(vocab)))
+    assert vocab.get("3001.dat").active_anchors()[0].shape[0] > 16
 
     strict_m = evaluate_stage1_rollout(
         model=model,
@@ -271,6 +298,8 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
         device="cpu",
     )
     assert strict_m["fallback_rate"] == 0.0
+    assert strict_m["fine_mesh_ratio"] == 1.0
+    assert strict_m["max_ports_per_part"] > 16.0
     assert 0.0 <= strict_m["model_direct_accept_rate"] <= 1.0
 
     exp_dir = tmp_path / "rollouts"
@@ -284,6 +313,113 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
         device="cpu",
         export_dir=exp_dir,
     )
+    assert assisted_m["fine_mesh_ratio"] == 1.0
     assert assisted_m["mean_parts_placed"] >= 2.0
     assert (exp_dir / "rollout_ep00.jsonl").is_file()
     assert (exp_dir / "rollout_ep01.jsonl").is_file()
+
+
+def test_stage1_split_inheritance_refuses_empty_or_missing_metadata(tmp_path: Path) -> None:
+    """P0 regression: never silently fall back to random re-splitting on bad/missing Stage 0B meta."""
+    import pytest
+
+    from creator_base.train.stage1 import _load_stage0b_set_splits
+
+    bad_empty = tmp_path / "bad_meta.json"
+    bad_empty.write_text(json.dumps({"set_ids": {"train": [], "val": [], "test": []}}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        _load_stage0b_set_splits(bad_empty)
+
+    bad_schema = tmp_path / "wrong_schema.json"
+    bad_schema.write_text(json.dumps({"other_key": 123}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        _load_stage0b_set_splits(bad_schema)
+
+
+def test_stage1_hard_negative_physics_verification_and_ignore_mask(tmp_path: Path) -> None:
+    """P1 regression: legal rotations of symmetric 1x1 bricks are NOT mislabeled invalid; -1.0 is masked."""
+    from creator_base.context.multiscale_window import AssemblyPartState
+    from creator_base.geometry.stage0b_anchors import ROLE_TO_ID
+    from creator_base.models.action_heads import ActionHeadsOutput, ContactManifoldOutput
+
+    # 1) Verify assembly_decision_loss cleanly ignores target_valid == -1.0
+    B = 2
+    cm = ContactManifoldOutput(
+        pair_logits=torch.zeros(B, 2, 2, requires_grad=True),
+        cos_sin=torch.tensor([[1.0, 0.0], [1.0, 0.0]], requires_grad=True),
+        delta_mm=torch.zeros(B, 3, requires_grad=True),
+        p_valid_logit=torch.tensor([5.0, -5.0], requires_grad=True),
+        p_valid=torch.tensor([0.99, 0.01]),
+    )
+    act = ActionHeadsOutput(
+        focus_logits=torch.zeros(B, 72, requires_grad=True),
+        op_logits=torch.zeros(B, 5, requires_grad=True),
+        vocab_query=torch.zeros(B, 448),
+        vocab_logits=torch.zeros(B, 2, requires_grad=True),
+        color_logits=torch.zeros(B, 8, requires_grad=True),
+        contact=cm,
+        mtp=None,
+        critic_scores=torch.full((B, 3), 0.5),
+    )
+    bd = assembly_decision_loss(
+        actions=act,
+        target_focus_idx=torch.tensor([64, 65]),
+        target_op=torch.tensor([0, 0]),
+        target_vocab_idx=torch.tensor([0, 1]),
+        target_pair_flat_idx=torch.tensor([0, 1]),
+        target_valid=torch.tensor([-1.0, -1.0]),
+    )
+    assert "p_valid_bce" not in bd.terms
+    assert float(bd.total.item()) == 0.0
+
+    # 2) Verify symmetric 1x1 brick rotated by 45 deg on top of a stud is NOT falsely flagged invalid
+    bank = Stage1PartBank(
+        part_ids=["3005.dat"],
+        e_vocab=torch.zeros(1, 448),
+        entries=[
+            {
+                "part_id": "3005.dat",
+                "port_pos_mm": torch.tensor([[0.0, 4.8, 0.0], [0.0, -4.8, 0.0]], dtype=torch.float32),
+                "port_normal": torch.tensor([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]], dtype=torch.float32),
+                "port_type_logits": torch.zeros(2, 6),
+                "port_feat": torch.zeros(2, 64),
+                "port_roles": np.array([ROLE_TO_ID["stud"], ROLE_TO_ID["tube_hole"]], dtype=np.int64),
+                "centroid_mm": np.zeros(3, dtype=np.float32),
+                "bbox_size_mm": np.array([7.8, 9.6, 7.8], dtype=np.float32),
+                "obb_center_offset_mm": np.zeros(3, dtype=np.float32),
+            }
+        ],
+    )
+    bank.save(tmp_path / "part_bank.pt")
+    torch.save([], tmp_path / "steps_train.pt")
+    ds = Stage1SequenceDataset(tmp_path, split="train", hard_neg_prob=1.0)
+
+    parent_state = AssemblyPartState(
+        instance_id=0,
+        part_id="3005.dat",
+        vocab_index=0,
+        pos_mm=np.array([0.0, 4.8, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        bbox_size_mm=np.array([7.8, 9.6, 7.8], dtype=np.float32),
+        color_role=0,
+        step_placed=0,
+        obb_center_offset_mm=np.zeros(3, dtype=np.float32),
+        collision_boxes_local=[
+            (np.zeros(3, dtype=np.float32), np.array([7.8, 9.6, 7.8], dtype=np.float32), np.eye(3, dtype=np.float32))
+        ],
+    )
+    base_cs = np.array([1.0, 0.0], dtype=np.float32)
+    base_delta = np.zeros(3, dtype=np.float32)
+    base_state = ds._make_candidate_state(parent_state, 0, 0, 0, 1, base_cs, base_delta, 1)
+    base_chk = ds._verifier.check_placement(base_state, [parent_state])
+    assert base_chk.valid
+
+    # Legal 45-deg swivel on open single stud -> MUST NOT be marked invalid!
+    rot45 = np.array([np.cos(np.pi / 4.0), np.sin(np.pi / 4.0)], dtype=np.float32)
+    assert ds._verify_candidate_invalid(parent_state, [parent_state], 0, 0, 0, 1, rot45, base_delta, base_chk) is False
+    # Incompatible stud-to-stud -> MUST be marked invalid!
+    assert ds._verify_candidate_invalid(parent_state, [parent_state], 0, 0, 0, 0, base_cs, base_delta, base_chk) is True
+    # Penetrating -2.0 mm shift into parent body -> MUST be marked invalid!
+    pen_delta = np.array([0.0, 0.0, -2.0], dtype=np.float32)
+    assert ds._verify_candidate_invalid(parent_state, [parent_state], 0, 0, 0, 1, base_cs, pen_delta, base_chk) is True
+

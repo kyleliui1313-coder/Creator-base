@@ -249,6 +249,11 @@ def cmd_eval_epart(args: argparse.Namespace) -> None:
 def cmd_prep_stage1(args: argparse.Namespace) -> None:
     cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
     model = Creator2Model(cfg)
+    connector = None
+    if getattr(args, "connector_dir", None):
+        from creator_base.connectors import Pilot
+
+        connector = Pilot(args.connector_dir)
     meta = prepare_stage1_dataset(
         omr_dir=args.omr_dir,
         parts_cache_path=args.parts_cache,
@@ -257,6 +262,9 @@ def cmd_prep_stage1(args: argparse.Namespace) -> None:
         encoder=model.mesh2token,
         splits_lock_path=args.splits_lock,
         stage0b_meta_path=args.stage0b_meta,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        connector=connector,
+        allow_unassigned_sets=bool(getattr(args, "allow_unassigned_sets", False)),
         device=args.device,
         max_sets=args.max_sets,
         max_steps_per_set=args.max_steps_per_set,
@@ -342,7 +350,18 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
     rep = trainer.load_checkpoint(args.ckpt)
     bank = Stage1PartBank.load(args.part_bank)
     part_ids = bank.part_ids[: args.max_vocab_parts] if args.max_vocab_parts else None
-    vocab = bank.to_dynamic_vocab(model.mesh2token, device=args.device, part_ids=part_ids)
+    connector = None
+    if getattr(args, "connector_dir", None):
+        from creator_base.connectors import Pilot
+
+        connector = Pilot(args.connector_dir)
+    vocab = bank.to_dynamic_vocab(
+        model.mesh2token,
+        device=args.device,
+        part_ids=part_ids,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        connector=connector,
+    )
 
     strict = evaluate_stage1_rollout(
         model=model,
@@ -511,6 +530,13 @@ def main() -> None:
     p_ps1.add_argument("--config", type=str, default=None)
     p_ps1.add_argument("--splits-lock", type=str, default=None)
     p_ps1.add_argument("--stage0b-meta", type=str, default=None)
+    p_ps1.add_argument("--ldraw-dir", type=str, default=None)
+    p_ps1.add_argument("--connector-dir", type=str, default=None)
+    p_ps1.add_argument(
+        "--allow-unassigned-sets",
+        action="store_true",
+        help="Also include OMR sets not listed in Stage 0B metadata.json (default: strict inheritance only)",
+    )
     p_ps1.add_argument("--device", type=str, default="cuda")
     p_ps1.add_argument("--max-sets", type=int, default=None)
     p_ps1.add_argument("--max-steps-per-set", type=int, default=128)
@@ -551,6 +577,8 @@ def main() -> None:
     )
     p_r1.add_argument("--ckpt", type=str, required=True)
     p_r1.add_argument("--part-bank", type=str, required=True)
+    p_r1.add_argument("--ldraw-dir", type=str, default=None)
+    p_r1.add_argument("--connector-dir", type=str, default=None)
     p_r1.add_argument("--config", type=str, default=None)
     p_r1.add_argument("--episodes", type=int, default=5)
     p_r1.add_argument("--steps", type=int, default=30)

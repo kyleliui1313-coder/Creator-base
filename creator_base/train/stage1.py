@@ -40,6 +40,13 @@ from creator_base.geometry.kinematics import (
     rotmat_to_quat_np,
     world_pose_to_contact_manifold,
 )
+from creator_base.geometry.mesh_io import (
+    TriangleMesh,
+    _resolve_ldraw_subfile,
+    load_mesh,
+    sample_part_surface,
+)
+from creator_base.geometry.stage0b_anchors import ROLE_TO_ID, extract_ldraw_part_anchors
 from creator_base.geometry.stage0b_contacts import (
     COMPATIBLE_ROLE_PAIRS,
     INCOMPATIBLE_ROLE_PAIRS,
@@ -66,6 +73,41 @@ from creator_base.train.stages import (
 )
 from creator_base.verifier.physics_verifier import PhysicsVerifier
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab, VocabPartEntry
+
+
+def _resolve_part_dat_path(part_id: str, ldraw_root: Path) -> Path | None:
+    """Resolve an LDraw part_id (e.g. '3001.dat' or '3001') inside an LDraw library directory."""
+    name = part_id if part_id.lower().endswith(".dat") else f"{part_id}.dat"
+    direct = ldraw_root / "parts" / name
+    if direct.is_file():
+        return direct
+    alt = ldraw_root / name
+    if alt.is_file():
+        return alt
+    return _resolve_ldraw_subfile(name, ldraw_root / "parts", [ldraw_root])
+
+
+def _connector_role_to_anchor_role(pilot_role: int) -> int:
+    """Map Pilot binary connector role (1=male/stud, 2=female/socket) to ANCHOR_ROLES id."""
+    if int(pilot_role) == 1:
+        return ROLE_TO_ID["stud"]
+    if int(pilot_role) == 2:
+        return ROLE_TO_ID["tube_hole"]
+    return ROLE_TO_ID["flat_face"]
+
+
+def _mesh_local_boxes(mesh: TriangleMesh, c_mm: np.ndarray, obb_off: np.ndarray, bbox: np.ndarray):
+    """Build canonical centroid-centered local collision boxes from a real TriangleMesh."""
+    if mesh.collision_boxes is not None:
+        return [
+            (
+                (np.asarray(bc, dtype=np.float32) - c_mm).astype(np.float32),
+                np.asarray(bsz, dtype=np.float32).copy(),
+                np.asarray(brot, dtype=np.float32).copy(),
+            )
+            for bc, bsz, brot in mesh.collision_boxes
+        ]
+    return [(obb_off.copy(), bbox.copy(), np.eye(3, dtype=np.float32))]
 
 
 @dataclass
@@ -112,53 +154,161 @@ class Stage1PartBank:
             entries=list(raw["entries"]),
         )
 
+    @torch.no_grad()
     def to_dynamic_vocab(
         self,
         encoder: Mesh2Token,
         device: str | torch.device = "cpu",
         part_ids: Sequence[str] | None = None,
+        *,
+        ldraw_dir: str | Path | None = None,
+        connector: Any | None = None,
     ) -> DynamicPartVocab:
-        """Materialize a DynamicPartVocab directly from pre-encoded Stage 1 part bank entries."""
-        vocab = DynamicPartVocab(encoder=encoder, device=device)
+        """Materialize a DynamicPartVocab from the Stage 1 part bank.
+
+        When `ldraw_dir` is provided, restores real `TriangleMesh` geometry and unbounded real
+        ports (via `connector` / `Pilot` if supplied, otherwise unbounded LDraw anchors) so
+        closed-loop rollout runs full fine-grained mesh + connector physics verification.
+        """
+        dev = torch.device(device)
+        vocab = DynamicPartVocab(encoder=encoder, device=dev, connector=connector)
+        ldraw_root = Path(ldraw_dir) if ldraw_dir is not None else None
         chosen_ids = list(part_ids) if part_ids is not None else self.part_ids
-        for pid in chosen_ids:
-            key = pid.lower()
-            if key not in self.part_to_idx:
-                continue
-            src_idx = self.part_to_idx[key]
-            rec = self.entries[src_idx]
-            idx = len(vocab._entries)
-            bbox = np.asarray(rec["bbox_size_mm"], dtype=np.float32)
-            c_mm = np.asarray(rec["centroid_mm"], dtype=np.float32)
-            obb_off = np.asarray(
-                rec.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)), dtype=np.float32
-            )
-            p_pos = rec["port_pos_mm"].float().cpu()
-            p_nrm = rec["port_normal"].float().cpu()
-            p_tl = rec["port_type_logits"].float().cpu()
-            p_ft = rec["port_feat"].float().cpu()
-            entry = VocabPartEntry(
-                part_id=key,
-                vocab_index=idx,
-                e_part=self.e_vocab[src_idx].float().cpu(),
-                anchor_pos_mm=p_pos,
-                anchor_normal=p_nrm,
-                anchor_type_logits=p_tl,
-                anchor_feat=p_ft,
-                bbox_size_mm=bbox,
-                centroid_mm=c_mm,
-                obb_center_offset_mm=obb_off,
-                collision_boxes_local=[(obb_off.copy(), bbox.copy(), np.eye(3, dtype=np.float32))],
-                mesh=None,
-                is_folded=False,
-                ports=[],
-                port_pos_mm=p_pos,
-                port_normal=p_nrm,
-                port_type_logits=p_tl,
-                port_feat=p_ft,
-            )
-            vocab._entries.append(entry)
-            vocab._id_to_idx[key] = idx
+
+        was_training = encoder.training
+        encoder = encoder.to(dev).eval()
+        try:
+            for pid in chosen_ids:
+                key = pid.lower()
+                if key not in self.part_to_idx:
+                    continue
+                src_idx = self.part_to_idx[key]
+                rec = self.entries[src_idx]
+                idx = len(vocab._entries)
+                bbox = np.asarray(rec["bbox_size_mm"], dtype=np.float32)
+                c_mm = np.asarray(rec["centroid_mm"], dtype=np.float32)
+                obb_off = np.asarray(
+                    rec.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)),
+                    dtype=np.float32,
+                )
+                p_pos = rec["port_pos_mm"].float().cpu()
+                p_nrm = rec["port_normal"].float().cpu()
+                p_tl = rec["port_type_logits"].float().cpu()
+                p_ft = rec["port_feat"].float().cpu()
+                e_part = self.e_vocab[src_idx].float().cpu()
+
+                mesh: TriangleMesh | None = None
+                local_boxes = [(obb_off.copy(), bbox.copy(), np.eye(3, dtype=np.float32))]
+                ports: list[dict[str, Any]] = []
+
+                if ldraw_root is not None:
+                    dat_path = _resolve_part_dat_path(key, ldraw_root)
+                    if dat_path is not None:
+                        try:
+                            mesh = load_mesh(
+                                dat_path,
+                                ldraw_search_dirs=[ldraw_root],
+                                strict=(connector is not None),
+                            )
+                            sampled = sample_part_surface(
+                                mesh,
+                                num_points=encoder.cfg.num_surface_points,
+                                uniform_ratio=encoder.cfg.uniform_ratio,
+                                physical_scale_mm=encoder.cfg.physical_scale_mm,
+                                seed=42,
+                            )
+                            c_mm = sampled.centroid_mm.astype(np.float32)
+                            bbox = sampled.bbox_size_mm.astype(np.float32)
+                            obb_off = (sampled.bbox_center_mm - c_mm).astype(np.float32)
+                            local_boxes = _mesh_local_boxes(mesh, c_mm, obb_off, bbox)
+
+                            pts_t = torch.from_numpy(sampled.points).unsqueeze(0).to(dev)
+                            gf_t = torch.from_numpy(sampled.global_feat).unsqueeze(0).to(dev)
+
+                            if connector is not None:
+                                det_ports = [
+                                    dict(p, point=np.asarray(p["point"], dtype=np.float32) - c_mm)
+                                    for p in connector.ports(mesh.vertices, mesh.faces)
+                                ]
+                                if det_ports:
+                                    out = encoder(pts_t, gf_t)
+                                    e_part = out.e_part[0].detach().float().cpu()
+                                    pp_np = np.stack(
+                                        [np.asarray(p["point"], dtype=np.float32) for p in det_ports],
+                                        axis=0,
+                                    )
+                                    pn_np = np.stack(
+                                        [np.asarray(p["normal"], dtype=np.float32) for p in det_ports],
+                                        axis=0,
+                                    )
+                                    pq = encoder.query_ports(
+                                        out,
+                                        torch.from_numpy(pp_np).unsqueeze(0).to(dev),
+                                        torch.from_numpy(pn_np).unsqueeze(0).to(dev),
+                                    )
+                                    p_pos = pq.anchor_pos_mm[0].detach().float().cpu()
+                                    p_nrm = pq.anchor_normal[0].detach().float().cpu()
+                                    p_tl = pq.anchor_type_logits[0].detach().float().cpu()
+                                    p_ft = pq.anchor_feat[0].detach().float().cpu()
+                                    for ip, drec in enumerate(det_ports):
+                                        drec["role_logits"] = p_tl[ip].numpy()
+                                        drec["port_feat"] = p_ft[ip].numpy()
+                                    ports = det_ports
+                            elif rec.get("ports_source", "parts_cache") == "parts_cache":
+                                # Upgrade 16-slot parts_cache entries to full unbounded LDraw ports
+                                full_anc = extract_ldraw_part_anchors(
+                                    dat_path,
+                                    ldraw_search_dirs=[ldraw_root],
+                                    mesh=mesh,
+                                    num_anchors=None,
+                                )
+                                v_idx = np.flatnonzero(full_anc.valid_mask)
+                                if len(v_idx) > 0:
+                                    out = encoder(pts_t, gf_t)
+                                    e_part = out.e_part[0].detach().float().cpu()
+                                    pp_t = (
+                                        torch.from_numpy(full_anc.pos_mm[v_idx].astype(np.float32))
+                                        .unsqueeze(0)
+                                        .to(dev)
+                                    )
+                                    pn_t = (
+                                        torch.from_numpy(full_anc.normal[v_idx].astype(np.float32))
+                                        .unsqueeze(0)
+                                        .to(dev)
+                                    )
+                                    pq = encoder.query_ports(out, pp_t, pn_t)
+                                    p_pos = pq.anchor_pos_mm[0].detach().float().cpu()
+                                    p_nrm = pq.anchor_normal[0].detach().float().cpu()
+                                    p_tl = pq.anchor_type_logits[0].detach().float().cpu()
+                                    p_ft = pq.anchor_feat[0].detach().float().cpu()
+                        except (ValueError, OSError):
+                            mesh = None
+
+                entry = VocabPartEntry(
+                    part_id=key,
+                    vocab_index=idx,
+                    e_part=e_part,
+                    anchor_pos_mm=p_pos,
+                    anchor_normal=p_nrm,
+                    anchor_type_logits=p_tl,
+                    anchor_feat=p_ft,
+                    bbox_size_mm=bbox,
+                    centroid_mm=c_mm,
+                    obb_center_offset_mm=obb_off,
+                    collision_boxes_local=local_boxes,
+                    mesh=mesh,
+                    is_folded=False,
+                    ports=ports,
+                    port_pos_mm=p_pos,
+                    port_normal=p_nrm,
+                    port_type_logits=p_tl,
+                    port_feat=p_ft,
+                )
+                vocab._entries.append(entry)
+                vocab._id_to_idx[key] = idx
+        finally:
+            if was_training:
+                encoder.train()
         vocab._e_vocab_cache = None
         return vocab
 
@@ -169,12 +319,21 @@ def build_stage1_part_bank(
     encoder: Mesh2Token,
     device: str = "cpu",
     batch_size: int = 32,
+    *,
+    ldraw_dir: str | Path | None = None,
+    connector: Any | None = None,
 ) -> Stage1PartBank:
-    """Pre-encode all parts in Stage 0B `parts_cache.pt` once via frozen Mesh2Token + query_ports."""
+    """Pre-encode all parts in Stage 0B `parts_cache.pt` once via frozen Mesh2Token + query_ports.
+
+    When `ldraw_dir` is provided, extracts unbounded variable-length real ports (using `connector`
+    if supplied, otherwise `extract_ldraw_part_anchors(..., num_anchors=None)`) instead of the
+    16-slot summary stored in `parts_cache.pt`.
+    """
     parts_cache: dict[str, dict[str, Any]] = torch.load(
         parts_cache_path, map_location="cpu", weights_only=False
     )
     dev = torch.device(device)
+    ldraw_root = Path(ldraw_dir) if ldraw_dir is not None else None
     was_training = encoder.training
     encoder = encoder.to(dev).eval()
 
@@ -186,44 +345,142 @@ def build_stage1_part_bank(
         for start in range(0, len(part_ids), max(1, int(batch_size))):
             chunk_ids = part_ids[start : start + max(1, int(batch_size))]
             pts = torch.from_numpy(
-                np.stack([np.asarray(parts_cache[pid]["points_v1"], dtype=np.float32) for pid in chunk_ids])
+                np.stack(
+                    [np.asarray(parts_cache[pid]["points_v1"], dtype=np.float32) for pid in chunk_ids]
+                )
             ).to(dev)
             gf = torch.from_numpy(
-                np.stack([np.asarray(parts_cache[pid]["global_feat"], dtype=np.float32) for pid in chunk_ids])
+                np.stack(
+                    [np.asarray(parts_cache[pid]["global_feat"], dtype=np.float32) for pid in chunk_ids]
+                )
             ).to(dev)
-            a_pos = torch.from_numpy(
-                np.stack([np.asarray(parts_cache[pid]["anchor_pos_mm"], dtype=np.float32) for pid in chunk_ids])
-            ).to(dev)
-            a_nrm = torch.from_numpy(
-                np.stack([np.asarray(parts_cache[pid]["anchor_normal"], dtype=np.float32) for pid in chunk_ids])
-            ).to(dev)
-
             out = encoder(pts, gf)
-            pq = encoder.query_ports(out, a_pos, a_nrm)
+
+            # Fast batched query for parts_cache fallback ports
+            a_pos_cached = torch.from_numpy(
+                np.stack(
+                    [np.asarray(parts_cache[pid]["anchor_pos_mm"], dtype=np.float32) for pid in chunk_ids]
+                )
+            ).to(dev)
+            a_nrm_cached = torch.from_numpy(
+                np.stack(
+                    [np.asarray(parts_cache[pid]["anchor_normal"], dtype=np.float32) for pid in chunk_ids]
+                )
+            ).to(dev)
+            pq_cached = encoder.query_ports(out, a_pos_cached, a_nrm_cached)
 
             for bi, pid in enumerate(chunk_ids):
                 raw = parts_cache[pid]
-                valid = np.asarray(raw["anchor_valid"], dtype=bool)
-                valid_idx = np.flatnonzero(valid)
-                if len(valid_idx) == 0:
-                    valid_idx = np.array([0], dtype=np.int64)
-                vi_t = torch.from_numpy(valid_idx).long().to(dev)
+                c_mm = np.asarray(raw["centroid_mm"], dtype=np.float32).copy()
+                bbox = np.asarray(raw["bbox_size_mm"], dtype=np.float32).copy()
+                obb_off = np.asarray(
+                    raw.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)),
+                    dtype=np.float32,
+                ).copy()
+                ports_source = "parts_cache"
+                port_pos_t: torch.Tensor | None = None
+                port_nrm_t: torch.Tensor | None = None
+                port_tl_t: torch.Tensor | None = None
+                port_ft_t: torch.Tensor | None = None
+                port_roles_np: np.ndarray | None = None
+
+                if ldraw_root is not None:
+                    dat_path = _resolve_part_dat_path(pid, ldraw_root)
+                    if dat_path is not None:
+                        try:
+                            mesh = load_mesh(
+                                dat_path,
+                                ldraw_search_dirs=[ldraw_root],
+                                strict=(connector is not None),
+                            )
+                            single_out = type(out)(
+                                e_part=out.e_part[bi : bi + 1],
+                                anchor_pos_mm=out.anchor_pos_mm[bi : bi + 1],
+                                anchor_normal=out.anchor_normal[bi : bi + 1],
+                                anchor_type_logits=out.anchor_type_logits[bi : bi + 1],
+                                anchor_feat=out.anchor_feat[bi : bi + 1],
+                                global_latent=out.global_latent[bi : bi + 1],
+                                spatial=out.spatial[bi : bi + 1],
+                                seed_xyz=out.seed_xyz[bi : bi + 1],
+                                anchor_latents=out.anchor_latents[bi : bi + 1],
+                            )
+                            if connector is not None:
+                                det = connector.ports(mesh.vertices, mesh.faces)
+                                if det:
+                                    pp_np = np.stack(
+                                        [np.asarray(p["point"], dtype=np.float32) - c_mm for p in det],
+                                        axis=0,
+                                    )
+                                    pn_np = np.stack(
+                                        [np.asarray(p["normal"], dtype=np.float32) for p in det],
+                                        axis=0,
+                                    )
+                                    pq_u = encoder.query_ports(
+                                        single_out,
+                                        torch.from_numpy(pp_np).unsqueeze(0).to(dev),
+                                        torch.from_numpy(pn_np).unsqueeze(0).to(dev),
+                                    )
+                                    port_pos_t = pq_u.anchor_pos_mm[0].detach().float().cpu()
+                                    port_nrm_t = pq_u.anchor_normal[0].detach().float().cpu()
+                                    port_tl_t = pq_u.anchor_type_logits[0].detach().float().cpu()
+                                    port_ft_t = pq_u.anchor_feat[0].detach().float().cpu()
+                                    port_roles_np = np.array(
+                                        [_connector_role_to_anchor_role(p["role"]) for p in det],
+                                        dtype=np.int64,
+                                    )
+                                    ports_source = "connector_pilot"
+                            else:
+                                full_anc = extract_ldraw_part_anchors(
+                                    dat_path,
+                                    ldraw_search_dirs=[ldraw_root],
+                                    mesh=mesh,
+                                    num_anchors=None,
+                                )
+                                v_idx = np.flatnonzero(full_anc.valid_mask)
+                                if len(v_idx) > 0:
+                                    # Re-align to parts_cache centroid_mm for exact coordinate continuity
+                                    delta_c = (full_anc.centroid_mm - c_mm).astype(np.float32)
+                                    pp_np = (full_anc.pos_mm[v_idx] + delta_c).astype(np.float32)
+                                    pn_np = full_anc.normal[v_idx].astype(np.float32)
+                                    pq_u = encoder.query_ports(
+                                        single_out,
+                                        torch.from_numpy(pp_np).unsqueeze(0).to(dev),
+                                        torch.from_numpy(pn_np).unsqueeze(0).to(dev),
+                                    )
+                                    port_pos_t = pq_u.anchor_pos_mm[0].detach().float().cpu()
+                                    port_nrm_t = pq_u.anchor_normal[0].detach().float().cpu()
+                                    port_tl_t = pq_u.anchor_type_logits[0].detach().float().cpu()
+                                    port_ft_t = pq_u.anchor_feat[0].detach().float().cpu()
+                                    port_roles_np = full_anc.role_ids[v_idx].astype(np.int64).copy()
+                                    ports_source = "ldraw_unbounded"
+                        except (ValueError, OSError):
+                            pass
+
+                if port_pos_t is None:
+                    valid = np.asarray(raw["anchor_valid"], dtype=bool)
+                    valid_idx = np.flatnonzero(valid)
+                    if len(valid_idx) == 0:
+                        valid_idx = np.array([0], dtype=np.int64)
+                    vi_t = torch.from_numpy(valid_idx).long().to(dev)
+                    port_pos_t = pq_cached.anchor_pos_mm[bi, vi_t].detach().float().cpu()
+                    port_nrm_t = pq_cached.anchor_normal[bi, vi_t].detach().float().cpu()
+                    port_tl_t = pq_cached.anchor_type_logits[bi, vi_t].detach().float().cpu()
+                    port_ft_t = pq_cached.anchor_feat[bi, vi_t].detach().float().cpu()
+                    port_roles_np = np.asarray(raw["anchor_type"], dtype=np.int64)[valid_idx].copy()
 
                 e_parts.append(out.e_part[bi].detach().float().cpu())
                 entries.append(
                     {
                         "part_id": pid,
-                        "port_pos_mm": pq.anchor_pos_mm[bi, vi_t].detach().float().cpu(),
-                        "port_normal": pq.anchor_normal[bi, vi_t].detach().float().cpu(),
-                        "port_type_logits": pq.anchor_type_logits[bi, vi_t].detach().float().cpu(),
-                        "port_feat": pq.anchor_feat[bi, vi_t].detach().float().cpu(),
-                        "port_roles": np.asarray(raw["anchor_type"], dtype=np.int64)[valid_idx].copy(),
-                        "centroid_mm": np.asarray(raw["centroid_mm"], dtype=np.float32).copy(),
-                        "bbox_size_mm": np.asarray(raw["bbox_size_mm"], dtype=np.float32).copy(),
-                        "obb_center_offset_mm": np.asarray(
-                            raw.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)),
-                            dtype=np.float32,
-                        ).copy(),
+                        "port_pos_mm": port_pos_t,
+                        "port_normal": port_nrm_t,
+                        "port_type_logits": port_tl_t,
+                        "port_feat": port_ft_t,
+                        "port_roles": port_roles_np,
+                        "centroid_mm": c_mm,
+                        "bbox_size_mm": bbox,
+                        "obb_center_offset_mm": obb_off,
+                        "ports_source": ports_source,
                     }
                 )
     finally:
@@ -445,6 +702,45 @@ def _extract_assembly_stage1_steps(
     return records, content_hash
 
 
+def _load_stage0b_set_splits(meta_path: Path) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Load Stage 0B train/val/test set splits from `metadata.json` (`set_ids`) or `stage0b_meta.json` (`set_splits`)."""
+    with open(meta_path, "r", encoding="utf-8") as f:
+        s0b_meta = json.load(f)
+    if not isinstance(s0b_meta, dict):
+        raise ValueError(f"Stage 0B metadata must be a JSON object: {meta_path}")
+    raw_splits = s0b_meta.get("set_ids")
+    if not isinstance(raw_splits, dict):
+        raw_splits = s0b_meta.get("set_splits")
+    if not isinstance(raw_splits, dict):
+        raise ValueError(
+            f"Stage 0B metadata {meta_path} missing 'set_ids' / 'set_splits' dictionary; "
+            "refusing to silently re-split datasets."
+        )
+
+    predefined: dict[str, str] = {}
+    by_split: dict[str, set[str]] = {"train": set(), "val": set(), "test": set()}
+    for split_name in ("train", "val", "test"):
+        entries = raw_splits.get(split_name, [])
+        if not isinstance(entries, list):
+            continue
+        for sid in entries:
+            key = ZeroLeakageFilter.set_key(str(sid))
+            if key in predefined and predefined[key] != split_name:
+                raise ValueError(
+                    f"Stage 0B metadata {meta_path} assigns set '{key}' to multiple splits "
+                    f"({predefined[key]} vs {split_name})."
+                )
+            predefined[key] = split_name
+            by_split[split_name].add(key)
+
+    if not predefined:
+        raise ValueError(
+            f"Stage 0B metadata {meta_path} contained 0 train/val/test sets; "
+            "refusing to silently fall back to random re-splitting."
+        )
+    return predefined, by_split
+
+
 def prepare_stage1_dataset(
     omr_dir: str | Path,
     parts_cache_path: str | Path,
@@ -454,6 +750,9 @@ def prepare_stage1_dataset(
     encoder: Mesh2Token | None = None,
     splits_lock_path: str | Path | None = None,
     stage0b_meta_path: str | Path | None = None,
+    ldraw_dir: str | Path | None = None,
+    connector: Any | None = None,
+    allow_unassigned_sets: bool = False,
     device: str = "cpu",
     max_sets: int | None = None,
     max_steps_per_set: int = 128,
@@ -462,7 +761,11 @@ def prepare_stage1_dataset(
     test_fraction: float = 0.15,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Build leak-free Stage 1 pre-encoded part bank & chronological OMR assembly step caches."""
+    """Build leak-free Stage 1 pre-encoded part bank & chronological OMR assembly step caches.
+
+    Strictly inherits Stage 0B's `metadata.json` (`set_ids`) or `stage0b_meta.json` (`set_splits`)
+    whenever present so Stage 0B blind val/test sets NEVER leak into Stage 1 training.
+    """
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
@@ -476,27 +779,36 @@ def prepare_stage1_dataset(
             sd = {k[len("mesh2token.") :]: v for k, v in sd.items() if k.startswith("mesh2token.")}
         encoder.load_state_dict(sd, strict=False)
 
-    part_bank = build_stage1_part_bank(parts_cache_path, encoder, device=device)
+    part_bank = build_stage1_part_bank(
+        parts_cache_path,
+        encoder,
+        device=device,
+        ldraw_dir=ldraw_dir,
+        connector=connector,
+    )
     part_bank.save(out_root / "part_bank.pt")
 
-    # 2) Zero-leakage filter & optional reuse of Stage 0B exact set splits
+    # 2) Zero-leakage filter & strict Stage 0B split inheritance (auto-detect metadata.json / stage0b_meta.json)
     zl_filter = (
         ZeroLeakageFilter.from_lock_file(splits_lock_path) if splits_lock_path is not None else None
     )
-    meta_candidate = (
-        Path(stage0b_meta_path)
-        if stage0b_meta_path is not None
-        else Path(parts_cache_path).parent / "stage0b_meta.json"
-    )
+    meta_resolved: Path | None = None
+    if stage0b_meta_path is not None:
+        meta_resolved = Path(stage0b_meta_path)
+        if not meta_resolved.is_file():
+            raise FileNotFoundError(f"Explicitly provided stage0b_meta_path not found: {meta_resolved}")
+    else:
+        cache_dir = Path(parts_cache_path).parent
+        for cand_name in ("metadata.json", "stage0b_meta.json"):
+            cand = cache_dir / cand_name
+            if cand.is_file():
+                meta_resolved = cand
+                break
+
     predefined_set_split: dict[str, str] = {}
-    if meta_candidate.is_file():
-        with open(meta_candidate, "r", encoding="utf-8") as f:
-            s0b_meta = json.load(f)
-        set_splits_dict = s0b_meta.get("set_splits", {})
-        if isinstance(set_splits_dict, dict):
-            for split_name in ("train", "val", "test"):
-                for sid in set_splits_dict.get(split_name, []):
-                    predefined_set_split[ZeroLeakageFilter.set_key(str(sid))] = split_name
+    s0b_by_split: dict[str, set[str]] = {"train": set(), "val": set(), "test": set()}
+    if meta_resolved is not None:
+        predefined_set_split, s0b_by_split = _load_stage0b_set_splits(meta_resolved)
 
     omr_root = Path(omr_dir)
     omr_files = sorted(
@@ -536,36 +848,46 @@ def prepare_stage1_dataset(
             seen_hashes.add(chash)
         set_to_records[sid] = recs
 
-    # 3) Partition sets strictly disjointly (reusing Stage 0B set splits whenever present)
+    # 3) Partition sets strictly disjointly (pinning Stage 0B train/val/test assignments)
     rng = np.random.default_rng(seed)
     split_sets: dict[str, list[str]] = {"train": [], "val": [], "test": []}
+    inherited_counts: dict[str, int] = {"train": 0, "val": 0, "test": 0}
     unassigned: list[str] = []
     for sid in sorted(set_to_records.keys()):
         if sid in predefined_set_split:
-            split_sets[predefined_set_split[sid]].append(sid)
+            sp = predefined_set_split[sid]
+            split_sets[sp].append(sid)
+            inherited_counts[sp] += 1
         else:
             unassigned.append(sid)
 
+    unassigned_skipped: list[str] = []
+    unassigned_added: list[str] = []
     if unassigned:
-        order = rng.permutation(len(unassigned))
-        n_u = len(unassigned)
-        n_test = int(round(n_u * float(test_fraction))) if n_u >= 3 else 0
-        n_val = int(round(n_u * float(val_fraction))) if n_u >= 2 else 0
-        if n_u >= 2 and n_val == 0 and val_fraction > 0:
-            n_val = 1
-        if n_u >= 3 and n_test == 0 and test_fraction > 0:
-            n_test = 1
-        if n_val + n_test >= n_u:
-            n_test = max(0, min(n_test, n_u - 2))
-            n_val = max(0, min(n_val, n_u - 1 - n_test))
-        for idx_pos, o_i in enumerate(order):
-            sid = unassigned[int(o_i)]
-            if idx_pos < n_test:
-                split_sets["test"].append(sid)
-            elif idx_pos < n_test + n_val:
-                split_sets["val"].append(sid)
-            else:
-                split_sets["train"].append(sid)
+        if predefined_set_split and not allow_unassigned_sets:
+            # Strict inheritance: skip sets absent from Stage 0B splits unless explicitly opted in
+            unassigned_skipped = list(unassigned)
+        else:
+            unassigned_added = list(unassigned)
+            order = rng.permutation(len(unassigned))
+            n_u = len(unassigned)
+            n_test = int(round(n_u * float(test_fraction))) if n_u >= 3 else 0
+            n_val = int(round(n_u * float(val_fraction))) if n_u >= 2 else 0
+            if n_u >= 2 and n_val == 0 and val_fraction > 0:
+                n_val = 1
+            if n_u >= 3 and n_test == 0 and test_fraction > 0:
+                n_test = 1
+            if n_val + n_test >= n_u:
+                n_test = max(0, min(n_test, n_u - 2))
+                n_val = max(0, min(n_val, n_u - 1 - n_test))
+            for idx_pos, o_i in enumerate(order):
+                sid = unassigned[int(o_i)]
+                if idx_pos < n_test:
+                    split_sets["test"].append(sid)
+                elif idx_pos < n_test + n_val:
+                    split_sets["val"].append(sid)
+                else:
+                    split_sets["train"].append(sid)
 
     for k in split_sets:
         split_sets[k] = sorted(split_sets[k])
@@ -578,22 +900,46 @@ def prepare_stage1_dataset(
     }
     assert overlap_audit == {"train_val": 0, "train_test": 0, "val_test": 0}
 
+    leaked_from_s0b_eval = len(tr_s & (s0b_by_split["val"] | s0b_by_split["test"]))
+    assert leaked_from_s0b_eval == 0, (
+        f"CRITICAL: {leaked_from_s0b_eval} Stage 0B val/test sets leaked into Stage 1 train!"
+    )
+
+    present_all = set(set_to_records.keys())
+    inheritance_audit = {
+        "source_meta_path": str(meta_resolved) if meta_resolved is not None else None,
+        "stage0b_set_counts": {k: len(v) for k, v in s0b_by_split.items()},
+        "inherited_set_counts": inherited_counts,
+        "missing_from_omr_counts": {
+            k: len(v - present_all) for k, v in s0b_by_split.items()
+        },
+        "unassigned_sets_skipped_count": len(unassigned_skipped),
+        "unassigned_sets_added_count": len(unassigned_added),
+        "leaked_stage0b_val_or_test_into_train": leaked_from_s0b_eval,
+    }
+
     step_counts: dict[str, int] = {}
     for split_name, sids in split_sets.items():
         steps = [rec for sid in sids for rec in set_to_records[sid]]
         torch.save(steps, out_root / f"steps_{split_name}.pt")
         step_counts[split_name] = len(steps)
 
+    port_counts = [int(e["port_pos_mm"].shape[0]) for e in part_bank.entries]
     meta = {
         "num_parts_in_bank": len(part_bank),
+        "max_ports_per_part": max(port_counts) if port_counts else 0,
+        "mean_ports_per_part": float(np.mean(port_counts)) if port_counts else 0.0,
         "set_counts": {k: len(v) for k, v in split_sets.items()},
         "step_counts": step_counts,
         "set_overlap_audit": overlap_audit,
+        "stage0b_inheritance_audit": inheritance_audit,
+        "set_ids": split_sets,
         "set_splits": split_sets,
         "audit_counts": {
             "skipped_leakage": skipped_leakage,
             "skipped_duplicate": skipped_dup,
             "skipped_empty": skipped_empty,
+            "skipped_unassigned": len(unassigned_skipped),
         },
     }
     with open(out_root / "stage1_meta.json", "w", encoding="utf-8") as f:
@@ -659,20 +1005,117 @@ class Stage1SequenceDataset(Dataset):
             )
         return parts
 
+    def _make_candidate_state(
+        self,
+        parent_state: AssemblyPartState,
+        parent_vidx: int,
+        cand_vidx: int,
+        pa_idx: int,
+        cb_idx: int,
+        cand_cs: np.ndarray,
+        cand_delta: np.ndarray,
+        instance_id: int,
+    ) -> AssemblyPartState:
+        p_entry = self.part_bank.entries[parent_vidx]
+        c_entry = self.part_bank.entries[cand_vidx]
+        pos_w, quat_w, _ = contact_manifold_to_world_pose(
+            parent_pos_mm=parent_state.pos_mm,
+            parent_quat_xyzw=parent_state.quat_xyzw,
+            parent_anchor_pos_mm=p_entry["port_pos_mm"][pa_idx].numpy(),
+            parent_anchor_normal=p_entry["port_normal"][pa_idx].numpy(),
+            child_anchor_pos_mm=c_entry["port_pos_mm"][cb_idx].numpy(),
+            child_anchor_normal=c_entry["port_normal"][cb_idx].numpy(),
+            cos_theta=float(cand_cs[0]),
+            sin_theta=float(cand_cs[1]),
+            delta_mm=cand_delta,
+        )
+        bbox = np.asarray(c_entry["bbox_size_mm"], dtype=np.float32)
+        obb_off = np.asarray(c_entry["obb_center_offset_mm"], dtype=np.float32)
+        return AssemblyPartState(
+            instance_id=instance_id,
+            part_id=c_entry["part_id"],
+            vocab_index=cand_vidx,
+            pos_mm=pos_w,
+            quat_xyzw=quat_w,
+            bbox_size_mm=bbox,
+            color_role=0,
+            step_placed=instance_id,
+            obb_center_offset_mm=obb_off,
+            collision_boxes_local=[(obb_off, bbox, np.eye(3, dtype=np.float32))],
+        )
+
+    def _verify_candidate_invalid(
+        self,
+        parent_state: AssemblyPartState,
+        prior_parts: list[AssemblyPartState],
+        parent_vidx: int,
+        cand_vidx: int,
+        pa_idx: int,
+        cb_idx: int,
+        cand_cs: np.ndarray,
+        cand_delta: np.ndarray,
+        base_chk: Any,
+    ) -> bool:
+        """Return True iff the candidate is demonstrably physically invalid (zero false negatives).
+
+        Avoids mislabeling rotationally symmetric parts (round studs, 1x1 bricks, axles) as invalid
+        by verifying either:
+          1) incompatible port role pair (`INCOMPATIBLE_ROLE_PAIRS`),
+          2) ground-plane violation or floating (zero supports & not grounded), or
+          3) strictly worse physical collision than the ground-truth positive placement
+             (new colliding neighbor part or >0.5 mm deeper interpenetration).
+        """
+        p_entry = self.part_bank.entries[parent_vidx]
+        c_entry = self.part_bank.entries[cand_vidx]
+        p_role = int(p_entry["port_roles"][pa_idx])
+        c_role = int(c_entry["port_roles"][cb_idx])
+        if (p_role, c_role) in INCOMPATIBLE_ROLE_PAIRS:
+            return True
+
+        cand_state = self._make_candidate_state(
+            parent_state, parent_vidx, cand_vidx, pa_idx, cb_idx, cand_cs, cand_delta, len(prior_parts)
+        )
+        chk = self._verifier.check_placement(cand_state, prior_parts)
+        if chk.valid:
+            return False
+        if chk.reason.startswith("below_ground_plane"):
+            return True
+        if chk.max_penetration_mm <= self._verifier.cfg.penetration_tolerance_mm:
+            # Rejected for floating / insufficient support (not a coarse stud-OBB overlap artifact)
+            return True
+        if base_chk.valid:
+            return True
+        new_colliders = set(chk.colliding_indices) - set(base_chk.colliding_indices)
+        if new_colliders:
+            return True
+        if chk.max_penetration_mm > base_chk.max_penetration_mm + 0.5:
+            return True
+        return False
+
     def _sample_hard_negative(
         self,
         rec: dict[str, Any],
         prior_parts: list[AssemblyPartState],
         rng: np.random.Generator,
-    ) -> tuple[int, int, int, np.ndarray, np.ndarray]:
-        """Synthesize a non-contradictory hard-negative candidate `(child_vidx, pa, cb, cs, delta)`."""
+    ) -> tuple[int, int, int, np.ndarray, np.ndarray, float]:
+        """Synthesize a physics-verified hard negative `(child_vidx, pa, cb, cs, delta, target_valid)`.
+
+        Returns `target_valid = 0.0` ONLY when invalidity is verified by incompatible port role or
+        `PhysicsVerifier`; otherwise returns `target_valid = -1.0` so `p_valid_bce` is cleanly masked.
+        """
         focus_j = int(rec["focus_idx_in_prior"])
+        parent_state = prior_parts[focus_j]
         parent_vidx = int(rec["prior_vocab_idx"][focus_j])
         child_vidx = int(rec["child_vocab_idx"])
         pos_a = int(rec["parent_port_idx"])
         pos_b = int(rec["child_port_idx"])
         base_cs = np.asarray(rec["target_cos_sin"], dtype=np.float32).copy()
         base_delta = np.asarray(rec["target_delta_mm"], dtype=np.float32).copy()
+
+        base_state = self._make_candidate_state(
+            parent_state, parent_vidx, child_vidx, pos_a, pos_b, base_cs, base_delta, len(prior_parts)
+        )
+        base_chk = self._verifier.check_placement(base_state, prior_parts)
 
         p_entry = self.part_bank.entries[parent_vidx]
         c_entry = self.part_bank.entries[child_vidx]
@@ -682,13 +1125,13 @@ class Stage1SequenceDataset(Dataset):
         kinds = ["wrong_anchor", "wrong_angle", "wrong_offset", "wrong_part"]
         kind = str(kinds[int(rng.integers(0, len(kinds)))])
 
+        # Normal-axis shifts (penetrating -Z or floating +Z) and lateral shifts
         shifts = [
             np.array([0.0, 0.0, -self.max_delta_mm], dtype=np.float32),
             np.array([0.0, 0.0, self.max_delta_mm], dtype=np.float32),
             np.array([self.max_delta_mm, 0.0, 0.0], dtype=np.float32),
             np.array([-self.max_delta_mm, 0.0, 0.0], dtype=np.float32),
         ]
-        bad_delta = max(shifts, key=lambda d: float(np.linalg.norm(d - base_delta)))
 
         if kind == "wrong_anchor" and (n_p > 1 or n_c > 1):
             p_roles = p_entry["port_roles"]
@@ -702,21 +1145,28 @@ class Stage1SequenceDataset(Dataset):
             ]
             if incompat:
                 na, nb = incompat[int(rng.integers(0, len(incompat)))]
-                return child_vidx, na, nb, base_cs, base_delta
-            # No incompatible port pair on this part pair -> combine alternate anchor with invalid offset
+                return child_vidx, na, nb, base_cs, base_delta, 0.0
             na = (pos_a + 1) % n_p
             nb = (pos_b + 1) % n_c
-            return child_vidx, na, nb, base_cs, bad_delta
+            if self._verify_candidate_invalid(
+                parent_state, prior_parts, parent_vidx, child_vidx, na, nb, base_cs, base_delta, base_chk
+            ):
+                return child_vidx, na, nb, base_cs, base_delta, 0.0
 
-        if kind == "wrong_angle":
+        elif kind == "wrong_angle":
             theta0 = math.atan2(float(base_cs[1]), float(base_cs[0]))
-            theta_bad = theta0 + float(rng.choice([0.65, -0.65, 1.1, -1.1, math.pi / 4.0]))
-            bad_cs = np.array([math.cos(theta_bad), math.sin(theta_bad)], dtype=np.float32)
-            return child_vidx, pos_a, pos_b, bad_cs, base_delta
+            for delta_th in rng.permutation([0.65, -0.65, 1.1, -1.1, math.pi / 4.0]):
+                theta_bad = theta0 + float(delta_th)
+                bad_cs = np.array([math.cos(theta_bad), math.sin(theta_bad)], dtype=np.float32)
+                if self._verify_candidate_invalid(
+                    parent_state, prior_parts, parent_vidx, child_vidx, pos_a, pos_b, bad_cs, base_delta, base_chk
+                ):
+                    return child_vidx, pos_a, pos_b, bad_cs, base_delta, 0.0
+            # Rotated placement remained physically legal (e.g. round stud / free swivel):
+            # fall through to physics-verified wrong_offset or mask (-1.0) rather than mislabeling!
 
-        if kind == "wrong_part" and len(self.part_bank) > 1:
+        elif kind == "wrong_part" and len(self.part_bank) > 1:
             p_role = int(p_entry["port_roles"][pos_a])
-            chosen_alt: tuple[int, int, np.ndarray] | None = None
             for _ in range(4):
                 alt_vidx = int(rng.integers(0, len(self.part_bank)))
                 if alt_vidx == child_vidx:
@@ -727,17 +1177,23 @@ class Stage1SequenceDataset(Dataset):
                 ]
                 if incompat_b:
                     alt_b = incompat_b[int(rng.integers(0, len(incompat_b)))]
-                    chosen_alt = (alt_vidx, alt_b, base_delta)
-                    break
-            if chosen_alt is not None:
-                return chosen_alt[0], pos_a, chosen_alt[1], base_cs, chosen_alt[2]
-            alt_vidx = (child_vidx + 1) % len(self.part_bank)
-            alt_n_c = len(self.part_bank.entries[alt_vidx]["port_pos_mm"])
-            alt_b = int(rng.integers(0, max(alt_n_c, 1)))
-            return alt_vidx, pos_a, alt_b, base_cs, bad_delta
+                    return alt_vidx, pos_a, alt_b, base_cs, base_delta, 0.0
+                alt_b = int(rng.integers(0, max(len(alt_roles), 1)))
+                if self._verify_candidate_invalid(
+                    parent_state, prior_parts, parent_vidx, alt_vidx, pos_a, alt_b, base_cs, base_delta, base_chk
+                ):
+                    return alt_vidx, pos_a, alt_b, base_cs, base_delta, 0.0
 
-        # Guaranteed distinct wrong_offset (>= max_delta_mm shift along normal/lateral)
-        return child_vidx, pos_a, pos_b, base_cs, bad_delta
+        # Try physics-verified wrong_offset (normal penetration or floating separation)
+        ordered_shifts = sorted(shifts, key=lambda d: -float(np.linalg.norm(d - base_delta)))
+        for cand_delta in ordered_shifts:
+            if self._verify_candidate_invalid(
+                parent_state, prior_parts, parent_vidx, child_vidx, pos_a, pos_b, base_cs, cand_delta, base_chk
+            ):
+                return child_vidx, pos_a, pos_b, base_cs, cand_delta, 0.0
+
+        # Unable to prove invalidity under physics check -> mask validity loss (-1.0)
+        return child_vidx, pos_a, pos_b, base_cs, ordered_shifts[0], -1.0
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         rec = self.steps[idx]
@@ -786,10 +1242,9 @@ class Stage1SequenceDataset(Dataset):
 
         parent_vidx = int(rec["prior_vocab_idx"][focus_j])
         if is_neg:
-            cand_vidx, pa_idx, cb_idx, cand_cs, cand_delta = self._sample_hard_negative(
+            cand_vidx, pa_idx, cb_idx, cand_cs, cand_delta, target_valid = self._sample_hard_negative(
                 rec, prior_parts, rng
             )
-            target_valid = 0.0
         else:
             cand_vidx = int(rec["child_vocab_idx"])
             pa_idx = int(rec["parent_port_idx"])
@@ -1062,12 +1517,14 @@ def evaluate_stage1_loader(
                     delta_errs_mm.extend(d_err.cpu().tolist())
 
             if act.contact is not None and t_valid is not None:
-                pred_v = act.contact.p_valid_logit >= 0.0
-                true_v = t_valid > 0.5
-                val_tp += float((pred_v & true_v).sum().item())
-                val_tn += float(((~pred_v) & (~true_v)).sum().item())
-                val_pos_n += float(true_v.sum().item())
-                val_neg_n += float((~true_v).sum().item())
+                has_v = t_valid >= -0.5
+                if bool(has_v.any()):
+                    pred_v = act.contact.p_valid_logit[has_v] >= 0.0
+                    true_v = t_valid[has_v] > 0.5
+                    val_tp += float((pred_v & true_v).sum().item())
+                    val_tn += float(((~pred_v) & (~true_v)).sum().item())
+                    val_pos_n += float(true_v.sum().item())
+                    val_neg_n += float((~true_v).sum().item())
     finally:
         if was_train:
             model.train()
@@ -1268,10 +1725,17 @@ def evaluate_stage1_rollout(
         if out_dir is not None:
             engine.action_queue.export_jsonl(out_dir / f"rollout_ep{ep:02d}.jsonl")
 
+    n_with_mesh = sum(1 for i in range(n_vocab) if vocab.get_by_index(i).mesh is not None)
+    port_counts = [int(vocab.get_by_index(i).active_anchors()[0].shape[0]) for i in range(n_vocab)]
+
     return {
         "episodes": float(max(1, int(num_episodes))),
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
+        "fine_mesh_ratio": float(n_with_mesh) / float(n_vocab),
+        "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
+        "max_ports_per_part": float(max(port_counts)) if port_counts else 0.0,
+        "mean_ports_per_part": float(np.mean(port_counts)) if port_counts else 0.0,
         "mean_parts_placed": float(np.mean(ep_parts_placed)),
         "mean_steps_succeeded": float(np.mean(ep_steps_succeeded)),
         "completion_rate": float(np.mean(ep_steps_succeeded)) / max(float(num_steps), 1.0),

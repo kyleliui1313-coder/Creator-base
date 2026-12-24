@@ -531,12 +531,16 @@ def assembly_decision_loss(
                 total = total + 0.5 * loss_delta
                 terms["delta_l1"] = float(loss_delta.detach().item())
         if target_valid is not None:
-            per_val = F.binary_cross_entropy_with_logits(
-                c.p_valid_logit, target_valid.float(), reduction="none"
-            )
-            loss_val = _masked_mean(per_val, needs_contact_mask)
-            total = total + 0.5 * loss_val
-            terms["p_valid_bce"] = float(loss_val.detach().item())
+            valid_sup_mask = needs_contact_mask & (target_valid >= -0.5)
+            if valid_sup_mask.any():
+                per_val = F.binary_cross_entropy_with_logits(
+                    c.p_valid_logit,
+                    target_valid.float().clamp(0.0, 1.0),
+                    reduction="none",
+                )
+                loss_val = _masked_mean(per_val, valid_sup_mask)
+                total = total + 0.5 * loss_val
+                terms["p_valid_bce"] = float(loss_val.detach().item())
 
     if target_critic is not None:
         loss_critic = F.mse_loss(actions.critic_scores, target_critic.float())
