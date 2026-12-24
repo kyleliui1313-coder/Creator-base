@@ -236,13 +236,21 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
         self.occ_head = nn.Linear(d, 1)
         self.udf_head = nn.Linear(d, 1)
 
-        # Pairwise contact heatmap head on anchor features (+ optional relative pose context)
+        # Pairwise contact heatmap head:
+        # - Pose-free fallback bilinear projections (used only when rel_pos/rel_rot is None)
         self.contact_proj_a = nn.Linear(c.anchor_feat_dim + 6, 64)
         self.contact_proj_b = nn.Linear(c.anchor_feat_dim + 6, 64)
-        self.rel_pose_proj = nn.Sequential(
-            nn.Linear(9, 64),  # [rel_pos_mm / 50 (3), rel_rot_6d (6)]
+        # - True SE(3)-invariant symmetric 3D pairwise pose-conditioned contact head:
+        #   fuses 8D transformed pairwise geometry (dist, log1p, rbf, normal dot, axial/radial)
+        #   with 16D multiplicative anchor_feat complementarity (0 extra inference params)
+        self.contact_gate_a = nn.Linear(c.anchor_feat_dim, 16)
+        self.contact_gate_b = nn.Linear(c.anchor_feat_dim, 16)
+        self.contact_pair_mlp = nn.Sequential(
+            nn.Linear(8 + 16, 64),
             nn.SiLU(),
-            nn.Linear(64, 64),
+            nn.Linear(64, 32),
+            nn.SiLU(),
+            nn.Linear(32, 1),
         )
         # Dedicated SE(3) pose-free compatibility head: depends ONLY on intrinsic anchor_feat (64D)
         # Symmetrized indefinite bilinear form allows stud<->tube (+), stud<->stud (-), tube<->tube (+)
@@ -357,10 +365,63 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
     ) -> torch.Tensor:
         """Predict 16x16 contact affinity logits [B, 16, 16] between part A and part B.
 
-        When `rel_pos_mm [B, 3]` and `rel_rot [B, 3, 3]` (B's pose in A's frame) are
-        provided, modulates anchor queries with relative pose context (matching
-        ContactManifoldHead) so single-placement OMR contacts are fully well-posed.
+        When `rel_pos_mm [B, 3]` and `rel_rot [B, 3, 3]` (B's pose in A's frame:
+        `p_b_in_a = rel_rot @ p_b + rel_pos_mm`) are provided, transforms B's predicted
+        anchors into A's local frame and computes exact SE(3)-invariant, A<->B symmetric
+        pairwise 3D contact geometry fused with multiplicative `anchor_feat` complementarity.
         """
+        if rel_pos_mm is not None and rel_rot is not None:
+            pa = out_a.anchor_pos_mm  # [B, Ka, 3]
+            na = F.normalize(out_a.anchor_normal, p=2, dim=-1, eps=1e-6)  # [B, Ka, 3]
+            rot_t = rel_rot.to(dtype=pa.dtype).transpose(-1, -2)
+            rel_p = rel_pos_mm.to(dtype=pa.dtype)
+            pb_in_a = torch.matmul(out_b.anchor_pos_mm, rot_t) + rel_p.unsqueeze(1)  # [B, Kb, 3]
+            nb_in_a = F.normalize(
+                torch.matmul(out_b.anchor_normal, rot_t), p=2, dim=-1, eps=1e-6
+            )  # [B, Kb, 3]
+
+            # Pairwise displacement delta = p_b_in_a[j] - p_a[i] -> [B, Ka, Kb, 3]
+            delta = pb_in_a.unsqueeze(1) - pa.unsqueeze(2)
+            d2 = delta.square().sum(dim=-1)  # [B, Ka, Kb]
+            dist = torch.sqrt(d2 + 1e-4)  # smooth at 0 for stable FP16/FP32 gradients
+            dist_cm = (dist / 10.0).clamp_max(20.0)
+            dist_log = torch.log1p(dist) / 4.0
+            dist_rbf = torch.exp((-d2 / 32.0).clamp_min(-40.0))  # sigma = 4.0 mm proximity kernel
+
+            # Normal alignment cosine [-1, 1] (-1 opposing stud/tube, +-1 coaxial pin/hole)
+            n_dot = (na.unsqueeze(2) * nb_in_a.unsqueeze(1)).sum(dim=-1).clamp(-1.0, 1.0)
+
+            # Axial & radial offsets along A's normal and B's transformed normal
+            axial_a = (delta * na.unsqueeze(2)).sum(dim=-1)
+            radial_a = torch.sqrt((d2 - axial_a.square()).clamp_min(0.0) + 1e-4)
+            axial_b = ((-delta) * nb_in_a.unsqueeze(1)).sum(dim=-1)
+            radial_b = torch.sqrt((d2 - axial_b.square()).clamp_min(0.0) + 1e-4)
+
+            ax_a = (axial_a / 10.0).clamp(-20.0, 20.0)
+            rad_a = (radial_a / 10.0).clamp_max(20.0)
+            ax_b = (axial_b / 10.0).clamp(-20.0, 20.0)
+            rad_b = (radial_b / 10.0).clamp_max(20.0)
+
+            geo_ab = torch.stack(
+                [dist_cm, dist_log, dist_rbf, n_dot, ax_a, rad_a, ax_b, rad_b],
+                dim=-1,
+            )  # [B, Ka, Kb, 8]
+            geo_ba = torch.stack(
+                [dist_cm, dist_log, dist_rbf, n_dot, ax_b, rad_b, ax_a, rad_a],
+                dim=-1,
+            )  # [B, Ka, Kb, 8]
+
+            ga_a = self.contact_gate_a(out_a.anchor_feat)  # [B, Ka, 16]
+            gb_b = self.contact_gate_b(out_b.anchor_feat)  # [B, Kb, 16]
+            gb_a = self.contact_gate_b(out_a.anchor_feat)  # [B, Ka, 16]
+            ga_b = self.contact_gate_a(out_b.anchor_feat)  # [B, Kb, 16]
+            sem_ab = ga_a.unsqueeze(2) * gb_b.unsqueeze(1)  # [B, Ka, Kb, 16]
+            sem_ba = gb_a.unsqueeze(2) * ga_b.unsqueeze(1)  # [B, Ka, Kb, 16]
+
+            logits_ab = self.contact_pair_mlp(torch.cat([geo_ab, sem_ab], dim=-1)).squeeze(-1)
+            logits_ba = self.contact_pair_mlp(torch.cat([geo_ba, sem_ba], dim=-1)).squeeze(-1)
+            return 0.5 * (logits_ab + logits_ba)
+
         scale = self.cfg.physical_scale_mm
         fa = torch.cat(
             [out_a.anchor_feat, out_a.anchor_pos_mm / scale, out_a.anchor_normal],
@@ -372,9 +433,4 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
         )
         qa = self.contact_proj_a(fa)
         kb = self.contact_proj_b(fb)
-        if rel_pos_mm is not None and rel_rot is not None:
-            rot_6d = torch.cat([rel_rot[..., :, 0], rel_rot[..., :, 1]], dim=-1)  # [B, 6]
-            pose_in = torch.cat([rel_pos_mm / scale, rot_6d], dim=-1)  # [B, 9]
-            pose_ctx = self.rel_pose_proj(pose_in).unsqueeze(1)  # [B, 1, 64]
-            qa = qa + pose_ctx
         return torch.matmul(qa, kb.transpose(-2, -1)) / math.sqrt(64.0)

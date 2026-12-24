@@ -107,8 +107,11 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         device=args.device,
         fp16=args.fp16,
         lr=args.lr,
+        encoder_lr_scale=args.encoder_lr_scale,
+        freeze_encoder_epochs=args.freeze_encoder_epochs,
         occ_replay_weight=args.occ_replay_weight,
         udf_replay_weight=args.udf_replay_weight,
+        min_geo_retention_iou=args.min_geo_retention_iou,
         contact_pos_weight=args.contact_pos_weight,
         contact_distance_scale_mm=args.contact_distance_scale_mm,
         compat_weight=args.compat_weight,
@@ -289,14 +292,17 @@ def main() -> None:
     p_tr.add_argument("--epochs", type=int, default=15)
     p_tr.add_argument("--batch-size", type=int, default=32)
     p_tr.add_argument("--lr", type=float, default=3e-4)
+    p_tr.add_argument("--encoder-lr-scale", type=float, default=0.25)
+    p_tr.add_argument("--freeze-encoder-epochs", type=float, default=0.5)
     p_tr.add_argument("--device", type=str, default="cuda")
     p_tr.add_argument("--fp16", action="store_true")
     p_tr.add_argument("--num-workers", type=int, default=0)
     p_tr.add_argument("--num-replay-queries", type=int, default=256)
-    p_tr.add_argument("--occ-replay-weight", type=float, default=0.25)
-    p_tr.add_argument("--udf-replay-weight", type=float, default=0.5)
+    p_tr.add_argument("--occ-replay-weight", type=float, default=0.5)
+    p_tr.add_argument("--udf-replay-weight", type=float, default=1.0)
+    p_tr.add_argument("--min-geo-retention-iou", type=float, default=0.80)
     p_tr.add_argument("--contact-pos-weight", type=float, default=16.0)
-    p_tr.add_argument("--contact-distance-scale-mm", type=float, default=5.0)
+    p_tr.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
     p_tr.add_argument("--compat-weight", type=float, default=0.5)
     p_tr.add_argument("--geo-retention-cache", type=str, default=None)
 
@@ -307,7 +313,7 @@ def main() -> None:
     p_ev.add_argument("--batch-size", type=int, default=32)
     p_ev.add_argument("--device", type=str, default="cuda")
     p_ev.add_argument("--num-replay-queries", type=int, default=256)
-    p_ev.add_argument("--contact-distance-scale-mm", type=float, default=5.0)
+    p_ev.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
     p_ev.add_argument("--geo-retention-cache", type=str, default=None)
     p_ev.add_argument("--include-test", action="store_true")
     p_ev.add_argument("--out-json", type=str, default=None)
