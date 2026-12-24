@@ -158,6 +158,16 @@ class MuonAdamW:
                 for g in opt.param_groups:
                     g["lr"] *= factor
 
+    @property
+    def param_groups(self) -> list[dict]:
+        """Combined parameter groups across Muon and AdamW sub-optimizers."""
+        groups: list[dict] = []
+        if self.muon is not None:
+            groups.extend(self.muon.param_groups)
+        if self.adamw is not None:
+            groups.extend(self.adamw.param_groups)
+        return groups
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         if self.muon is not None:
             self.muon.zero_grad(set_to_none=set_to_none)

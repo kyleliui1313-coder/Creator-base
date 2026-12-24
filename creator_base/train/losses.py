@@ -434,6 +434,8 @@ def assembly_decision_loss(
     target_proj_uv: torch.Tensor | None = None,
     target_proj_vis: torch.Tensor | None = None,
     local_mask: torch.Tensor | None = None,
+    parent_anchor_mask: torch.Tensor | None = None,
+    child_anchor_mask: torch.Tensor | None = None,
     mtp_weight: float = 0.2,
     proj_weight: float = 0.3,
 ) -> LossBreakdown:
@@ -441,7 +443,8 @@ def assembly_decision_loss(
 
     Applies op-conditional masking (DELETE/FOLD skip part-selection & contact losses),
     hard-negative validity masking (invalid negative contact samples supervise ONLY p_valid_bce,
-    never pulling focus/op/vocab/pair/angle/delta toward invalid poses), and exact valid/visible
+    never pulling focus/op/vocab/pair/angle/delta toward invalid poses), variable-length
+    parent/child port pair masking for padded real-port batches, and exact valid/visible
     token masking for 2D-3D projection alignment.
     """
     terms: dict[str, float] = {}
@@ -489,7 +492,30 @@ def assembly_decision_loss(
         c = actions.contact
         if pos_contact_mask.any():
             if target_pair_flat_idx is not None:
-                per_pair = F.cross_entropy(c.pair_logits.flatten(1), target_pair_flat_idx, reduction="none")
+                pair_logits = c.pair_logits
+                if parent_anchor_mask is not None or child_anchor_mask is not None:
+                    pa_m = (
+                        parent_anchor_mask.to(dtype=torch.bool)
+                        if parent_anchor_mask is not None
+                        else torch.ones(
+                            pair_logits.shape[:2], dtype=torch.bool, device=pair_logits.device
+                        )
+                    )
+                    ca_m = (
+                        child_anchor_mask.to(dtype=torch.bool)
+                        if child_anchor_mask is not None
+                        else torch.ones(
+                            (pair_logits.shape[0], pair_logits.shape[2]),
+                            dtype=torch.bool,
+                            device=pair_logits.device,
+                        )
+                    )
+                    pair_logits = pair_logits.masked_fill(
+                        ~(pa_m.unsqueeze(2) & ca_m.unsqueeze(1)), -1e4
+                    )
+                per_pair = F.cross_entropy(
+                    pair_logits.flatten(1), target_pair_flat_idx, reduction="none"
+                )
                 loss_pair = _masked_mean(per_pair, pos_contact_mask)
                 total = total + loss_pair
                 terms["contact_pair_ce"] = float(loss_pair.detach().item())
@@ -520,24 +546,25 @@ def assembly_decision_loss(
     # Lightweight MTP k=2 lookahead loss (low weight = 0.2 per spec)
     mtp_loss = actions.op_logits.new_tensor(0.0)
     has_mtp = False
-    if target_mtp_ops is not None:
-        mtp_loss = mtp_loss + F.cross_entropy(
-            actions.mtp.op_logits.reshape(-1, actions.mtp.op_logits.shape[-1]),
-            target_mtp_ops.reshape(-1),
-        )
-        has_mtp = True
-    if target_mtp_colors is not None:
-        mtp_loss = mtp_loss + 0.5 * F.cross_entropy(
-            actions.mtp.color_logits.reshape(-1, actions.mtp.color_logits.shape[-1]),
-            target_mtp_colors.reshape(-1),
-        )
-        has_mtp = True
-    if actions.mtp.vocab_logits is not None and target_mtp_vocab is not None:
-        mtp_loss = mtp_loss + F.cross_entropy(
-            actions.mtp.vocab_logits.reshape(-1, actions.mtp.vocab_logits.shape[-1]),
-            target_mtp_vocab.reshape(-1),
-        )
-        has_mtp = True
+    if actions.mtp is not None:
+        if target_mtp_ops is not None:
+            mtp_loss = mtp_loss + F.cross_entropy(
+                actions.mtp.op_logits.reshape(-1, actions.mtp.op_logits.shape[-1]),
+                target_mtp_ops.reshape(-1),
+            )
+            has_mtp = True
+        if target_mtp_colors is not None:
+            mtp_loss = mtp_loss + 0.5 * F.cross_entropy(
+                actions.mtp.color_logits.reshape(-1, actions.mtp.color_logits.shape[-1]),
+                target_mtp_colors.reshape(-1),
+            )
+            has_mtp = True
+        if actions.mtp.vocab_logits is not None and target_mtp_vocab is not None:
+            mtp_loss = mtp_loss + F.cross_entropy(
+                actions.mtp.vocab_logits.reshape(-1, actions.mtp.vocab_logits.shape[-1]),
+                target_mtp_vocab.reshape(-1),
+            )
+            has_mtp = True
     if has_mtp:
         total = total + mtp_weight * mtp_loss
         terms["mtp"] = float(mtp_loss.detach().item())

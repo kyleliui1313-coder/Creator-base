@@ -141,6 +141,7 @@ class StageTrainConfig:
     adamw_lr: float = 3e-4
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
+    freeze_mesh2token: bool = True   # Lock Stage 0A/0B geometry IoU & port semantics in Stage 1
     vision_drop_prob: float = 0.35   # 30%-40% random vision drop for blind-box mode
     qat_final_fraction: float = 0.05 # final 5% steps of Stage 3 run QAT
 
@@ -281,9 +282,11 @@ class Stage0Mesh2TokenTrainer:
 
 
 class Stage1MicrostructureTrainer:
-    """Stage 1: Vision-free general 3D microstructure physical grammar (~29.8M, Muon + AdamW).
+    """Stage 1: Vision-free general 3D microstructure physical grammar (Muon + AdamW).
 
-    Trains Mesh2Token + Backbone + Heads with FP16 AMP & gradient accumulation support.
+    Trains RecurrentUnifiedBackbone (~20.7M) + ActionAndCriticHeads (~4.17M) with
+    VisionStem frozen and Mesh2Token optionally frozen (`freeze_mesh2token=True` by
+    default) to lock Stage 0A/0B geometry IoU & port semantics with zero drift.
     """
 
     def __init__(self, model: Creator2Model, cfg: StageTrainConfig | None = None) -> None:
@@ -292,9 +295,12 @@ class Stage1MicrostructureTrainer:
         self.model = model.to(self.device)
         for p in self.model.parameters():
             p.requires_grad = True
-        # Stage 1 freezes VisionStem so capacity (~29.8M) focuses on 3D physical grammar
+        # Stage 1 freezes VisionStem so capacity focuses purely on 3D physical grammar
         for p in self.model.vision_stem.parameters():
             p.requires_grad = False
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
         self.optimizer = MuonAdamW(
             self.model,
             muon_lr=self.cfg.muon_lr,
@@ -306,8 +312,99 @@ class Stage1MicrostructureTrainer:
         self._accum_step = 0
         self.optimizer.zero_grad()
 
+    def load_stage0b_checkpoint(self, ckpt_path: str | Path) -> dict[str, Any]:
+        """Load trained Stage 0B (or Stage 0A) Mesh2Token weights into `model.mesh2token`."""
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        enc_state = None
+        if isinstance(raw, dict):
+            for key in ("mesh2token", "encoder", "enc", "model_state_dict"):
+                if key in raw and isinstance(raw[key], dict):
+                    enc_state = raw[key]
+                    break
+            if enc_state is None and "model" in raw and isinstance(raw["model"], dict):
+                sd = raw["model"]
+                if any(k.startswith("mesh2token.") for k in sd):
+                    enc_state = {
+                        k[len("mesh2token.") :]: v
+                        for k, v in sd.items()
+                        if k.startswith("mesh2token.")
+                    }
+                else:
+                    enc_state = sd
+            elif enc_state is None and any(k.startswith("point_mlp.") for k in raw):
+                enc_state = raw
+        if enc_state is None:
+            raise ValueError(f"Could not locate Mesh2Token weights inside {ckpt_path}")
+        res = self.model.mesh2token.load_state_dict(enc_state, strict=False)
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        return {
+            "loaded_mesh2token": True,
+            "missing": list(res.missing_keys),
+            "unexpected": list(res.unexpected_keys),
+            "mesh2token_frozen": bool(self.cfg.freeze_mesh2token),
+        }
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        epoch: int = 0,
+        metrics: dict[str, float] | None = None,
+    ) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "epoch": int(epoch),
+                "model": self.model.state_dict(),
+                "mesh2token": self.model.mesh2token.state_dict(),
+                "stage1_cfg": {
+                    "muon_lr": self.cfg.muon_lr,
+                    "adamw_lr": self.cfg.adamw_lr,
+                    "weight_decay": self.cfg.weight_decay,
+                    "freeze_mesh2token": self.cfg.freeze_mesh2token,
+                },
+                "metrics": metrics or {},
+            },
+            p,
+        )
+
+    def load_checkpoint(self, ckpt_path: str | Path) -> dict[str, Any]:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
+        res = self.model.load_state_dict(sd, strict=False)
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+        return {
+            "loaded_model": True,
+            "missing": list(res.missing_keys),
+            "unexpected": list(res.unexpected_keys),
+            "epoch": int(raw.get("epoch", 0)) if isinstance(raw, dict) else 0,
+        }
+
+    def flush_grad(self) -> bool:
+        """Apply any pending accumulated gradients at the end of an epoch."""
+        if self._accum_step % max(1, int(self.cfg.grad_accum_steps)) == 0:
+            return False
+        if self.scaler is not None:
+            self.optimizer.unscale_(self.scaler)
+        torch.nn.utils.clip_grad_norm_(
+            [p for p in self.model.parameters() if p.requires_grad],
+            self.cfg.max_grad_norm,
+        )
+        self.optimizer.step(scaler=self.scaler)
+        self.optimizer.zero_grad()
+        self._accum_step = 0
+        return True
+
     def train_step(self, batch: dict[str, Any], num_loops: int = 2) -> LossBreakdown:
         self.model.train()
+        self.model.vision_stem.eval()
+        if self.cfg.freeze_mesh2token:
+            self.model.mesh2token.eval()
         accum = max(1, int(self.cfg.grad_accum_steps))
         local_mask = _to_device(batch["local_mask"], self.device)
 
@@ -351,6 +448,8 @@ class Stage1MicrostructureTrainer:
                 target_mtp_colors=_to_device(batch.get("target_mtp_colors"), self.device),
                 target_mtp_vocab=_to_device(batch.get("target_mtp_vocab"), self.device),
                 local_mask=local_mask,
+                parent_anchor_mask=_to_device(batch.get("parent_anchor_mask"), self.device),
+                child_anchor_mask=_to_device(batch.get("child_anchor_mask"), self.device),
             )
             scaled_loss = bd.total / float(accum)
 
