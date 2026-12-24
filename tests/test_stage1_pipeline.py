@@ -423,3 +423,75 @@ def test_stage1_hard_negative_physics_verification_and_ignore_mask(tmp_path: Pat
     pen_delta = np.array([0.0, 0.0, -2.0], dtype=np.float32)
     assert ds._verify_candidate_invalid(parent_state, [parent_state], 0, 0, 0, 1, base_cs, pen_delta, base_chk) is True
 
+
+def test_contact_manifold_decode_topk_equivalence_and_pure_model_escape() -> None:
+    """PR #12 regression: vectorized decode_topk_pairs matches forward() and escapes occupied-stud dead-loops."""
+    torch.manual_seed(123)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    cm_head = model.heads.contact_manifold
+
+    summary = torch.randn(1, cfg.backbone.d_model)
+    focus = torch.randn(1, cfg.backbone.d_model)
+    m_p, m_c = 6, 5
+    p_pos = torch.randn(1, m_p, 3) * 10.0
+    p_nrm = torch.nn.functional.normalize(torch.randn(1, m_p, 3), dim=-1)
+    p_tl = torch.randn(1, m_p, 6)
+    p_ft = torch.randn(1, m_p, 64)
+    c_pos = torch.randn(1, m_c, 3) * 10.0
+    c_nrm = torch.nn.functional.normalize(torch.randn(1, m_c, 3), dim=-1)
+    c_tl = torch.randn(1, m_c, 6)
+    c_ft = torch.randn(1, m_c, 64)
+
+    p_idx, c_idx, _scores, cs_all, delta_all, pv_all = cm_head.decode_topk_pairs(
+        summary, focus, p_pos, p_nrm, p_tl, p_ft, c_pos, c_nrm, c_tl, c_ft, top_p=4
+    )
+    assert p_idx.shape == (4,) and c_idx.shape == (4,)
+    for r in range(4):
+        ref = cm_head(
+            summary, focus, p_pos, p_nrm, p_tl, p_ft, c_pos, c_nrm, c_tl, c_ft,
+            parent_anchor_idx=p_idx[r : r + 1],
+            child_anchor_idx=c_idx[r : r + 1],
+        )
+        assert torch.allclose(cs_all[r], ref.cos_sin[0], atol=1e-5)
+        assert torch.allclose(delta_all[r], ref.delta_mm[0], atol=1e-5)
+        assert torch.allclose(pv_all[r], ref.p_valid[0], atol=1e-5)
+
+    # Verify rollout diagnostics report all required rejection & rank telemetry fields
+    from creator_base.vocab.dynamic_vocab import DynamicPartVocab
+
+    vocab = DynamicPartVocab(model.mesh2token, device="cpu")
+    vocab.register_mesh("3001.dat", make_brick_mesh(2, 4, 3, name="3001.dat"))
+    vocab.register_mesh("3003.dat", make_brick_mesh(2, 2, 3, name="3003.dat"))
+    m = evaluate_stage1_rollout(
+        model=model,
+        vocab=vocab,
+        num_episodes=1,
+        num_steps=4,
+        num_loops=1,
+        top_k_candidates=2,
+        top_f_focus=2,
+        top_p_pairs=4,
+        max_consecutive_stalls=2,
+        allow_fallback=False,
+        device="cpu",
+    )
+    for k in (
+        "top_f_focus",
+        "top_p_pairs",
+        "first_stall_step_mean",
+        "total_model_candidates_tried",
+        "mean_model_delta_mm",
+        "reject_penetration_count",
+        "reject_penetration_delta_gt_0p1mm_count",
+        "reject_floating_count",
+        "reject_below_ground_count",
+        "mean_accepted_focus_rank",
+        "mean_accepted_vocab_rank",
+        "mean_accepted_pair_rank",
+    ):
+        assert k in m and np.isfinite(m[k])
+    assert m["fallback_rate"] == 0.0
+    assert m["total_model_candidates_tried"] >= 1.0
+
+

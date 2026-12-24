@@ -73,6 +73,7 @@ class Creator2AssemblyEngine:
             self.verifier.bind_connector_vocab(self.vocab)
         self.action_queue = AsyncAssemblyQueue()
         self.last_placement_source: str | None = None
+        self.last_step_diagnostics: dict[str, object] = {}
 
     def connector_pose(self, parent: AssemblyPartState, child: VocabPartEntry):
         """Map a cached local stud/socket proposal into the parent's world frame."""
@@ -191,6 +192,74 @@ class Creator2AssemblyEngine:
             poses.append((pos, quat.copy(), app))
         return poses
 
+    def _predict_contact_poses_topk(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_part: AssemblyPartState,
+        parent_anchors: dict[str, torch.Tensor],
+        child_anchors: dict[str, torch.Tensor],
+        top_p_pairs: int = 4,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]]:
+        """Decode Top-P pure-model contact poses in a single vectorized pass over `pair_logits`.
+
+        Returns a list of `(child_pos, child_quat, approach, p_valid, delta_norm_mm, p_a, c_a)`
+        ranked strictly by the model's `pair_logits`.
+        """
+        p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid = (
+            self.model.heads.contact_manifold.decode_topk_pairs(
+                summary_token=summary_token,
+                focus_feat=focus_feat,
+                parent_anchor_pos_mm=parent_anchors["pos_mm"],
+                parent_anchor_normal=parent_anchors["normal"],
+                parent_anchor_type_logits=parent_anchors["type_logits"],
+                parent_anchor_feat=parent_anchors["feat"],
+                child_anchor_pos_mm=child_anchors["pos_mm"],
+                child_anchor_normal=child_anchors["normal"],
+                child_anchor_type_logits=child_anchors["type_logits"],
+                child_anchor_feat=child_anchors["feat"],
+                top_p=max(1, int(top_p_pairs)),
+            )
+        )
+        p_pos_all = parent_anchors["pos_mm"][0].cpu().numpy()
+        p_nrm_all = parent_anchors["normal"][0].cpu().numpy()
+        c_pos_all = child_anchors["pos_mm"][0].cpu().numpy()
+        c_nrm_all = child_anchors["normal"][0].cpu().numpy()
+        cs_np = cos_sin.cpu().numpy()
+        delta_np = delta_mm.cpu().numpy()
+        pv_np = p_valid.cpu().numpy()
+        p_idx_list = p_idx.cpu().tolist()
+        c_idx_list = c_idx.cpu().tolist()
+
+        results: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]] = []
+        for i in range(len(p_idx_list)):
+            p_a = int(p_idx_list[i])
+            c_a = int(c_idx_list[i])
+            delta_i = delta_np[i]
+            child_pos, child_quat, approach = contact_manifold_to_world_pose(
+                parent_pos_mm=parent_part.pos_mm,
+                parent_quat_xyzw=parent_part.quat_xyzw,
+                parent_anchor_pos_mm=p_pos_all[p_a],
+                parent_anchor_normal=p_nrm_all[p_a],
+                child_anchor_pos_mm=c_pos_all[c_a],
+                child_anchor_normal=c_nrm_all[c_a],
+                cos_theta=float(cs_np[i, 0]),
+                sin_theta=float(cs_np[i, 1]),
+                delta_mm=delta_i,
+            )
+            results.append(
+                (
+                    child_pos,
+                    child_quat,
+                    approach,
+                    float(pv_np[i]),
+                    float(np.linalg.norm(delta_i)),
+                    p_a,
+                    c_a,
+                )
+            )
+        return results
+
     def _predict_contact_pose(
         self,
         summary_token: torch.Tensor,
@@ -199,63 +268,16 @@ class Creator2AssemblyEngine:
         parent_anchors: dict[str, torch.Tensor],
         child_anchors: dict[str, torch.Tensor],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        """2-stage anchor-conditioned contact manifold prediction.
-
-        Stage 1 scores 16x16 pair_logits to select argmax (p_a, c_a);
-        Stage 2 conditions (cos_theta, sin_theta, delta_mm, p_valid) strictly on (p_a, c_a).
-        """
-        cm_pair = self.model.heads.contact_manifold(
+        """2-stage anchor-conditioned Top-1 contact manifold prediction."""
+        pos, quat, approach, p_valid, _dnorm, _pa, _ca = self._predict_contact_poses_topk(
             summary_token=summary_token,
             focus_feat=focus_feat,
-            parent_anchor_pos_mm=parent_anchors["pos_mm"],
-            parent_anchor_normal=parent_anchors["normal"],
-            parent_anchor_type_logits=parent_anchors["type_logits"],
-            parent_anchor_feat=parent_anchors["feat"],
-            child_anchor_pos_mm=child_anchors["pos_mm"],
-            child_anchor_normal=child_anchors["normal"],
-            child_anchor_type_logits=child_anchors["type_logits"],
-            child_anchor_feat=child_anchors["feat"],
-        )
-        n_c = cm_pair.pair_logits.shape[-1]
-        flat_idx = int(torch.argmax(cm_pair.pair_logits[0].flatten()).item())
-        p_a = flat_idx // n_c
-        c_a = flat_idx % n_c
-
-        # Re-run manifold MLP conditioned on the exact selected anchor pair (p_a, c_a)
-        p_idx_t = torch.tensor([p_a], dtype=torch.long, device=self.device)
-        c_idx_t = torch.tensor([c_a], dtype=torch.long, device=self.device)
-        cm = self.model.heads.contact_manifold(
-            summary_token=summary_token,
-            focus_feat=focus_feat,
-            parent_anchor_pos_mm=parent_anchors["pos_mm"],
-            parent_anchor_normal=parent_anchors["normal"],
-            parent_anchor_type_logits=parent_anchors["type_logits"],
-            parent_anchor_feat=parent_anchors["feat"],
-            child_anchor_pos_mm=child_anchors["pos_mm"],
-            child_anchor_normal=child_anchors["normal"],
-            child_anchor_type_logits=child_anchors["type_logits"],
-            child_anchor_feat=child_anchors["feat"],
-            parent_anchor_idx=p_idx_t,
-            child_anchor_idx=c_idx_t,
-        )
-
-        cos_t = float(cm.cos_sin[0, 0].item())
-        sin_t = float(cm.cos_sin[0, 1].item())
-        delta = cm.delta_mm[0].cpu().numpy()
-        p_valid = float(cm.p_valid[0].item())
-
-        child_pos, child_quat, approach = contact_manifold_to_world_pose(
-            parent_pos_mm=parent_part.pos_mm,
-            parent_quat_xyzw=parent_part.quat_xyzw,
-            parent_anchor_pos_mm=parent_anchors["pos_mm"][0, p_a].cpu().numpy(),
-            parent_anchor_normal=parent_anchors["normal"][0, p_a].cpu().numpy(),
-            child_anchor_pos_mm=child_anchors["pos_mm"][0, c_a].cpu().numpy(),
-            child_anchor_normal=child_anchors["normal"][0, c_a].cpu().numpy(),
-            cos_theta=cos_t,
-            sin_theta=sin_t,
-            delta_mm=delta,
-        )
-        return child_pos, child_quat, approach, p_valid
+            parent_part=parent_part,
+            parent_anchors=parent_anchors,
+            child_anchors=child_anchors,
+            top_p_pairs=1,
+        )[0]
+        return pos, quat, approach, p_valid
 
     @torch.no_grad()
     def step_build(
@@ -273,9 +295,22 @@ class Creator2AssemblyEngine:
         force_op: str | None = None,
         allow_fallback: bool = True,
         prefer_model_pose: bool = False,
+        top_f_focus: int = 2,
+        top_p_pairs: int = 4,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         self.last_placement_source = None
+        self.last_step_diagnostics = {
+            "model_candidates_tried": 0,
+            "reject_penetration": 0,
+            "reject_penetration_delta_gt_0p1mm": 0,
+            "reject_floating": 0,
+            "reject_below_ground": 0,
+            "model_delta_mm_samples": [],
+            "accepted_focus_rank": None,
+            "accepted_vocab_rank": None,
+            "accepted_pair_rank": None,
+        }
         if len(self.vocab) == 0:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
 
@@ -573,71 +608,181 @@ class Creator2AssemblyEngine:
                             self.action_queue.push(ir)
                             return ir, critic
 
-        # 5. ADD (default or fallback): retrieve Top-K candidate parts & run 2-stage ContactManifoldHead
-        parent_anchors = self._pack_anchors(parent_part.vocab_index)
-        focus_feat = out.backbone.local_tokens[:, local_slot]
+        # 5. ADD (default or fallback): pure-model Top-F focus x Top-K vocab x Top-P port-pair search
+        diag = self.last_step_diagnostics
+        f_k = max(1, min(int(top_f_focus), len(ctx.local_indices)))
+        top_focus_slots = torch.topk(local_focus_logits, k=f_k).indices.cpu().tolist()
+        p_k = max(1, int(top_p_pairs))
 
-        for cand_vidx in top_vocab_indices:
-            child_entry = self.vocab.get_by_index(cand_vidx)
-            child_anchors = self._pack_anchors(cand_vidx)
-
-            child_pos, child_quat, approach, _p_valid = self._predict_contact_pose(
-                summary_token=out.backbone.summary_token,
-                focus_feat=focus_feat,
-                parent_part=parent_part,
-                parent_anchors=parent_anchors,
-                child_anchors=child_anchors,
+        def _commit_valid(
+            child_entry: VocabPartEntry,
+            c_idx: int,
+            c_hex: str,
+            src_name: str,
+            pos_try: np.ndarray,
+            quat_try: np.ndarray,
+            app_try: np.ndarray,
+            check,
+            f_rank: int | None = None,
+            v_rank: int | None = None,
+            p_rank: int | None = None,
+        ) -> tuple[AssemblyActionIR, tuple[float, float, float]]:
+            cand_part = self._make_part_state(
+                entry=child_entry,
+                instance_id=step_id,
+                pos_mm=pos_try,
+                quat_xyzw=quat_try,
+                color_role=c_idx,
+                color_hex=c_hex,
+                step_placed=step_id,
+                grounded=check.grounded,
+                subassembly_id=subassembly_id,
             )
+            parts.append(cand_part)
+            self.last_placement_source = src_name
+            diag["accepted_focus_rank"] = f_rank
+            diag["accepted_vocab_rank"] = v_rank
+            diag["accepted_pair_rank"] = p_rank
+            deps = [parts[i].step_placed for i in check.support_indices]
+            ir = AssemblyActionIR(
+                step_id=step_id,
+                subassembly_id=subassembly_id,
+                op="PLACE",
+                part_id=cand_part.part_id,
+                color=c_hex,
+                target_pose_mm_quat=[float(x) for x in pos_try] + [float(x) for x in quat_try],
+                approach_vec=[float(x) for x in app_try],
+                n_support=max(len(check.support_indices), 1 if check.grounded else 0),
+                press_force_n=10.0,
+                grasp_hint=self._compute_grasp_hint(cand_part.bbox_size_mm),
+                depends_on=deps,
+            )
+            self.action_queue.push(ir)
+            return ir, critic
 
-            # Check the cached proposal first when available unless evaluating model pose directly.
-            candidate_poses: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = [
-                ("model_contact", child_pos, child_quat, approach),
-            ]
-            if allow_fallback:
-                for pos_fb, quat_fb, app_fb in self._fallback_contact_poses(parent_part, child_entry):
-                    candidate_poses.append(("fallback_face", pos_fb, quat_fb, app_fb))
-            proposed = self.connector_pose(parent_part, child_entry)
-            if proposed is not None:
+        # Prepare per-focus candidate metadata (reuse top-1 vocab/color; re-query vocab_color only if needed)
+        focus_bundles: list[tuple[int, AssemblyPartState, torch.Tensor, list[int], int, str]] = []
+        for f_rank, f_slot in enumerate(top_focus_slots):
+            f_slot_i = int(f_slot)
+            p_part_f = parts[int(ctx.local_indices[f_slot_i])]
+            f_feat_f = out.backbone.local_tokens[:, f_slot_i]
+            if f_rank == 0:
+                v_indices_f = top_vocab_indices
+                c_idx_f = color_idx
+                c_hex_f = color_hex
+            else:
+                _, v_lg_f, c_lg_f = self.model.heads.vocab_color(
+                    out.backbone.summary_token, f_feat_f, e_vocab=e_vocab
+                )
+                v_indices_f = torch.topk(v_lg_f[0], k=k).indices.cpu().tolist()
+                c_idx_f = int(torch.argmax(c_lg_f[0]).item())
+                c_hex_f = SEMANTIC_ROLE_COLORS[SEMANTIC_COLOR_ROLES[c_idx_f]]
+            focus_bundles.append((f_rank, p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f))
+
+        # Legacy connector-first path ONLY when allow_fallback=True and prefer_model_pose=False
+        if allow_fallback and not prefer_model_pose and self.vocab.connector is not None:
+            f_rank, p_part_0, _, v_indices_0, c_idx_0, c_hex_0 = focus_bundles[0]
+            for v_rank, cand_vidx in enumerate(v_indices_0):
+                child_entry = self.vocab.get_by_index(cand_vidx)
+                proposed = self.connector_pose(p_part_0, child_entry)
+                if proposed is None:
+                    continue
                 pos_c, quat_c, app_c = proposed
-                if prefer_model_pose:
-                    if allow_fallback:
-                        candidate_poses.insert(1, ("connector_align", pos_c, quat_c, app_c))
-                else:
-                    candidate_poses.insert(0, ("connector_align", pos_c, quat_c, app_c))
-
-            for src_name, pos_try, quat_try, app_try in candidate_poses:
                 cand_part = self._make_part_state(
                     entry=child_entry,
                     instance_id=step_id,
-                    pos_mm=pos_try,
-                    quat_xyzw=quat_try,
-                    color_role=color_idx,
-                    color_hex=color_hex,
+                    pos_mm=pos_c,
+                    quat_xyzw=quat_c,
+                    color_role=c_idx_0,
+                    color_hex=c_hex_0,
                     step_placed=step_id,
                     grounded=False,
                     subassembly_id=subassembly_id,
                 )
                 check = self.verifier.check_placement(cand_part, parts)
                 if check.valid:
-                    cand_part.grounded = check.grounded
-                    parts.append(cand_part)
-                    self.last_placement_source = src_name
-                    deps = [parts[i].step_placed for i in check.support_indices]
-                    ir = AssemblyActionIR(
-                        step_id=step_id,
-                        subassembly_id=subassembly_id,
-                        op="PLACE",
-                        part_id=cand_part.part_id,
-                        color=color_hex,
-                        target_pose_mm_quat=[float(x) for x in pos_try] + [float(x) for x in quat_try],
-                        approach_vec=[float(x) for x in app_try],
-                        n_support=max(len(check.support_indices), 1 if check.grounded else 0),
-                        press_force_n=10.0,
-                        grasp_hint=self._compute_grasp_hint(cand_part.bbox_size_mm),
-                        depends_on=deps,
+                    return _commit_valid(
+                        child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
+                        check, f_rank=f_rank, v_rank=v_rank, p_rank=None,
                     )
-                    self.action_queue.push(ir)
-                    return ir, critic
+
+        # Pass 1: 100% pure-model Top-F focus x Top-K vocab x Top-P port-pair decoding
+        for f_rank, p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f in focus_bundles:
+            parent_anchors_f = self._pack_anchors(p_part_f.vocab_index)
+            for v_rank, cand_vidx in enumerate(v_indices_f):
+                child_entry = self.vocab.get_by_index(cand_vidx)
+                child_anchors = self._pack_anchors(cand_vidx)
+                proposals = self._predict_contact_poses_topk(
+                    summary_token=out.backbone.summary_token,
+                    focus_feat=f_feat_f,
+                    parent_part=p_part_f,
+                    parent_anchors=parent_anchors_f,
+                    child_anchors=child_anchors,
+                    top_p_pairs=p_k,
+                )
+                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, _pa, _ca) in enumerate(proposals):
+                    diag["model_candidates_tried"] = int(diag["model_candidates_tried"]) + 1
+                    diag["model_delta_mm_samples"].append(float(dnorm_mm))
+                    cand_part = self._make_part_state(
+                        entry=child_entry,
+                        instance_id=step_id,
+                        pos_mm=pos_try,
+                        quat_xyzw=quat_try,
+                        color_role=c_idx_f,
+                        color_hex=c_hex_f,
+                        step_placed=step_id,
+                        grounded=False,
+                        subassembly_id=subassembly_id,
+                    )
+                    check = self.verifier.check_placement(cand_part, parts)
+                    if check.valid:
+                        return _commit_valid(
+                            child_entry, c_idx_f, c_hex_f, "model_contact",
+                            pos_try, quat_try, app_try, check,
+                            f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                        )
+                    if check.reason.startswith("below_ground_plane"):
+                        diag["reject_below_ground"] = int(diag["reject_below_ground"]) + 1
+                    elif check.reason.startswith("penetration"):
+                        diag["reject_penetration"] = int(diag["reject_penetration"]) + 1
+                        if dnorm_mm > 0.1:
+                            diag["reject_penetration_delta_gt_0p1mm"] = (
+                                int(diag["reject_penetration_delta_gt_0p1mm"]) + 1
+                            )
+                    else:
+                        diag["reject_floating"] = int(diag["reject_floating"]) + 1
+
+        # Pass 2: Rule-based / connector fallback (strictly disabled when allow_fallback=False)
+        if allow_fallback:
+            for f_rank, p_part_f, _, v_indices_f, c_idx_f, c_hex_f in focus_bundles:
+                for v_rank, cand_vidx in enumerate(v_indices_f):
+                    child_entry = self.vocab.get_by_index(cand_vidx)
+                    fb_poses: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+                    if prefer_model_pose and self.vocab.connector is not None:
+                        proposed = self.connector_pose(p_part_f, child_entry)
+                        if proposed is not None:
+                            fb_poses.append(("connector_align", *proposed))
+                    for pos_fb, quat_fb, app_fb in self._fallback_contact_poses(p_part_f, child_entry):
+                        fb_poses.append(("fallback_face", pos_fb, quat_fb, app_fb))
+                    for src_name, pos_try, quat_try, app_try in fb_poses:
+                        cand_part = self._make_part_state(
+                            entry=child_entry,
+                            instance_id=step_id,
+                            pos_mm=pos_try,
+                            quat_xyzw=quat_try,
+                            color_role=c_idx_f,
+                            color_hex=c_hex_f,
+                            step_placed=step_id,
+                            grounded=False,
+                            subassembly_id=subassembly_id,
+                        )
+                        check = self.verifier.check_placement(cand_part, parts)
+                        if check.valid:
+                            return _commit_valid(
+                                child_entry, c_idx_f, c_hex_f, src_name,
+                                pos_try, quat_try, app_try, check,
+                                f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                            )
 
         return None, critic
 

@@ -1637,6 +1637,9 @@ def evaluate_stage1_rollout(
     num_steps: int = 20,
     num_loops: int = 2,
     top_k_candidates: int = 4,
+    top_f_focus: int = 3,
+    top_p_pairs: int = 4,
+    max_consecutive_stalls: int = 3,
     allow_fallback: bool = False,
     device: str = "cpu",
     export_dir: str | Path | None = None,
@@ -1644,8 +1647,8 @@ def evaluate_stage1_rollout(
     """Zero-cheat pose-free autonomous closed-loop rollout evaluation (no GT poses or hints).
 
     When `allow_fallback=False` (strict mode), ONLY placements directly predicted by the
-    Stage 1 model (`ContactManifoldHead`) and verified by the 0.05 mm `PhysicsVerifier` are
-    accepted — providing an honest benchmark of autonomous physical assembly capability.
+    Stage 1 model (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x
+    Top-P port pairs) and verified by the 0.05 mm `PhysicsVerifier` are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -1667,6 +1670,17 @@ def evaluate_stage1_rollout(
     ep_unique_parts: list[float] = []
     ep_bbox_spans: list[float] = []
     ep_critics: list[tuple[float, float, float]] = []
+    ep_first_stall: list[float] = []
+
+    total_tried = 0
+    rej_pen = 0
+    rej_pen_delta_gt = 0
+    rej_float = 0
+    rej_ground = 0
+    delta_samples: list[float] = []
+    acc_focus_ranks: list[float] = []
+    acc_vocab_ranks: list[float] = []
+    acc_pair_ranks: list[float] = []
 
     for ep in range(max(1, int(num_episodes))):
         engine.action_queue.clear()
@@ -1689,6 +1703,8 @@ def evaluate_stage1_rollout(
         steps_ok = 0
         direct_ok = 0
         fallback_ok = 0
+        consec_stalls = 0
+        first_stall_step = float(num_steps + 1)
         last_critic = (0.0, 0.0, 0.0)
 
         for step_id in range(1, int(num_steps) + 1):
@@ -1697,15 +1713,39 @@ def evaluate_stage1_rollout(
                 step_id=step_id,
                 num_loops=num_loops,
                 top_k_candidates=top_k_candidates,
+                top_f_focus=top_f_focus,
+                top_p_pairs=top_p_pairs,
                 force_op="ADD",
                 allow_fallback=allow_fallback,
                 prefer_model_pose=True,
             )
+            diag = engine.last_step_diagnostics
+            total_tried += int(diag.get("model_candidates_tried", 0))
+            rej_pen += int(diag.get("reject_penetration", 0))
+            rej_pen_delta_gt += int(diag.get("reject_penetration_delta_gt_0p1mm", 0))
+            rej_float += int(diag.get("reject_floating", 0))
+            rej_ground += int(diag.get("reject_below_ground", 0))
+            d_list = diag.get("model_delta_mm_samples", [])
+            if isinstance(d_list, list):
+                delta_samples.extend(float(x) for x in d_list)
+
             if ir is None:
+                consec_stalls += 1
+                if first_stall_step > float(num_steps):
+                    first_stall_step = float(step_id)
+                if max_consecutive_stalls > 0 and consec_stalls >= int(max_consecutive_stalls):
+                    break
                 continue
+            consec_stalls = 0
             steps_ok += 1
             if engine.last_placement_source == "model_contact":
                 direct_ok += 1
+                if diag.get("accepted_focus_rank") is not None:
+                    acc_focus_ranks.append(float(diag["accepted_focus_rank"]))
+                if diag.get("accepted_vocab_rank") is not None:
+                    acc_vocab_ranks.append(float(diag["accepted_vocab_rank"]))
+                if diag.get("accepted_pair_rank") is not None:
+                    acc_pair_ranks.append(float(diag["accepted_pair_rank"]))
             elif engine.last_placement_source in ("fallback_face", "connector_align"):
                 fallback_ok += 1
 
@@ -1721,6 +1761,7 @@ def evaluate_stage1_rollout(
         ep_unique_parts.append(float(len({p.part_id for p in parts})))
         ep_bbox_spans.append(span_mm)
         ep_critics.append(last_critic)
+        ep_first_stall.append(first_stall_step)
 
         if out_dir is not None:
             engine.action_queue.export_jsonl(out_dir / f"rollout_ep{ep:02d}.jsonl")
@@ -1732,6 +1773,9 @@ def evaluate_stage1_rollout(
         "episodes": float(max(1, int(num_episodes))),
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
+        "top_f_focus": float(top_f_focus),
+        "top_k_candidates": float(top_k_candidates),
+        "top_p_pairs": float(top_p_pairs),
         "fine_mesh_ratio": float(n_with_mesh) / float(n_vocab),
         "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
         "max_ports_per_part": float(max(port_counts)) if port_counts else 0.0,
@@ -1744,6 +1788,16 @@ def evaluate_stage1_rollout(
         "single_connected_rate": float(np.mean(ep_connected)),
         "mean_unique_parts": float(np.mean(ep_unique_parts)),
         "mean_bbox_span_mm": float(np.mean(ep_bbox_spans)),
+        "first_stall_step_mean": float(np.mean(ep_first_stall)),
+        "total_model_candidates_tried": float(total_tried),
+        "mean_model_delta_mm": float(np.mean(delta_samples)) if delta_samples else 0.0,
+        "reject_penetration_count": float(rej_pen),
+        "reject_penetration_delta_gt_0p1mm_count": float(rej_pen_delta_gt),
+        "reject_floating_count": float(rej_float),
+        "reject_below_ground_count": float(rej_ground),
+        "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
+        "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
+        "mean_accepted_pair_rank": float(np.mean(acc_pair_ranks)) if acc_pair_ranks else -1.0,
         "mean_critic_stability": float(np.mean([c[0] for c in ep_critics])),
         "mean_critic_parsimony": float(np.mean([c[1] for c in ep_critics])),
         "mean_critic_aesthetics": float(np.mean([c[2] for c in ep_critics])),

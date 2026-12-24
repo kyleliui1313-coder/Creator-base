@@ -370,6 +370,9 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         num_steps=args.steps,
         num_loops=args.num_loops,
         top_k_candidates=args.top_k,
+        top_f_focus=args.top_f,
+        top_p_pairs=args.top_p,
+        max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=False,
         device=args.device,
         export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
@@ -381,6 +384,9 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         num_steps=args.steps,
         num_loops=args.num_loops,
         top_k_candidates=args.top_k,
+        top_f_focus=args.top_f,
+        top_p_pairs=args.top_p,
+        max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=True,
         device=args.device,
         export_dir=Path(args.export_dir) / "assisted" if args.export_dir else None,
@@ -584,6 +590,9 @@ def main() -> None:
     p_r1.add_argument("--steps", type=int, default=30)
     p_r1.add_argument("--num-loops", type=int, default=2)
     p_r1.add_argument("--top-k", type=int, default=4)
+    p_r1.add_argument("--top-f", type=int, default=3)
+    p_r1.add_argument("--top-p", type=int, default=4)
+    p_r1.add_argument("--max-consecutive-stalls", type=int, default=3)
     p_r1.add_argument("--max-vocab-parts", type=int, default=None)
     p_r1.add_argument("--device", type=str, default="cuda")
     p_r1.add_argument("--export-dir", type=str, default=None)
