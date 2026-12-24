@@ -731,7 +731,7 @@ def test_pose_free_compat_balance_and_diagnostics() -> None:
     """Verify tightened compat LUT, 50/50 class-balanced BCE anti-collapse, and compat_neg_acc logging."""
     from creator_base.train.losses import class_balanced_masked_bce
 
-    # 1) Tightened pose-free LUT: tube<->tube is explicit negative, flat_face<->* is masked unless observed
+    # 1) Tightened pose-free LUT: ambiguous tube<->tube & flat_face<->* are masked (mask=0)
     roles = np.array(
         [
             ROLE_TO_ID["stud"],
@@ -744,25 +744,31 @@ def test_pose_free_compat_balance_and_diagnostics() -> None:
     valid = np.ones(4, dtype=bool)
     tgt, msk = build_pose_free_compatibility_targets(roles, valid, roles, valid)
 
-    # stud <-> tube_hole -> positive (1, 1); stud <-> stud & tube_hole <-> tube_hole -> negative (0, 1)
+    # stud <-> tube_hole -> positive (1, 1); stud <-> stud -> explicit negative (0, 1)
     assert tgt[0, 1] == 1.0 and msk[0, 1] == 1.0
     assert tgt[1, 0] == 1.0 and msk[1, 0] == 1.0
     assert tgt[0, 0] == 0.0 and msk[0, 0] == 1.0
-    assert tgt[1, 1] == 0.0 and msk[1, 1] == 1.0
-    # flat_face with stud / tube_hole / flat_face -> masked (mask=0) without observed contact
+    # Ambiguous tube_hole <-> tube_hole and flat_face combinations -> masked out (mask=0)
+    assert msk[1, 1] == 0.0
     assert msk[2, 0] == 0.0 and msk[2, 1] == 0.0 and msk[2, 2] == 0.0
 
-    # Empirical observed_contact overrides both flat_face and tube_hole<->tube_hole to positive (1, 1)
-    obs = np.zeros((4, 4), dtype=np.float32)
-    obs[2, 0] = 1.0
-    obs[1, 1] = 1.0
-    tgt_obs, msk_obs = build_pose_free_compatibility_targets(
-        roles, valid, roles, valid, observed_contact=obs
+    # Strict cross-placement consistency: identical port pairs under different placements /
+    # observed contact matrices MUST receive bit-identical pose-free compatibility labels!
+    obs_touch = np.zeros((4, 4), dtype=np.float32)
+    obs_touch[2, 0] = 1.0
+    obs_touch[1, 1] = 1.0
+    obs_touch[0, 0] = 1.0
+    obs_none = np.zeros((4, 4), dtype=np.float32)
+    tgt_p1, msk_p1 = build_pose_free_compatibility_targets(
+        roles, valid, roles, valid, observed_contact=obs_touch
     )
-    assert tgt_obs[2, 0] == 1.0 and msk_obs[2, 0] == 1.0
-    assert tgt_obs[1, 1] == 1.0 and msk_obs[1, 1] == 1.0
+    tgt_p2, msk_p2 = build_pose_free_compatibility_targets(
+        roles, valid, roles, valid, observed_contact=obs_none
+    )
+    assert np.array_equal(tgt_p1, tgt_p2) and np.array_equal(msk_p1, msk_p2)
+    assert np.array_equal(tgt_p1, tgt) and np.array_equal(msk_p1, msk)
 
-    # Typical brick (8 studs, 3 tubes, 5 flat faces) must have balanced pos ratio (not ~89%!)
+    # Typical brick (8 studs, 3 tubes, 5 flat faces) must have balanced pos ratio (~43% pos, ~57% neg)
     brick_roles = np.array(
         [ROLE_TO_ID["stud"]] * 8 + [ROLE_TO_ID["tube_hole"]] * 3 + [ROLE_TO_ID["flat_face"]] * 5,
         dtype=np.int64,
