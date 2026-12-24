@@ -179,18 +179,48 @@ class PhysicsVerifier:
     def __init__(self, cfg: VerifierConfig | None = None) -> None:
         self.cfg = cfg or VerifierConfig()
         self._connector_vocab = None
+        self._mesh_gaps = {}
 
     def bind_connector_vocab(self, vocab) -> None:
         """Enable mesh checks only for a vocabulary with cached connectors."""
         if vocab.connector is None:
             raise ValueError("A connector detector is required")
         self._connector_vocab = vocab
+        self._mesh_gaps.clear()
 
     def _pair_gap(self, a, b, boxes_a, boxes_b):
         pen, gap = multi_obb_penetration_and_gap_mm(boxes_a, boxes_b)
-        if self._connector_vocab is not None and pen > self.cfg.penetration_tolerance_mm:
+        if (
+            self._connector_vocab is not None
+            and pen > self.cfg.penetration_tolerance_mm
+        ):
             from creator_base.connectors.contact import mating_gap
-            clearance = mating_gap(self._connector_vocab, a, b, self.cfg.penetration_tolerance_mm)
+
+            vocab = self._connector_vocab
+            if not (
+                0 <= a.vocab_index < len(vocab) and 0 <= b.vocab_index < len(vocab)
+            ):
+                return pen, gap
+
+            def pose_key(part):
+                entry = vocab.get_by_index(part.vocab_index)
+                return (
+                    part.vocab_index,
+                    part.part_id,
+                    id(entry),
+                    id(entry.mesh),
+                    tuple(part.pos_mm),
+                    tuple(part.quat_xyzw),
+                )
+
+            key = (pose_key(a), pose_key(b), self.cfg.penetration_tolerance_mm)
+            if key not in self._mesh_gaps:
+                if len(self._mesh_gaps) >= 4096:
+                    self._mesh_gaps.clear()
+                self._mesh_gaps[key] = mating_gap(
+                    vocab, a, b, self.cfg.penetration_tolerance_mm
+                )
+            clearance = self._mesh_gaps[key]
             if clearance is not None:
                 return max(0., -clearance), max(0., clearance)
         return pen, gap
