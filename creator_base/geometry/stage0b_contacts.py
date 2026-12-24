@@ -50,7 +50,10 @@ _COAXIAL_ROLES: frozenset[int] = frozenset(
 )
 
 # Explicitly incompatible connector role pairs (negative supervision for pose-free compatibility).
-# Pairs in neither COMPATIBLE_ROLE_PAIRS nor INCOMPATIBLE_ROLE_PAIRS are masked out (ignored).
+# Pairs in neither POSE_FREE_COMPATIBLE_ROLE_PAIRS nor INCOMPATIBLE_ROLE_PAIRS — including
+# `(tube_hole, tube_hole)` (ambiguous between brick tubes, hollow studs & pin holes) and
+# `flat_face` rests — are masked out (`mask=0`) so pose-free supervision stays strictly
+# pose-invariant and contradiction-free across all placements.
 INCOMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
     {
         (ROLE_TO_ID["stud"], ROLE_TO_ID["stud"]),
@@ -73,17 +76,33 @@ INCOMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
     }
 )
 
+# Strict interlocking role pairs for pose-free compatibility supervision (excludes non-interlocking
+# `flat_face` rests and ambiguous `tube_hole <-> tube_hole` so pose-free labels stay physically
+# grounded, pose-invariant, and well balanced).
+POSE_FREE_COMPATIBLE_ROLE_PAIRS: frozenset[tuple[int, int]] = frozenset(
+    {
+        (ROLE_TO_ID["stud"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["stud"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["axle_hinge"], ROLE_TO_ID["axle_hinge"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["ball_joint"]),
+        (ROLE_TO_ID["ball_joint"], ROLE_TO_ID["tube_hole"]),
+        (ROLE_TO_ID["tube_hole"], ROLE_TO_ID["ball_joint"]),
+    }
+)
+
 
 def _build_role_compat_lut() -> tuple[np.ndarray, np.ndarray]:
     """Build [6, 6] (target, valid_mask) lookup tables for pose-free role compatibility."""
     n = len(ROLE_TO_ID)
     tgt = np.zeros((n, n), dtype=np.float32)
     mask = np.zeros((n, n), dtype=np.float32)
-    for ra, rb in COMPATIBLE_ROLE_PAIRS:
+    for ra, rb in POSE_FREE_COMPATIBLE_ROLE_PAIRS:
         tgt[ra, rb] = 1.0
         mask[ra, rb] = 1.0
     for ra, rb in INCOMPATIBLE_ROLE_PAIRS:
-        if (ra, rb) not in COMPATIBLE_ROLE_PAIRS:
+        if (ra, rb) not in POSE_FREE_COMPATIBLE_ROLE_PAIRS:
             tgt[ra, rb] = 0.0
             mask[ra, rb] = 1.0
     return tgt, mask
@@ -99,13 +118,19 @@ def build_pose_free_compatibility_targets(
     valid_b: np.ndarray,
     observed_contact: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build three-state (target, mask) [..., Ka, Kb] for pose-free connector compatibility.
+    """Build strictly pose-invariant three-state (target, mask) [..., Ka, Kb] for compatibility.
 
-    - Known physically compatible role pairs -> target=1, mask=1
+    - Known physically compatible interlocking role pairs -> target=1, mask=1
     - Known physically incompatible role pairs -> target=0, mask=1
-    - Uncertain role pairs or padded anchor slots -> mask=0 (ignored in loss)
-    - Any empirically observed real OMR positive contact -> overrides to target=1, mask=1
+    - Ambiguous role pairs (e.g. `tube_hole <-> tube_hole`, `flat_face`) or padded slots -> mask=0
+
+    Note: `observed_contact` is accepted for backward signature compatibility but is intentionally
+    NOT used to override per-placement labels, because the pose-free head cannot see relative pose:
+    overriding labels from a single placement's contact matrix creates contradictory (0 vs 1)
+    supervision for identical `(part_a, port_i, part_b, port_j)` inputs across different placements.
+    Per-placement contact supervision belongs exclusively to the pose-conditioned contact head.
     """
+    _ = observed_contact
     ra = np.asarray(role_a, dtype=np.int64)
     rb = np.asarray(role_b, dtype=np.int64)
     va = np.asarray(valid_a, dtype=bool)
@@ -114,11 +139,6 @@ def build_pose_free_compatibility_targets(
 
     tgt = _ROLE_COMPAT_TGT_NP[ra[..., :, None], rb[..., None, :]].copy()
     mask = (_ROLE_COMPAT_MASK_NP[ra[..., :, None], rb[..., None, :]] * pair_valid.astype(np.float32)).copy()
-
-    if observed_contact is not None:
-        obs = np.asarray(observed_contact, dtype=np.float32) > 0.5
-        tgt = np.where(obs & pair_valid, 1.0, tgt)
-        mask = np.where(obs & pair_valid, 1.0, mask)
     return tgt.astype(np.float32), mask.astype(np.float32)
 
 

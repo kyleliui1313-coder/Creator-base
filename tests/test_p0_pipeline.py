@@ -727,3 +727,84 @@ def test_plan_b_spatial_port_query_variable_length_training_and_engine(tmp_path:
     assert len(res.parts) >= 1 and len(res.actions) >= 1
 
 
+def test_pose_free_compat_balance_and_diagnostics() -> None:
+    """Verify tightened compat LUT, 50/50 class-balanced BCE anti-collapse, and compat_neg_acc logging."""
+    from creator_base.train.losses import class_balanced_masked_bce
+
+    # 1) Tightened pose-free LUT: ambiguous tube<->tube & flat_face<->* are masked (mask=0)
+    roles = np.array(
+        [
+            ROLE_TO_ID["stud"],
+            ROLE_TO_ID["tube_hole"],
+            ROLE_TO_ID["flat_face"],
+            ROLE_TO_ID["axle_hinge"],
+        ],
+        dtype=np.int64,
+    )
+    valid = np.ones(4, dtype=bool)
+    tgt, msk = build_pose_free_compatibility_targets(roles, valid, roles, valid)
+
+    # stud <-> tube_hole -> positive (1, 1); stud <-> stud -> explicit negative (0, 1)
+    assert tgt[0, 1] == 1.0 and msk[0, 1] == 1.0
+    assert tgt[1, 0] == 1.0 and msk[1, 0] == 1.0
+    assert tgt[0, 0] == 0.0 and msk[0, 0] == 1.0
+    # Ambiguous tube_hole <-> tube_hole and flat_face combinations -> masked out (mask=0)
+    assert msk[1, 1] == 0.0
+    assert msk[2, 0] == 0.0 and msk[2, 1] == 0.0 and msk[2, 2] == 0.0
+
+    # Strict cross-placement consistency: identical port pairs under different placements /
+    # observed contact matrices MUST receive bit-identical pose-free compatibility labels!
+    obs_touch = np.zeros((4, 4), dtype=np.float32)
+    obs_touch[2, 0] = 1.0
+    obs_touch[1, 1] = 1.0
+    obs_touch[0, 0] = 1.0
+    obs_none = np.zeros((4, 4), dtype=np.float32)
+    tgt_p1, msk_p1 = build_pose_free_compatibility_targets(
+        roles, valid, roles, valid, observed_contact=obs_touch
+    )
+    tgt_p2, msk_p2 = build_pose_free_compatibility_targets(
+        roles, valid, roles, valid, observed_contact=obs_none
+    )
+    assert np.array_equal(tgt_p1, tgt_p2) and np.array_equal(msk_p1, msk_p2)
+    assert np.array_equal(tgt_p1, tgt) and np.array_equal(msk_p1, msk)
+
+    # Typical brick (8 studs, 3 tubes, 5 flat faces) must have balanced pos ratio (~43% pos, ~57% neg)
+    brick_roles = np.array(
+        [ROLE_TO_ID["stud"]] * 8 + [ROLE_TO_ID["tube_hole"]] * 3 + [ROLE_TO_ID["flat_face"]] * 5,
+        dtype=np.int64,
+    )
+    brick_valid = np.ones(16, dtype=bool)
+    b_tgt, b_msk = build_pose_free_compatibility_targets(
+        brick_roles, brick_valid, brick_roles, brick_valid
+    )
+    pos_ratio = float(b_tgt[b_msk > 0.5].mean())
+    assert 0.25 <= pos_ratio <= 0.60
+
+    # 2) Class-balanced masked BCE penalizes all-positive collapse even on a 90%-positive batch
+    skewed_tgt = torch.tensor([1.0] * 9 + [0.0])
+    skewed_msk = torch.ones(10, dtype=torch.bool)
+    loss_all_pos = class_balanced_masked_bce(torch.full((10,), 4.0), skewed_tgt, skewed_msk)
+    loss_neutral = class_balanced_masked_bce(torch.zeros(10), skewed_tgt, skewed_msk)
+    assert float(loss_all_pos.item()) > float(loss_neutral.item())
+
+    # 3) Plan B eval logs compat_precision, compat_recall, compat_neg_acc, compat_balanced_acc
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer = Stage0BContactTrainer(
+        model.mesh2token,
+        model.stage0_aux or Mesh2TokenStage0AuxHeads(cfg.mesh2token),
+        Stage0BConfig(device="cpu", port_query_mode=True, compat_weight=1.0),
+    )
+    syn = trainer.make_synthetic_stage0b_batch(batch_size=2, num_occ_queries=16, voxel_resolution=16, seed=11)
+    summary = trainer.evaluate_loader([syn], prefix="val", tune_threshold=True)
+    for k in (
+        "val_compat_f1",
+        "val_compat_precision",
+        "val_compat_recall",
+        "val_compat_neg_acc",
+        "val_compat_balanced_acc",
+    ):
+        assert k in summary and 0.0 <= summary[k] <= 1.0
+
+
+

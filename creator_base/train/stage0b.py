@@ -50,6 +50,7 @@ from creator_base.models.mesh2token import Mesh2Token, Mesh2TokenStage0AuxHeads
 from creator_base.train.losses import (
     LossBreakdown,
     align_contact_heatmap_targets,
+    class_balanced_masked_bce,
     match_anchors_hungarian,
     stage0_mesh2token_loss,
 )
@@ -809,8 +810,15 @@ def summarize_validation(metrics: dict[str, list[float]]) -> dict[str, float]:
         cfp = float(sum(metrics.get("compat_fp", [])))
         cfn = float(sum(metrics.get("compat_fn", [])))
         ctn = float(sum(metrics.get("compat_tn", [])))
+        c_prec = ctp / max(1.0, ctp + cfp)
+        c_rec = ctp / max(1.0, ctp + cfn)
+        c_neg_acc = ctn / max(1.0, ctn + cfp)
         summary["val_compat_f1"] = 2.0 * ctp / max(1.0, 2.0 * ctp + cfp + cfn)
         summary["val_compat_acc"] = (ctp + ctn) / max(1.0, ctp + ctn + cfp + cfn)
+        summary["val_compat_precision"] = c_prec
+        summary["val_compat_recall"] = c_rec
+        summary["val_compat_neg_acc"] = c_neg_acc
+        summary["val_compat_balanced_acc"] = 0.5 * (c_rec + c_neg_acc)
     return summary
 
 
@@ -1170,10 +1178,9 @@ class Stage0BContactTrainer:
                             else pair_valid
                         )
                         if bool(c_msk.any()):
-                            raw_cp = F.binary_cross_entropy_with_logits(
-                                compat_logits, compat_targets.float(), reduction="none"
+                            l_cp = class_balanced_masked_bce(
+                                compat_logits, compat_targets.float(), c_msk
                             )
-                            l_cp = raw_cp[c_msk].mean()
                             total = total + float(self.cfg.compat_weight) * l_cp
                             terms["compat_bce"] = float(l_cp.item())
 
@@ -1398,8 +1405,15 @@ class Stage0BContactTrainer:
                             metrics["compat_fp"] = cfp
                             metrics["compat_fn"] = cfn
                             metrics["compat_tn"] = ctn
+                            c_prec = ctp / max(ctp + cfp, 1.0)
+                            c_rec = ctp / max(ctp + cfn, 1.0)
+                            c_neg_acc = ctn / max(ctn + cfp, 1.0)
                             metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
                             metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+                            metrics["compat_precision"] = c_prec
+                            metrics["compat_recall"] = c_rec
+                            metrics["compat_neg_acc"] = c_neg_acc
+                            metrics["compat_balanced_acc"] = 0.5 * (c_rec + c_neg_acc)
 
                 if role_hits:
                     acc_val = float(np.mean(role_hits))
@@ -1540,8 +1554,15 @@ class Stage0BContactTrainer:
                             metrics["compat_fp"] = cfp
                             metrics["compat_fn"] = cfn
                             metrics["compat_tn"] = ctn
+                            c_prec = ctp / max(ctp + cfp, 1.0)
+                            c_rec = ctp / max(ctp + cfn, 1.0)
+                            c_neg_acc = ctn / max(ctn + cfp, 1.0)
                             metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
                             metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+                            metrics["compat_precision"] = c_prec
+                            metrics["compat_recall"] = c_rec
+                            metrics["compat_neg_acc"] = c_neg_acc
+                            metrics["compat_balanced_acc"] = 0.5 * (c_rec + c_neg_acc)
 
                 if all_pos_errs:
                     metrics["anchor_pos_mae_mm"] = float(np.mean(all_pos_errs))
@@ -1851,8 +1872,12 @@ class Stage0BContactTrainer:
                 if out_path is not None:
                     self.save_checkpoint(out_path / "last_stage0b.pt", epoch=epoch, metrics=val_summary)
                     if self.cfg.port_query_mode and val_summary:
-                        score = -(
+                        compat_score = 0.5 * (
                             float(val_summary.get("val_compat_f1", 0.0))
+                            + float(val_summary.get("val_compat_balanced_acc", 0.0))
+                        )
+                        score = -(
+                            compat_score
                             + float(val_summary.get("val_port_role_acc", 0.0))
                             + 0.5 * float(val_summary.get("val_cal_contact_f1", 0.0))
                         )

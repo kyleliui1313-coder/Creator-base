@@ -35,6 +35,7 @@ from creator_base.geometry.stage0b_anchors import (
 from creator_base.geometry.stage0b_contacts import (
     COMPATIBLE_ROLE_PAIRS,
     INCOMPATIBLE_ROLE_PAIRS,
+    POSE_FREE_COMPATIBLE_ROLE_PAIRS,
     ContactPairRecord,
     PlacedPartInstance,
     anchors_to_world,
@@ -51,6 +52,7 @@ __all__ = [
     "ContactPairRecord",
     "INCOMPATIBLE_ROLE_PAIRS",
     "LDU_TO_MM",
+    "POSE_FREE_COMPATIBLE_ROLE_PAIRS",
     "PartAnchors",
     "PlacedPartInstance",
     "ROLE_TO_ID",
