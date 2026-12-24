@@ -71,7 +71,11 @@ from creator_base.train.stages import (
     ZeroLeakageFilter,
     _to_device,
 )
-from creator_base.verifier.physics_verifier import PhysicsVerifier
+from creator_base.verifier.physics_verifier import (
+    PhysicsVerifier,
+    multi_obb_penetration_and_gap_mm,
+    part_to_obbs,
+)
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab, VocabPartEntry
 
 
@@ -93,7 +97,85 @@ def _connector_role_to_anchor_role(pilot_role: int) -> int:
     return ROLE_TO_ID[roles.get(int(pilot_role), "flat_face")]
 
 
-def _pilot_ports(connector, mesh, centroid):
+def _expand_bidirectional_axial_ports(ports: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Duplicate undirected axial Technic ports (role 3=bore, 4=pin, 5=axle) with `-normal` twins.
+
+    Ensures both axial entry directions share an identical opposing-normal encoding across
+    Stage 1 training (`build_stage1_part_bank`) and inference (`to_dynamic_vocab`), preserving
+    coaxial Technic samples without 180-deg contact-manifold flips.
+    """
+    expanded = list(ports)
+    for port in ports:
+        role = int(port.get("role", -1))
+        if role not in (3, 4, 5):
+            continue
+        pt = np.asarray(port["point"], dtype=np.float32)
+        nrm = np.asarray(port["normal"], dtype=np.float32)
+        # Skip if an opposite-direction twin of the same role already exists at the same location
+        has_opposite = False
+        for other in expanded:
+            if int(other.get("role", -1)) != role:
+                continue
+            o_pt = np.asarray(other["point"], dtype=np.float32)
+            o_nrm = np.asarray(other["normal"], dtype=np.float32)
+            if float(np.linalg.norm(o_pt - pt)) <= 0.5 and float(np.dot(o_nrm, nrm)) <= -0.95:
+                has_opposite = True
+                break
+        if has_opposite:
+            continue
+        twin = dict(port)
+        twin["point"] = pt.copy()
+        twin["normal"] = (-nrm).astype(np.float32)
+        if isinstance(twin.get("feature"), torch.Tensor):
+            twin["feature"] = twin["feature"].detach().cpu().clone()
+        twin["axial_flipped"] = True
+        expanded.append(twin)
+    return expanded
+
+
+def _expand_ldraw_axial_anchors(
+    pos_mm: np.ndarray,
+    normal: np.ndarray,
+    role_ids: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Append `-normal` twins for undirected LDraw axial connectors (axles & horizontal bores)."""
+    pos_list = [pos_mm]
+    nrm_list = [normal]
+    role_list = [role_ids]
+    extra_p: list[np.ndarray] = []
+    extra_n: list[np.ndarray] = []
+    extra_r: list[int] = []
+    axle_id = ROLE_TO_ID["axle_hinge"]
+    hole_id = ROLE_TO_ID["tube_hole"]
+    for i in range(len(role_ids)):
+        r = int(role_ids[i])
+        nrm = normal[i]
+        is_axial = (r == axle_id) or (r == hole_id and abs(float(nrm[1])) < 0.9)
+        if not is_axial:
+            continue
+        pt = pos_mm[i]
+        has_opp = False
+        for j in range(len(role_ids)):
+            if int(role_ids[j]) == r and float(np.linalg.norm(pos_mm[j] - pt)) <= 0.5:
+                if float(np.dot(normal[j], nrm)) <= -0.95:
+                    has_opp = True
+                    break
+        if not has_opp:
+            extra_p.append(pt.copy())
+            extra_n.append((-nrm).astype(np.float32))
+            extra_r.append(r)
+    if extra_p:
+        pos_list.append(np.stack(extra_p, axis=0))
+        nrm_list.append(np.stack(extra_n, axis=0))
+        role_list.append(np.array(extra_r, dtype=np.int64))
+    return (
+        np.concatenate(pos_list, axis=0).astype(np.float32),
+        np.concatenate(nrm_list, axis=0).astype(np.float32),
+        np.concatenate(role_list, axis=0).astype(np.int64),
+    )
+
+
+def _pilot_ports(connector, mesh, centroid, *, bidirectional_axial: bool = True):
     ports = []
     for raw in connector.ports(mesh.vertices, mesh.faces):
         port = dict(raw, point=np.asarray(raw["point"], dtype=np.float32) - centroid)
@@ -101,6 +183,8 @@ def _pilot_ports(connector, mesh, centroid):
         if isinstance(port.get("feature"), torch.Tensor):
             port["feature"] = port["feature"].detach().cpu().clone()
         ports.append(port)
+    if bidirectional_axial:
+        ports = _expand_bidirectional_axial_ports(ports)
     return ports
 
 
@@ -254,10 +338,12 @@ class Stage1PartBank:
                                 )
                                 valid = np.flatnonzero(full_anc.valid_mask)
                                 if len(valid):
-                                    upgrade = (
-                                        full_anc.pos_mm[valid] + (full_anc.centroid_mm - c_mm),
-                                        full_anc.normal[valid],
+                                    pp_exp, pn_exp, _ = _expand_ldraw_axial_anchors(
+                                        (full_anc.pos_mm[valid] + (full_anc.centroid_mm - c_mm)).astype(np.float32),
+                                        full_anc.normal[valid].astype(np.float32),
+                                        full_anc.role_ids[valid].astype(np.int64),
                                     )
+                                    upgrade = (pp_exp, pn_exp)
                             if upgrade is not None:
                                 # Legacy banks may need new port features. Always retain e_vocab.
                                 sampled = sample_part_surface(
@@ -445,8 +531,11 @@ def build_stage1_part_bank(
                                 if len(v_idx) > 0:
                                     # Re-align to parts_cache centroid_mm for exact coordinate continuity
                                     delta_c = (full_anc.centroid_mm - c_mm).astype(np.float32)
-                                    pp_np = (full_anc.pos_mm[v_idx] + delta_c).astype(np.float32)
-                                    pn_np = full_anc.normal[v_idx].astype(np.float32)
+                                    pp_np, pn_np, roles_np = _expand_ldraw_axial_anchors(
+                                        (full_anc.pos_mm[v_idx] + delta_c).astype(np.float32),
+                                        full_anc.normal[v_idx].astype(np.float32),
+                                        full_anc.role_ids[v_idx].astype(np.int64),
+                                    )
                                     pq_u = encoder.query_ports(
                                         single_out,
                                         torch.from_numpy(pp_np).unsqueeze(0).to(dev),
@@ -456,7 +545,7 @@ def build_stage1_part_bank(
                                     port_nrm_t = pq_u.anchor_normal[0].detach().float().cpu()
                                     port_tl_t = pq_u.anchor_type_logits[0].detach().float().cpu()
                                     port_ft_t = pq_u.anchor_feat[0].detach().float().cpu()
-                                    port_roles_np = full_anc.role_ids[v_idx].astype(np.int64).copy()
+                                    port_roles_np = roles_np
                                     ports_source = "ldraw_unbounded"
                         except (ValueError, OSError):
                             pass
@@ -501,6 +590,45 @@ def build_stage1_part_bank(
     return Stage1PartBank(part_ids=part_ids, e_vocab=e_vocab, entries=entries)
 
 
+def _roundtrip_pose_error(
+    parent_pos_mm: np.ndarray,
+    parent_quat_xyzw: np.ndarray,
+    parent_anchor_pos_mm: np.ndarray,
+    parent_anchor_normal: np.ndarray,
+    child_pos_mm: np.ndarray,
+    child_quat_xyzw: np.ndarray,
+    child_anchor_pos_mm: np.ndarray,
+    child_anchor_normal: np.ndarray,
+    max_delta_mm: float = 2.0,
+) -> tuple[float, float]:
+    """Compute world-space `(rot_err_deg, pos_err_mm)` after inverse->forward contact-manifold round-trip."""
+    cs, delta = world_pose_to_contact_manifold(
+        parent_pos_mm=parent_pos_mm,
+        parent_quat_xyzw=parent_quat_xyzw,
+        parent_anchor_pos_mm=parent_anchor_pos_mm,
+        parent_anchor_normal=parent_anchor_normal,
+        child_pos_mm=child_pos_mm,
+        child_quat_xyzw=child_quat_xyzw,
+        child_anchor_pos_mm=child_anchor_pos_mm,
+        child_anchor_normal=child_anchor_normal,
+    )
+    delta_c = np.clip(delta, -float(max_delta_mm), float(max_delta_mm)).astype(np.float32)
+    pw_rt, qw_rt, _ = contact_manifold_to_world_pose(
+        parent_pos_mm=parent_pos_mm,
+        parent_quat_xyzw=parent_quat_xyzw,
+        parent_anchor_pos_mm=parent_anchor_pos_mm,
+        parent_anchor_normal=parent_anchor_normal,
+        child_anchor_pos_mm=child_anchor_pos_mm,
+        child_anchor_normal=child_anchor_normal,
+        cos_theta=float(cs[0]),
+        sin_theta=float(cs[1]),
+        delta_mm=delta_c,
+    )
+    rot_err = _rot_err_deg(qw_rt, child_quat_xyzw)
+    pos_err = float(np.linalg.norm(pw_rt - np.asarray(child_pos_mm, dtype=np.float32)))
+    return rot_err, pos_err
+
+
 def _match_bank_contact_pair(
     parent_pos_mm: np.ndarray,
     parent_quat_xyzw: np.ndarray,
@@ -511,6 +639,8 @@ def _match_bank_contact_pair(
     dist_tol_mm: float = 1.5,
     normal_dot_max: float = -0.85,
     require_opposing: bool = False,
+    select_min_pose_error: bool = False,
+    max_delta_mm: float = 2.0,
 ) -> tuple[int, int, float] | None:
     """Find best physically mating (parent_port_idx, child_port_idx, dist_mm) in pre-encoded bank."""
     p_loc = parent_entry["port_pos_mm"].numpy().astype(np.float64)
@@ -539,14 +669,9 @@ def _match_bank_contact_pair(
     coaxial_opp = (dist <= 2.0) & (dot <= -0.90)
     coaxial_any = (dist <= 2.0) & (np.abs(dot) >= 0.90)
     coaxial = coaxial_opp if require_opposing else coaxial_any
-    best = None
-    best_rank = (2, float("inf"))
+
+    candidates: list[tuple[int, int, float, bool]] = []
     for ia, ib in zip(*np.nonzero(opposing | coaxial)):
-        d = float(dist[ia, ib])
-        is_opp = bool(dot[ia, ib] <= normal_dot_max)
-        rank = (0 if is_opp else 1, d)
-        if rank >= best_rank:
-            continue
         roles = (int(p_roles[ia]), int(c_roles[ib]))
         if p_ports and c_ports:
             pa, cb = p_ports[ia], c_ports[ib]
@@ -558,9 +683,41 @@ def _match_bank_contact_pair(
                 continue
             allow_coaxial = all(role in (1, 2) for role in roles)
         if opposing[ia, ib] or (allow_coaxial and coaxial[ia, ib]):
+            is_opp = bool(dot[ia, ib] <= normal_dot_max)
+            candidates.append((int(ia), int(ib), float(dist[ia, ib]), is_opp))
+
+    if not candidates:
+        return None
+    if len(candidates) == 1 or not select_min_pose_error:
+        best_ia, best_ib, best_d, _ = min(candidates, key=lambda c: (0 if c[3] else 1, c[2]))
+        return (best_ia, best_ib, best_d)
+
+    best_cand = None
+    best_rank = None
+    for ia, ib, d, is_opp in candidates:
+        rot_err, pos_err = _roundtrip_pose_error(
+            parent_pos_mm=parent_pos_mm,
+            parent_quat_xyzw=parent_quat_xyzw,
+            parent_anchor_pos_mm=p_loc[ia].astype(np.float32),
+            parent_anchor_normal=p_nrm[ia].astype(np.float32),
+            child_pos_mm=child_pos_mm,
+            child_quat_xyzw=child_quat_xyzw,
+            child_anchor_pos_mm=c_loc[ib].astype(np.float32),
+            child_anchor_normal=c_nrm[ib].astype(np.float32),
+            max_delta_mm=max_delta_mm,
+        )
+        rank = (
+            0 if is_opp else 1,
+            round(rot_err, 2),
+            round(pos_err, 3),
+            round(d, 4),
+            ia,
+            ib,
+        )
+        if best_rank is None or rank < best_rank:
             best_rank = rank
-            best = (int(ia), int(ib), d)
-    return best
+            best_cand = (ia, ib, d)
+    return best_cand
 
 
 def _parse_omr_placed_sequence(
@@ -646,11 +803,12 @@ def _extract_assembly_stage1_steps(
         c_entry = part_bank.entries[child["vocab_idx"]]
         window = built[-max_prior_parts:]
 
-        # Find closest physically mating parent in recent prior assembly (prefer most recent on tie).
-        # Require opposing normals so `contact_manifold_to_world_pose` is exact (no 180-deg flip).
+        # Find best physically mating parent in recent prior assembly (prefer minimal pose
+        # reconstruction error, then smallest port distance, then most recent on tie).
+        # Bidirectional axial twins guarantee opposing normals without losing Technic samples.
         best_parent_j: int | None = None
         best_pair: tuple[int, int] | None = None
-        best_d = float("inf")
+        best_parent_rank: tuple[float, float, float] | None = None
         for j in range(len(window) - 1, -1, -1):
             cand_p = window[j]
             # Fast sphere pre-filter before port pairwise check
@@ -660,20 +818,36 @@ def _extract_assembly_stage1_steps(
             ) + 4.0
             if float(np.linalg.norm(cand_p["pos_mm"] - child["pos_mm"])) > rad_sum:
                 continue
+            cand_p_entry = part_bank.entries[cand_p["vocab_idx"]]
             m = _match_bank_contact_pair(
                 cand_p["pos_mm"],
                 cand_p["quat_xyzw"],
-                part_bank.entries[cand_p["vocab_idx"]],
+                cand_p_entry,
                 child["pos_mm"],
                 child["quat_xyzw"],
                 c_entry,
                 dist_tol_mm=dist_tol_mm,
                 require_opposing=True,
+                select_min_pose_error=True,
+                max_delta_mm=max_delta_mm,
             )
-            if m is not None and m[2] < best_d - 1e-4:
-                best_d = m[2]
-                best_parent_j = j
-                best_pair = (m[0], m[1])
+            if m is not None:
+                rot_err, pos_err = _roundtrip_pose_error(
+                    parent_pos_mm=cand_p["pos_mm"],
+                    parent_quat_xyzw=cand_p["quat_xyzw"],
+                    parent_anchor_pos_mm=cand_p_entry["port_pos_mm"][m[0]].numpy(),
+                    parent_anchor_normal=cand_p_entry["port_normal"][m[0]].numpy(),
+                    child_pos_mm=child["pos_mm"],
+                    child_quat_xyzw=child["quat_xyzw"],
+                    child_anchor_pos_mm=c_entry["port_pos_mm"][m[1]].numpy(),
+                    child_anchor_normal=c_entry["port_normal"][m[1]].numpy(),
+                    max_delta_mm=max_delta_mm,
+                )
+                p_rank = (round(rot_err, 1), round(pos_err, 2), round(m[2], 4))
+                if best_parent_rank is None or p_rank < best_parent_rank:
+                    best_parent_rank = p_rank
+                    best_parent_j = j
+                    best_pair = (m[0], m[1])
 
         if best_parent_j is not None and best_pair is not None:
             parent = window[best_parent_j]
@@ -1988,6 +2162,7 @@ def diagnose_stage1_pose(
     l0_l1_rot_errs: list[float] = []
     parallel_coaxial_count = 0
     non_stud_socket_l0_fail = 0
+    l0_collision_skip_reasons: Counter[str] = Counter()
     failure_cases: list[dict[str, Any]] = []
 
     evaluated = 0
@@ -2040,8 +2215,8 @@ def diagnose_stage1_pose(
         c_a_pos = c_pos_all[cb_idx].cpu().numpy()
         c_a_nrm = c_nrm_all[cb_idx].cpu().numpy()
 
-        def _check_world_pose(pw: np.ndarray, qw: np.ndarray) -> Any:
-            cand = engine._make_part_state(
+        def _make_cand(pw: np.ndarray, qw: np.ndarray) -> AssemblyPartState:
+            return engine._make_part_state(
                 entry=child_ve,
                 instance_id=len(prior_parts),
                 pos_mm=pw,
@@ -2052,7 +2227,9 @@ def diagnose_stage1_pose(
                 grounded=False,
                 subassembly_id="root",
             )
-            return verifier.check_placement(cand, prior_parts)
+
+        def _check_world_pose(pw: np.ndarray, qw: np.ndarray) -> Any:
+            return verifier.check_placement(_make_cand(pw, qw), prior_parts)
 
         def _check_pose(cs_vec: np.ndarray, d_vec: np.ndarray) -> tuple[Any, np.ndarray, np.ndarray]:
             pw, qw, _ = contact_manifold_to_world_pose(
@@ -2087,7 +2264,8 @@ def diagnose_stage1_pose(
         if raw_pose is not None:
             pw_l0, qw_l0 = raw_pose
             steps_with_l0 += 1
-            chk_l0 = _check_world_pose(pw_l0, qw_l0)
+            cand_l0 = _make_cand(pw_l0, qw_l0)
+            chk_l0 = verifier.check_placement(cand_l0, prior_parts)
             _record(b_l0, chk_l0, 0.0)
             pos_err = float(np.linalg.norm(pw_l1 - pw_l0))
             rot_err = _rot_err_deg(qw_l1, qw_l0)
@@ -2107,12 +2285,69 @@ def diagnose_stage1_pose(
                 l0_fail_l1_pass += 1
             else:
                 l0_fail_l1_fail += 1
+            l0_colliders: list[dict[str, Any]] = []
             if not chk_l0.valid:
                 if p_pilot_role is not None and c_pilot_role is not None:
                     if {p_pilot_role, c_pilot_role} != {1, 2}:
                         non_stud_socket_l0_fail += 1
                 elif {p_role_id, c_role_id} != {0, 1}:
                     non_stud_socket_l0_fail += 1
+                if chk_l0.colliding_indices:
+                    cand_l0_obbs = part_to_obbs(cand_l0)
+                    inspect_fn = None
+                    if vocab.connector is not None:
+                        from creator_base.connectors.contact import inspect_mating_gap as inspect_fn
+
+                    for c_idx in chk_l0.colliding_indices:
+                        other = prior_parts[int(c_idx)]
+                        obb_pen, obb_gap = multi_obb_penetration_and_gap_mm(
+                            cand_l0_obbs, part_to_obbs(other)
+                        )
+                        if inspect_fn is not None:
+                            fg = inspect_fn(
+                                vocab, cand_l0, other, verifier.cfg.penetration_tolerance_mm
+                            )
+                        else:
+                            fg = {
+                                "has_stud_socket_fine_check": True,
+                                "has_axial_fine_check": False,
+                                "mating_gap_triggered": False,
+                                "mesh_clearance_mm": None,
+                                "skip_reason": "missing_mesh_or_connector",
+                                "closest_stud_socket_dist_mm": None,
+                                "closest_stud_socket_angle_deg": None,
+                                "closest_stud_socket_width_metric": None,
+                                "closest_stud_socket_affinity": None,
+                                "closest_axial_dist_mm": None,
+                                "closest_axial_angle_deg": None,
+                                "closest_axial_roles": None,
+                            }
+                        skip_reason = str(fg["skip_reason"])
+                        l0_collision_skip_reasons[skip_reason] += 1
+                        mesh_clr = fg["mesh_clearance_mm"]
+                        l0_colliders.append(
+                            {
+                                "prior_idx": int(c_idx),
+                                "is_focus_parent": bool(int(c_idx) == focus_j),
+                                "part_id": str(other.part_id),
+                                "obb_penetration_mm": round(float(obb_pen), 4),
+                                "obb_gap_mm": round(float(obb_gap), 4),
+                                "mating_gap_triggered": bool(fg["mating_gap_triggered"]),
+                                "mesh_clearance_mm": (
+                                    round(float(mesh_clr), 4) if mesh_clr is not None else None
+                                ),
+                                "skip_reason": skip_reason,
+                                "has_stud_socket_fine_check": bool(fg["has_stud_socket_fine_check"]),
+                                "has_axial_fine_check": bool(fg["has_axial_fine_check"]),
+                                "closest_stud_socket_dist_mm": fg["closest_stud_socket_dist_mm"],
+                                "closest_stud_socket_angle_deg": fg["closest_stud_socket_angle_deg"],
+                                "closest_stud_socket_width_metric": fg["closest_stud_socket_width_metric"],
+                                "closest_stud_socket_affinity": fg["closest_stud_socket_affinity"],
+                                "closest_axial_dist_mm": fg["closest_axial_dist_mm"],
+                                "closest_axial_angle_deg": fg["closest_axial_angle_deg"],
+                                "closest_axial_roles": fg["closest_axial_roles"],
+                            }
+                        )
             if (not chk_l0.valid or not chk_l1.valid) and len(failure_cases) < 32:
                 failure_cases.append(
                     {
@@ -2127,6 +2362,7 @@ def diagnose_stage1_pose(
                         "gt_delta_norm_mm": round(gt_dnorm, 4),
                         "l0_valid": bool(chk_l0.valid),
                         "l0_reason": str(chk_l0.reason),
+                        "l0_colliders": l0_colliders,
                         "l1_valid": bool(chk_l1.valid),
                         "l1_reason": str(chk_l1.reason),
                         "l0_l1_pos_err_mm": round(pos_err, 4),
@@ -2298,6 +2534,9 @@ def diagnose_stage1_pose(
             "max_l0_l1_rot_err_deg": float(np.max(l0_l1_rot_errs)) if l0_l1_rot_errs else 0.0,
             "parallel_coaxial_count": parallel_coaxial_count,
             "non_stud_socket_l0_fail_count": non_stud_socket_l0_fail,
+            "has_stud_socket_fine_check": True,
+            "has_axial_fine_check": False,
+            "l0_collision_skip_reasons": dict(sorted(l0_collision_skip_reasons.items())),
         },
         "L1_gt_all": _summarize(b_l1),
         "L2_gt_ports_model_pose": _summarize(b_l2),

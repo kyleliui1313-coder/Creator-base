@@ -557,6 +557,9 @@ def test_pilot_bank_roundtrip_keeps_training_embeddings(tmp_path, monkeypatch):
     rec = bank.entries[0]
     assert rec["pilot_ports"][0]["kind"] == "round_bore"
     assert rec["pilot_ports"][0]["section_width"] == 4.8
+    assert len(rec["pilot_ports"]) == 2
+    np.testing.assert_allclose(rec["pilot_ports"][0]["normal"], [0., 1., 0.])
+    np.testing.assert_allclose(rec["pilot_ports"][1]["normal"], [0., -1., 0.])
     bank.e_vocab.fill_(0.125)
 
     def unexpected(*args, **kwargs):
@@ -568,11 +571,15 @@ def test_pilot_bank_roundtrip_keeps_training_embeddings(tmp_path, monkeypatch):
         row = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
         assert torch.equal(row.e_part, bank.e_vocab[0])
         assert torch.equal(row.anchor_feat, rec["port_feat"])
+        assert len(row.ports) == 2
         np.testing.assert_array_equal(row.ports[0]["point"], [0., -1., -2.])
+        np.testing.assert_allclose(row.ports[1]["normal"], [0., -1., 0.])
     del rec["pilot_ports"]
     legacy = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
     assert torch.equal(legacy.e_part, bank.e_vocab[0])
-    assert len(legacy.ports) == 1
+    assert len(legacy.ports) == 2
+    np.testing.assert_allclose(legacy.ports[0]["normal"], [0., 1., 0.])
+    np.testing.assert_allclose(legacy.ports[1]["normal"], [0., -1., 0.])
 
 
 def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> None:
@@ -641,6 +648,9 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
     assert rep["L0_vs_L1_audit"]["max_l0_l1_pos_err_mm"] < 1e-2
     assert rep["L0_vs_L1_audit"]["max_l0_l1_rot_err_deg"] < 0.1
     assert rep["L0_vs_L1_audit"]["parallel_coaxial_count"] == 0
+    assert rep["L0_vs_L1_audit"]["has_stud_socket_fine_check"] is True
+    assert rep["L0_vs_L1_audit"]["has_axial_fine_check"] is False
+    assert isinstance(rep["L0_vs_L1_audit"]["l0_collision_skip_reasons"], dict)
     for lvl in (
         "L0_raw_omr",
         "L1_gt_all",
@@ -735,4 +745,238 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
         assert ir2 is None
         assert int(engine.last_step_diagnostics["skipped_failed_memory"]) == tried_before
         assert int(engine.last_step_diagnostics["model_candidates_tried"]) == 0
+
+
+def test_bidirectional_axial_ports_preserve_technic_without_flip() -> None:
+    """Bidirectional axial twins preserve parallel pin/axle/hole matings under require_opposing with ~0 deg error."""
+    import math
+
+    from creator_base.geometry.stage0b_anchors import ROLE_TO_ID
+    from creator_base.train.stage1 import (
+        _connector_role_to_anchor_role,
+        _expand_bidirectional_axial_ports,
+        _expand_ldraw_axial_anchors,
+        _match_bank_contact_pair,
+        _roundtrip_pose_error,
+    )
+
+    def _entry_from_pilot(raw_ports: list[dict], *, include_pilot: bool) -> dict:
+        ports = _expand_bidirectional_axial_ports(raw_ports)
+        entry = {
+            "port_pos_mm": torch.tensor(np.stack([p["point"] for p in ports]), dtype=torch.float32),
+            "port_normal": torch.tensor(np.stack([p["normal"] for p in ports]), dtype=torch.float32),
+            "port_roles": np.array(
+                [_connector_role_to_anchor_role(p["role"]) for p in ports], dtype=np.int64
+            ),
+        }
+        if include_pilot:
+            entry["pilot_ports"] = ports
+        return entry
+
+    # Stud/socket (role 1/2) must NOT be duplicated
+    stud_ports = _expand_bidirectional_axial_ports(
+        [dict(role=1, point=np.zeros(3, dtype=np.float32), normal=np.array([0., 1., 0.], dtype=np.float32))]
+    )
+    assert len(stud_ports) == 1
+
+    raw_pin = [dict(role=4, kind="pin", width=4.8, section_width=4.8,
+                    point=np.array([0., 0., 0.], dtype=np.float32),
+                    normal=np.array([1., 0., 0.], dtype=np.float32))]
+    raw_hole = [dict(role=3, kind="round_bore", width=4.8, section_width=4.8,
+                     point=np.array([0., 0., 0.], dtype=np.float32),
+                     normal=np.array([1., 0., 0.], dtype=np.float32))]
+    raw_axle = [dict(role=5, kind="axle", width=4.8, section_width=4.8,
+                     point=np.array([0., 0., 0.], dtype=np.float32),
+                     normal=np.array([0., 0., 1.], dtype=np.float32))]
+    raw_cross = [dict(role=3, kind="cross_bore", width=4.8, section_width=4.8,
+                      point=np.array([0., 0., 0.], dtype=np.float32),
+                      normal=np.array([0., 0., 1.], dtype=np.float32))]
+
+    q_id = np.array([0., 0., 0., 1.], dtype=np.float32)
+    # Non-trivial 90-deg roll around mating axis X for pin->hole
+    q_roll_x = np.array([math.sin(math.pi / 4), 0., 0., math.cos(math.pi / 4)], dtype=np.float32)
+    z0 = np.zeros(3, dtype=np.float32)
+
+    # Always test role-level bidirectional axial matching (works without embreex)
+    modes = [False]
+    try:
+        import trimesh.ray.ray_pyembree  # noqa: F401
+        modes.append(True)
+    except ImportError:
+        pass
+
+    for include_pilot in modes:
+        pin_entry = _entry_from_pilot(raw_pin, include_pilot=include_pilot)
+        hole_entry = _entry_from_pilot(raw_hole, include_pilot=include_pilot)
+        axle_entry = _entry_from_pilot(raw_axle, include_pilot=include_pilot)
+        cross_entry = _entry_from_pilot(raw_cross, include_pilot=include_pilot)
+        assert len(pin_entry["port_roles"]) == 2
+        assert len(hole_entry["port_roles"]) == 2
+
+        for parent, child, q_c in ((pin_entry, hole_entry, q_roll_x), (axle_entry, cross_entry, q_id)):
+            m = _match_bank_contact_pair(
+                z0, q_id, parent, z0, q_c, child, require_opposing=True, select_min_pose_error=True
+            )
+            assert m is not None
+            ia, ib, d = m
+            assert d < 1e-4
+            rot_err, pos_err = _roundtrip_pose_error(
+                z0, q_id,
+                parent["port_pos_mm"][ia].numpy(), parent["port_normal"][ia].numpy(),
+                z0, q_c,
+                child["port_pos_mm"][ib].numpy(), child["port_normal"][ib].numpy(),
+            )
+            assert rot_err < 1e-2
+            assert pos_err < 1e-3
+
+    # LDraw-only axial anchor expansion duplicates horizontal holes & axles, leaves vertical studs untouched
+    p_in = np.array([[0., 0., 0.], [4., 0., 0.], [8., 0., 0.]], dtype=np.float32)
+    n_in = np.array([[0., 1., 0.], [1., 0., 0.], [0., 0., 1.]], dtype=np.float32)
+    r_in = np.array([ROLE_TO_ID["stud"], ROLE_TO_ID["tube_hole"], ROLE_TO_ID["axle_hinge"]], dtype=np.int64)
+    p_out, n_out, r_out = _expand_ldraw_axial_anchors(p_in, n_in, r_in)
+    assert len(r_out) == 5
+    np.testing.assert_allclose(n_out[3], [-1., 0., 0.])
+    np.testing.assert_allclose(n_out[4], [0., 0., -1.])
+
+
+def test_l0_collision_forensics_reports_collider_and_skip_reason(tmp_path: Path) -> None:
+    """L0 collision forensics reports exact colliding part_id, OBB penetration, skip_reason, and axial capability."""
+    from creator_base.train.stage1 import diagnose_stage1_pose
+
+    torch.manual_seed(7)
+    lib = tmp_path / "ldraw"
+    _write_ldraw_primitives(lib)
+    _write_ldraw_brick(lib / "parts" / "3001.dat", 2, 4, 3)
+    _write_ldraw_brick(lib / "parts" / "3003.dat", 2, 2, 3)
+
+    omr = tmp_path / "omr"
+    omr.mkdir()
+    (omr / "1001-1.ldr").write_text(
+        "\n".join(
+            [
+                "1 4 0 0 0    1 0 0 0 1 0 0 0 1 3001.dat",
+                "0 STEP",
+                "1 1 0 -24 0  1 0 0 0 1 0 0 0 1 3003.dat",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    s0b_dir = tmp_path / "s0b"
+    prepare_stage0b_dataset(
+        ldraw_dir=lib, omr_dir=omr, out_dir=s0b_dir, num_replay_queries=8, voxel_resolution=16, seed=7
+    )
+    model = Creator2Model(Creator2Config()).eval()
+    s1_dir = tmp_path / "s1"
+    prepare_stage1_dataset(
+        omr_dir=omr,
+        parts_cache_path=s0b_dir / "parts_cache.pt",
+        stage0b_ckpt=None,
+        out_dir=s1_dir,
+        encoder=model.mesh2token,
+        ldraw_dir=lib,
+        device="cpu",
+        seed=7,
+    )
+    bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
+    vocab = bank.to_dynamic_vocab(model.mesh2token, device="cpu", ldraw_dir=lib)
+    steps = torch.load(s1_dir / "steps_train.pt", map_location="cpu", weights_only=False)
+
+    # Shift L0 child 2.0 mm downward into parent brick to force deterministic L0 penetration
+    bad_step = dict(steps[0])
+    bad_step["child_pos_mm"] = np.asarray(bad_step["child_pos_mm"], dtype=np.float32).copy()
+    bad_step["child_pos_mm"][1] -= 2.0
+
+    rep = diagnose_stage1_pose(
+        model=model, vocab=vocab, steps=[bad_step], part_bank=bank, max_steps=1, device="cpu"
+    )
+    assert rep["L0_raw_omr"]["penetration"] == 1
+    assert rep["L0_vs_L1_audit"]["has_axial_fine_check"] is False
+    assert rep["L0_vs_L1_audit"]["l0_collision_skip_reasons"].get("missing_mesh_or_connector", 0) >= 1
+    assert len(rep["failure_cases"]) == 1
+    fc = rep["failure_cases"][0]
+    assert fc["l0_valid"] is False
+    assert len(fc["l0_colliders"]) >= 1
+    col = fc["l0_colliders"][0]
+    assert col["part_id"] == "3001.dat"
+    assert col["is_focus_parent"] is True
+    assert col["obb_penetration_mm"] > 1.5
+    assert col["mating_gap_triggered"] is False
+    assert col["skip_reason"] == "missing_mesh_or_connector"
+    assert col["has_axial_fine_check"] is False
+
+
+def test_inspect_mating_gap_forensics_with_connector() -> None:
+    """inspect_mating_gap distinguishes axial-only skip vs stud-socket dist_gt_0p1mm gate failure."""
+    import pytest
+
+    pytest.importorskip("trimesh.ray.ray_pyembree")
+    from creator_base.connectors.contact import inspect_mating_gap
+    from creator_base.context.multiscale_window import AssemblyPartState
+    from creator_base.vocab.dynamic_vocab import DynamicPartVocab, VocabPartEntry
+
+    class _FakeModel:
+        def affinity(self, a, b):
+            return torch.tensor(1.0)
+
+    class _FakeConnector:
+        model = _FakeModel()
+
+        def metric(self, a, b):
+            return torch.tensor(1.0)
+
+    class _FakeMesh:
+        pass
+
+    model = Creator2Model(Creator2Config()).eval()
+    v_mock = DynamicPartVocab(encoder=model.mesh2token, device="cpu", connector=_FakeConnector())
+    e_zeros = torch.zeros(model.cfg.mesh2token.d_vocab)
+    a0 = torch.zeros(1, 3)
+    f0 = torch.zeros(1, model.cfg.mesh2token.anchor_feat_dim)
+    l0 = torch.zeros(1, 6)
+    v_mock._entries.append(
+        VocabPartEntry(
+            part_id="pin.dat", vocab_index=0, e_part=e_zeros,
+            anchor_pos_mm=a0, anchor_normal=a0, anchor_type_logits=l0, anchor_feat=f0,
+            bbox_size_mm=np.ones(3, dtype=np.float32), mesh=_FakeMesh(),
+            ports=[dict(role=4, point=np.zeros(3), normal=np.array([1., 0., 0.]), width=4.8, feature=torch.ones(4))],
+        )
+    )
+    v_mock._entries.append(
+        VocabPartEntry(
+            part_id="beam.dat", vocab_index=1, e_part=e_zeros,
+            anchor_pos_mm=a0, anchor_normal=a0, anchor_type_logits=l0, anchor_feat=f0,
+            bbox_size_mm=np.ones(3, dtype=np.float32), mesh=_FakeMesh(),
+            ports=[dict(role=3, point=np.zeros(3), normal=np.array([-1., 0., 0.]), width=4.8, feature=torch.ones(4))],
+        )
+    )
+    st_a = AssemblyPartState(
+        instance_id=0, part_id="pin.dat", vocab_index=0,
+        pos_mm=np.zeros(3, dtype=np.float32), quat_xyzw=np.array([0., 0., 0., 1.], dtype=np.float32),
+        bbox_size_mm=np.ones(3, dtype=np.float32),
+    )
+    st_b = AssemblyPartState(
+        instance_id=1, part_id="beam.dat", vocab_index=1,
+        pos_mm=np.zeros(3, dtype=np.float32), quat_xyzw=np.array([0., 0., 0., 1.], dtype=np.float32),
+        bbox_size_mm=np.ones(3, dtype=np.float32),
+    )
+    fg_ax = inspect_mating_gap(v_mock, st_a, st_b, 0.05)
+    assert fg_ax["skip_reason"] == "no_stud_socket_pair_axial_only"
+    assert fg_ax["has_axial_fine_check"] is False
+    assert fg_ax["closest_axial_dist_mm"] == 0.0
+    assert fg_ax["closest_axial_angle_deg"] == 0.0
+
+    # Stud-socket pair offset by 0.25 mm (> 0.1 mm gate) reports dist_gt_0p1mm
+    v_mock._entries[0].ports = [
+        dict(role=1, point=np.zeros(3), normal=np.array([0., 1., 0.]), width=4.8, feature=torch.ones(4))
+    ]
+    v_mock._entries[1].ports = [
+        dict(role=2, point=np.array([0.25, 0., 0.]), normal=np.array([0., -1., 0.]), width=4.8, feature=torch.ones(4))
+    ]
+    fg_ss = inspect_mating_gap(v_mock, st_a, st_b, 0.05)
+    assert fg_ss["skip_reason"] == "dist_gt_0p1mm"
+    assert fg_ss["closest_stud_socket_dist_mm"] == 0.25
+    assert fg_ss["closest_stud_socket_angle_deg"] == 0.0
+
+
 
