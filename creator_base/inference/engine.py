@@ -221,6 +221,7 @@ class Creator2AssemblyEngine:
                 top_p=max(1, int(top_p_pairs)),
             )
         )
+        scores_np = _scores.cpu().numpy()
         p_pos_all = parent_anchors["pos_mm"][0].cpu().numpy()
         p_nrm_all = parent_anchors["normal"][0].cpu().numpy()
         c_pos_all = child_anchors["pos_mm"][0].cpu().numpy()
@@ -231,8 +232,15 @@ class Creator2AssemblyEngine:
         p_idx_list = p_idx.cpu().tolist()
         c_idx_list = c_idx.cpu().tolist()
 
+        # Rank Top-P pairs by joint log-score: pair_logit + log(p_valid)
+        order = sorted(
+            range(len(p_idx_list)),
+            key=lambda i: float(scores_np[i]) + float(np.log(max(float(pv_np[i]), 1e-4))),
+            reverse=True,
+        )
+
         results: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]] = []
-        for i in range(len(p_idx_list)):
+        for i in order:
             p_a = int(p_idx_list[i])
             c_a = int(c_idx_list[i])
             delta_i = delta_np[i]
@@ -297,11 +305,13 @@ class Creator2AssemblyEngine:
         prefer_model_pose: bool = False,
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
+        failed_actions: set[tuple[int, int, int, int]] | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         self.last_placement_source = None
         self.last_step_diagnostics = {
             "model_candidates_tried": 0,
+            "skipped_failed_memory": 0,
             "reject_penetration": 0,
             "reject_penetration_delta_gt_0p1mm": 0,
             "reject_floating": 0,
@@ -720,7 +730,11 @@ class Creator2AssemblyEngine:
                     child_anchors=child_anchors,
                     top_p_pairs=p_k,
                 )
-                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, _pa, _ca) in enumerate(proposals):
+                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, pa_i, ca_i) in enumerate(proposals):
+                    action_key = (int(p_part_f.instance_id), int(cand_vidx), int(pa_i), int(ca_i))
+                    if failed_actions is not None and action_key in failed_actions:
+                        diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
+                        continue
                     diag["model_candidates_tried"] = int(diag["model_candidates_tried"]) + 1
                     diag["model_delta_mm_samples"].append(float(dnorm_mm))
                     cand_part = self._make_part_state(
@@ -741,6 +755,8 @@ class Creator2AssemblyEngine:
                             pos_try, quat_try, app_try, check,
                             f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
                         )
+                    if failed_actions is not None:
+                        failed_actions.add(action_key)
                     if check.reason.startswith("below_ground_plane"):
                         diag["reject_below_ground"] = int(diag["reject_below_ground"]) + 1
                     elif check.reason.startswith("penetration"):

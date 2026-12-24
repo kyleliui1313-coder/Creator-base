@@ -495,3 +495,187 @@ def test_contact_manifold_decode_topk_equivalence_and_pure_model_escape() -> Non
     assert m["total_model_candidates_tried"] >= 1.0
 
 
+def test_pilot_contact_profiles():
+    import pytest
+
+    pytest.importorskip("trimesh.ray.ray_pyembree")
+    from creator_base.geometry.stage0b_anchors import ROLE_TO_ID
+    from creator_base.train.stage1 import _connector_role_to_anchor_role, _match_bank_contact_pair
+
+    def entry(role, kind, width=4.8):
+        return {
+            "port_pos_mm": torch.zeros(1, 3),
+            "port_normal": torch.tensor([[0., 1., 0.]]),
+            "port_roles": [_connector_role_to_anchor_role(role)],
+            "pilot_ports": [dict(role=role, kind=kind, width=width, section_width=width)],
+        }
+
+    pin, axle = entry(4, "pin"), entry(5, "axle")
+    hole, cross = entry(3, "round_bore"), entry(3, "cross_bore")
+    assert pin["port_roles"] == axle["port_roles"] == [ROLE_TO_ID["axle_hinge"]]
+    assert hole["port_roles"] == cross["port_roles"] == [ROLE_TO_ID["tube_hole"]]
+    q = np.array([0., 0., 0., 1.])
+    origin = np.zeros(3)
+    for a, b, expected in [
+        (pin, hole, True), (axle, cross, True), (pin, cross, False), (axle, hole, False),
+        (pin, entry(3, "round_bore", 6.), False), (axle, entry(3, "unknown_bore"), False),
+        (hole, cross, False), (pin, axle, False),
+    ]:
+        for parent, child in ((a, b), (b, a)):
+            result = _match_bank_contact_pair(origin, q, parent, origin, q, child)
+            assert (result is not None) == expected
+
+
+def test_pilot_bank_roundtrip_keeps_training_embeddings(tmp_path, monkeypatch):
+    from creator_base.models.mesh2token import Mesh2Token
+    from creator_base.train.stage1 import build_stage1_part_bank
+
+    lib = tmp_path / "ldraw"
+    _write_ldraw_primitives(lib)
+    _write_ldraw_brick(lib / "parts" / "3001.dat", 2, 2)
+    enc = Mesh2Token().eval()
+
+    class Detector:
+        def ports(self, vertices, faces):
+            return [dict(role=3, kind="round_bore", section_width=4.8,
+                         point=np.ones(3), normal=np.array([0., 1., 0.]), feature=torch.ones(24))]
+
+    raw = dict(
+        points_v1=np.zeros((64, enc.cfg.point_feat_dim), dtype=np.float32),
+        global_feat=np.zeros(enc.cfg.global_feat_dim, dtype=np.float32),
+        anchor_pos_mm=np.zeros((16, 3)), anchor_normal=np.zeros((16, 3)),
+        anchor_valid=np.ones(16, dtype=bool), anchor_type=np.zeros(16, dtype=np.int64),
+        centroid_mm=np.array([1., 2., 3.]), bbox_size_mm=np.ones(3),
+    )
+    cache = tmp_path / "parts.pt"
+    torch.save({"3001.dat": raw}, cache)
+    kwargs = dict(ldraw_dir=lib, connector=Detector())
+    bank = build_stage1_part_bank(cache, enc, **kwargs)
+    path = tmp_path / "bank.pt"
+    bank.save(path)
+    bank = Stage1PartBank.load(path)
+    rec = bank.entries[0]
+    assert rec["pilot_ports"][0]["kind"] == "round_bore"
+    assert rec["pilot_ports"][0]["section_width"] == 4.8
+    bank.e_vocab.fill_(0.125)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Unexpected re-encoding or detection")
+
+    with monkeypatch.context() as m:
+        m.setattr(enc, "forward", unexpected)
+        m.setattr(Detector, "ports", unexpected)
+        row = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
+        assert torch.equal(row.e_part, bank.e_vocab[0])
+        assert torch.equal(row.anchor_feat, rec["port_feat"])
+        np.testing.assert_array_equal(row.ports[0]["point"], [0., -1., -2.])
+    del rec["pilot_ports"]
+    legacy = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
+    assert torch.equal(legacy.e_part, bank.e_vocab[0])
+    assert len(legacy.ports) == 1
+
+
+def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> None:
+    """Verify failed_actions avoids retrying rejected tuples and diagnose_stage1_pose returns all 4 levels."""
+    from creator_base.inference.engine import Creator2AssemblyEngine
+    from creator_base.train.stage1 import diagnose_stage1_pose
+
+    torch.manual_seed(99)
+    lib = tmp_path / "ldraw"
+    _write_ldraw_primitives(lib)
+    _write_ldraw_brick(lib / "parts" / "3001.dat", 2, 4, 3)
+    _write_ldraw_brick(lib / "parts" / "3003.dat", 2, 2, 3)
+
+    omr = tmp_path / "omr"
+    omr.mkdir()
+    (omr / "1001-1.ldr").write_text(
+        "\n".join(
+            [
+                "1 4 0 0 0    1 0 0 0 1 0 0 0 1 3001.dat",
+                "0 STEP",
+                "1 1 0 -24 0  1 0 0 0 1 0 0 0 1 3003.dat",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    s0b_dir = tmp_path / "s0b"
+    prepare_stage0b_dataset(
+        ldraw_dir=lib, omr_dir=omr, out_dir=s0b_dir, num_replay_queries=8, voxel_resolution=16, seed=3
+    )
+    model = Creator2Model(Creator2Config()).eval()
+    s1_dir = tmp_path / "s1"
+    prepare_stage1_dataset(
+        omr_dir=omr,
+        parts_cache_path=s0b_dir / "parts_cache.pt",
+        stage0b_ckpt=None,
+        out_dir=s1_dir,
+        encoder=model.mesh2token,
+        ldraw_dir=lib,
+        device="cpu",
+        seed=3,
+    )
+
+    bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
+    vocab = bank.to_dynamic_vocab(model.mesh2token, device="cpu", ldraw_dir=lib)
+    steps = torch.load(s1_dir / "steps_train.pt", map_location="cpu", weights_only=False)
+    assert len(steps) >= 1
+
+    # 1) 4-level controlled pose diagnostic runs cleanly and reports all levels
+    rep = diagnose_stage1_pose(
+        model=model,
+        vocab=vocab,
+        steps=steps,
+        part_bank=bank,
+        max_steps=4,
+        num_loops=1,
+        top_f_focus=2,
+        top_k_candidates=2,
+        top_p_pairs=2,
+        device="cpu",
+    )
+    assert rep["steps_evaluated"] == len(steps)
+    for lvl in (
+        "L1_gt_all",
+        "L2_gt_ports_model_pose",
+        "L2b_gt_ports_model_angle_zero_delta",
+        "L2c_gt_ports_model_snap90_zero_delta",
+        "L3_gt_part_model_pair_top1",
+        "L3_gt_part_model_pair_topp",
+        "L4_full_model",
+    ):
+        assert lvl in rep and 0.0 <= rep[lvl]["pass_rate"] <= 1.0
+
+    # 2) Failed-action memory prevents retrying identical rejected actions on unchanged state
+    engine = Creator2AssemblyEngine(model=model, vocab=vocab, device="cpu")
+    seed_entry = vocab.get_by_index(0)
+    _, bottom_to_c = engine._collision_body_height_and_y_offset(seed_entry)
+    parts = [
+        engine._make_part_state(
+            entry=seed_entry,
+            instance_id=0,
+            pos_mm=np.array([0.0, bottom_to_c, 0.0], dtype=np.float32),
+            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            color_role=0,
+            color_hex="#e85d19",
+            step_placed=0,
+            grounded=True,
+            subassembly_id="root",
+        )
+    ]
+    failed: set[tuple[int, int, int, int]] = set()
+    ir1, _ = engine.step_build(
+        parts=parts, step_id=1, num_loops=1, top_k_candidates=2, top_f_focus=1, top_p_pairs=2,
+        force_op="ADD", allow_fallback=False, prefer_model_pose=True, failed_actions=failed,
+    )
+    if ir1 is None and failed:
+        tried_before = int(engine.last_step_diagnostics["model_candidates_tried"])
+        assert tried_before > 0
+        ir2, _ = engine.step_build(
+            parts=parts, step_id=1, num_loops=1, top_k_candidates=2, top_f_focus=1, top_p_pairs=2,
+            force_op="ADD", allow_fallback=False, prefer_model_pose=True, failed_actions=failed,
+        )
+        assert ir2 is None
+        assert int(engine.last_step_diagnostics["skipped_failed_memory"]) == tried_before
+        assert int(engine.last_step_diagnostics["model_candidates_tried"]) == 0
+
