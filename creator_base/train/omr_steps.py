@@ -140,6 +140,7 @@ def verified_steps(
     *,
     limit: int = 4,
     stud_only: bool = True,
+    require_mapped: bool = True,
 ) -> Iterator[LocalStep]:
     """Select local verified OMR ADD steps with color roles and zero target-location leakage."""
     if engine.vocab.connector is None:
@@ -213,6 +214,11 @@ def verified_steps(
             child = local.pop()
             check = engine.verifier.check_placement(child, local)
             if check.valid and j in check.support_indices:
+                if require_mapped and any(
+                    idx not in _slots(engine.vocab.get(part.part_id), cache[part.part_id])
+                    for part, idx in zip((local[j], child), pair)
+                ):
+                    continue
                 yield LocalStep(
                     set_id=path.stem,
                     prior=local,
@@ -229,6 +235,28 @@ def verified_steps(
 
 
 def _slots(entry, target):
+    pos, normals, _, _ = entry.active_anchors()
+    if pos is entry.port_pos_mm:
+        # Map teacher sites to the exact runtime slots, independently of learned logits.
+        # A missing site must never silently inherit a nearby slot on another stud.
+        candidates = []
+        for g in np.flatnonzero(target["anchor_valid"]):
+            d = np.linalg.norm(pos.numpy() - target["anchor_pos_mm"][g], axis=1)
+            dot = normals.numpy() @ target["anchor_normal"][g]
+            for i in np.flatnonzero((d <= .1) & (dot >= .999)):
+                role = int(target["anchor_type"][g])
+                if role == 0 and entry.ports[i]["role"] != 1:
+                    continue
+                if role == 1 and entry.ports[i]["role"] not in (2, 3):
+                    continue
+                candidates.append((float(d[i]), int(g), int(i)))
+        mapped = {}
+        used = set()
+        for _, g, i in sorted(candidates):
+            if g not in mapped and i not in used:
+                mapped[g] = i
+                used.add(i)
+        return mapped
     indices = match_anchors_hungarian(
         entry.anchor_pos_mm[None],
         entry.anchor_normal[None],
@@ -258,17 +286,19 @@ def step_batch(
 
     a = _slots(p_entry, cache[parent.part_id])[step.teacher_pair[0]]
     b = _slots(c_entry, cache[child.part_id])[step.teacher_pair[1]]
+    pp, pn, _, _ = p_entry.active_anchors()
+    cp, cn, _, _ = c_entry.active_anchors()
 
     # Exact analytical inverse in the EXACT predicted anchor coordinate frames used at inference!
     target_cs, target_delta = world_pose_to_contact_manifold(
         parent_pos_mm=parent.pos_mm,
         parent_quat_xyzw=parent.quat_xyzw,
-        parent_anchor_pos_mm=p_entry.anchor_pos_mm[a].detach().cpu().numpy(),
-        parent_anchor_normal=p_entry.anchor_normal[a].detach().cpu().numpy(),
+        parent_anchor_pos_mm=pp[a].detach().cpu().numpy(),
+        parent_anchor_normal=pn[a].detach().cpu().numpy(),
         child_pos_mm=child.pos_mm,
         child_quat_xyzw=child.quat_xyzw,
-        child_anchor_pos_mm=c_entry.anchor_pos_mm[b].detach().cpu().numpy(),
-        child_anchor_normal=c_entry.anchor_normal[b].detach().cpu().numpy(),
+        child_anchor_pos_mm=cp[b].detach().cpu().numpy(),
+        child_anchor_normal=cn[b].detach().cpu().numpy(),
     )
     target_delta = np.clip(target_delta, -float(max_delta_mm), float(max_delta_mm)).astype(np.float32)
 
@@ -305,7 +335,7 @@ def step_batch(
         child_anchors=engine._pack_anchors(child.vocab_index),
         parent_anchor_idx=torch.tensor([a], dtype=torch.long),
         child_anchor_idx=torch.tensor([b], dtype=torch.long),
-        target_pair_flat_idx=torch.tensor([16 * a + b], dtype=torch.long),
+        target_pair_flat_idx=torch.tensor([len(cp) * a + b], dtype=torch.long),
         target_cos_sin=torch.from_numpy(target_cs[None]),
         target_delta_mm=torch.from_numpy(target_delta[None]),
         candidate_cos_sin=torch.from_numpy(target_cs[None].copy()),
@@ -329,13 +359,15 @@ def _check_candidate_placement_invalid(
     from creator_base.geometry.kinematics import contact_manifold_to_world_pose
 
     parent = step.prior[step.focus]
+    pp, pn, _, _ = p_entry.active_anchors()
+    cp, cn, _, _ = c_entry.active_anchors()
     pos, quat, _ = contact_manifold_to_world_pose(
         parent_pos_mm=parent.pos_mm,
         parent_quat_xyzw=parent.quat_xyzw,
-        parent_anchor_pos_mm=p_entry.anchor_pos_mm[a].detach().cpu().numpy(),
-        parent_anchor_normal=p_entry.anchor_normal[a].detach().cpu().numpy(),
-        child_anchor_pos_mm=c_entry.anchor_pos_mm[b].detach().cpu().numpy(),
-        child_anchor_normal=c_entry.anchor_normal[b].detach().cpu().numpy(),
+        parent_anchor_pos_mm=pp[a].detach().cpu().numpy(),
+        parent_anchor_normal=pn[a].detach().cpu().numpy(),
+        child_anchor_pos_mm=cp[b].detach().cpu().numpy(),
+        child_anchor_normal=cn[b].detach().cpu().numpy(),
         cos_theta=float(cos_sin[0]),
         sin_theta=float(cos_sin[1]),
         delta_mm=delta_mm,
@@ -406,8 +438,8 @@ def make_hard_negative_step_batch(
         ]
         fallback = [
             (na, nb)
-            for na in range(16)
-            for nb in range(16)
+            for na in range(len(p_entry.active_anchors()[0]))
+            for nb in range(len(c_entry.active_anchors()[0]))
             if (na != pos_a or nb != pos_b)
         ]
         rng.shuffle(incompat)
@@ -424,7 +456,7 @@ def make_hard_negative_step_batch(
         neg_a, neg_b = chosen
         batch["parent_anchor_idx"] = torch.tensor([neg_a], dtype=torch.long)
         batch["child_anchor_idx"] = torch.tensor([neg_b], dtype=torch.long)
-        batch["target_pair_flat_idx"] = torch.tensor([16 * neg_a + neg_b], dtype=torch.long)
+        batch["target_pair_flat_idx"] = torch.tensor([len(c_entry.active_anchors()[0]) * neg_a + neg_b], dtype=torch.long)
 
     elif kind == "wrong_angle":
         base_theta = float(np.arctan2(base_cs[1], base_cs[0]))
@@ -481,7 +513,7 @@ def make_hard_negative_step_batch(
         chosen_part = None
         for alt in other_entries[:16]:
             # Test up to 4 anchor slots on the swapped part
-            cand_slots = list(range(16))
+            cand_slots = list(range(len(alt.active_anchors()[0])))
             rng.shuffle(cand_slots)
             for nb in cand_slots[:4]:
                 if not verify or _check_candidate_placement_invalid(
@@ -497,7 +529,7 @@ def make_hard_negative_step_batch(
         batch["child_anchors"] = engine._pack_anchors(alt_entry.vocab_index)
         batch["target_vocab_idx"] = torch.tensor([alt_entry.vocab_index], dtype=torch.long)
         batch["child_anchor_idx"] = torch.tensor([alt_b], dtype=torch.long)
-        batch["target_pair_flat_idx"] = torch.tensor([16 * pos_a + alt_b], dtype=torch.long)
+        batch["target_pair_flat_idx"] = torch.tensor([len(alt_entry.active_anchors()[0]) * pos_a + alt_b], dtype=torch.long)
 
     else:
         raise ValueError(f"Unknown hard-negative kind: {kind!r}")
