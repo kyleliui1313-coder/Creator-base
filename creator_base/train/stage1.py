@@ -952,6 +952,22 @@ def _load_stage0b_set_splits(meta_path: Path) -> tuple[dict[str, str], dict[str,
     return predefined, by_split
 
 
+def _normal_alignment_audit(steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Measure tilt the opposing-normal pose head cannot express. Never filter records."""
+    dots = np.asarray([x["world_normal_dot"] for x in steps], dtype=np.float64)
+    if not np.isfinite(dots).all():
+        raise ValueError("Non-finite world normal dot in Stage 1 labels")
+    tilt = np.degrees(np.arccos(np.clip(-dots, -1.0, 1.0)))
+    return {
+        "count": len(steps),
+        "p95_deg": float(np.percentile(tilt, 95)) if len(steps) else None,
+        "max_deg": float(tilt.max()) if len(steps) else None,
+        "over_1_deg": int((tilt > 1).sum()),
+        "over_5_deg": int((tilt > 5).sum()),
+        "over_90_deg": int((tilt > 90).sum()),
+    }
+
+
 def prepare_stage1_dataset(
     omr_dir: str | Path,
     parts_cache_path: str | Path,
@@ -1130,8 +1146,10 @@ def prepare_stage1_dataset(
     }
 
     step_counts: dict[str, int] = {}
+    normal_alignment = {}
     for split_name, sids in split_sets.items():
         steps = [rec for sid in sids for rec in set_to_records[sid]]
+        normal_alignment[split_name] = _normal_alignment_audit(steps)
         torch.save(steps, out_root / f"steps_{split_name}.pt")
         step_counts[split_name] = len(steps)
 
@@ -1142,6 +1160,7 @@ def prepare_stage1_dataset(
         "mean_ports_per_part": float(np.mean(port_counts)) if port_counts else 0.0,
         "set_counts": {k: len(v) for k, v in split_sets.items()},
         "step_counts": step_counts,
+        "normal_alignment_audit": normal_alignment,
         "set_overlap_audit": overlap_audit,
         "stage0b_inheritance_audit": inheritance_audit,
         "set_ids": split_sets,

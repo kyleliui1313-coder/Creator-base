@@ -233,6 +233,8 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
     assert meta["num_parts_in_bank"] == 3
     assert meta["max_ports_per_part"] > 16  # 3001.dat unbounded LDraw ports exceed 16!
     assert meta["step_counts"]["train"] >= 3
+    for split, n in meta["step_counts"].items():
+        assert meta["normal_alignment_audit"][split]["count"] == n
 
     # 3) Variable-length padded batching + Stage 1 training with frozen Mesh2Token
     train_ds = Stage1SequenceDataset(s1_dir, split="train", max_local_parts=8, hard_neg_prob=0.5)
@@ -1035,3 +1037,17 @@ def test_inspect_mating_gap_forensics_with_connector(monkeypatch) -> None:
     assert fg_ss["selected_dist_mm"] == pytest.approx(0.31)
     assert fg_ss["closest_stud_socket_dist_mm"] == 0.25
     assert fg_ss["closest_stud_socket_angle_deg"] == 0.0
+
+
+def test_normal_alignment_audit_handles_empty_and_parallel_axes():
+    import pytest
+
+    from creator_base.train.stage1 import _normal_alignment_audit
+
+    assert _normal_alignment_audit([])["max_deg"] is None
+    rows = [{"world_normal_dot": dot} for dot in (-1.0000001, -0.99, 0, 1)]
+    result = _normal_alignment_audit(rows)
+    assert result["count"] == 4 and result["max_deg"] == 180
+    assert result["over_5_deg"] == 3 and result["over_90_deg"] == 1
+    with pytest.raises(ValueError):
+        _normal_alignment_audit([{"world_normal_dot": np.nan}])

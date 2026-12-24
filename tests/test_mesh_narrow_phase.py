@@ -140,3 +140,57 @@ def test_enclosed_volume_and_large_query():
         assert solid_gap(a, b, np.eye(3), np.zeros(3), 0.05) < -0.05
     # Oversized overlap must defer to OBB rejection.
     assert solid_gap(big, big, np.eye(3), np.zeros(3), 0.05) is None
+
+
+@pytest.mark.parametrize("tilt", [6.0, -14.0])
+def test_projected_bore_axis(tilt):
+    pytest.importorskip("trimesh.ray.ray_pyembree")
+    import trimesh
+    from scipy.spatial.transform import Rotation
+
+    from creator_base.connectors.sections import RayMeshIntersector, fit_oblique_bore
+
+    rot = Rotation.from_euler("y", tilt, degrees=True).as_matrix()
+    normal = rot[:, 2]
+    origin = np.array([8.0, -5.0, 1.0])
+    port = {
+        "point": origin + [0, 0, 1.5],
+        "normal": np.array([0.0, 0.0, 1.0]),
+        "tangent": np.array([1.0, 0.0, 0.0]),
+    }
+
+    def fit(mesh, row):
+        mesh.vertices = mesh.vertices @ rot.T + origin
+        return fit_oblique_bore(mesh, RayMeshIntersector(mesh), row)
+
+    def ring():
+        return trimesh.creation.annulus(r_min=2, r_max=5, height=1, sections=16)
+
+    result = fit(ring(), port)
+    assert result["point"].dtype == np.float32
+    np.testing.assert_allclose(result["normal"], normal, atol=1e-5)
+    np.testing.assert_allclose(result["point"], origin + 0.5 * normal, atol=1e-5)
+    np.testing.assert_allclose(result["normal"] @ result["tangent"], 0.0, atol=1e-6)
+    twin = fit(ring(), dict(port, normal=-port["normal"], axial_flipped=True))
+    np.testing.assert_allclose(twin["normal"], -normal, atol=1e-5)
+    # A closed disc and an unrelated aperture are never promoted to a bore.
+    assert fit(trimesh.creation.cylinder(radius=2, height=1, sections=16), port) is None
+    assert fit(ring(), dict(port, point=port["point"] + [0.0, 1.0, 0.0])) is None
+
+
+def test_tilted_shoulder_uses_wall_instead_of_projection(scene):
+    from creator_base.train.stage1 import _pilot_ports
+
+    scene.vocab.register_file(LIB / "parts" / "973.dat", "973", [LIB])
+    torso = scene.vocab.get("973")
+    ports = _pilot_ports(scene.vocab.connector, torso.mesh, torso.centroid_mm)
+    # The cylinder primitive spans (1.97, -0.34, 0) in LDraw coordinates.
+    # The loader flips Y. No OMR pose is needed for the geometric check.
+    for sign in (-1, 1):
+        center = np.array([sign * 15.528, -8.881, 0.0]) * 0.4
+        expected = np.array([sign * 1.97, 0.34, 0.0])
+        expected /= np.linalg.norm(expected)
+        ends = [p for p in ports if np.linalg.norm(p["point"] + torso.centroid_mm - center) < 0.01]
+        assert len(ends) == 2
+        assert all(p["kind"] == "round_bore" for p in ends)
+        np.testing.assert_allclose(sorted(p["normal"] @ expected for p in ends), [-1, 1], atol=1e-5)
