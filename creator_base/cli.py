@@ -112,6 +112,10 @@ def cmd_train_stage0b(args: argparse.Namespace) -> None:
         occ_replay_weight=args.occ_replay_weight,
         udf_replay_weight=args.udf_replay_weight,
         min_geo_retention_iou=args.min_geo_retention_iou,
+        port_query_mode=args.port_query_mode,
+        port_pos_jitter_mm=args.port_pos_jitter_mm,
+        port_normal_jitter_deg=args.port_normal_jitter_deg,
+        port_type_weight=args.port_type_weight,
         contact_pos_weight=args.contact_pos_weight,
         contact_distance_scale_mm=args.contact_distance_scale_mm,
         compat_weight=args.compat_weight,
@@ -158,6 +162,7 @@ def cmd_eval_stage0b(args: argparse.Namespace) -> None:
     aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
     s0b_cfg = Stage0BConfig(
         device=args.device,
+        port_query_mode=args.port_query_mode,
         contact_distance_scale_mm=args.contact_distance_scale_mm,
     )
     trainer = Stage0BContactTrainer(model.mesh2token, aux, s0b_cfg)
@@ -284,7 +289,7 @@ def main() -> None:
     p_prep.add_argument("--unseen-part-test-fraction", type=float, default=0.08)
     p_prep.add_argument("--drop-sets-with-excluded-parts", action="store_true")
 
-    p_tr = sub.add_parser("train-stage0b", help="Train Stage 0B anchors + pose-free compat + 16x16 contact")
+    p_tr = sub.add_parser("train-stage0b", help="Train Stage 0B spatial port queries + pose-free compat + 3D contact")
     p_tr.add_argument("--data-dir", type=str, required=True)
     p_tr.add_argument("--out-dir", type=str, required=True)
     p_tr.add_argument("--init-stage0a", type=str, default=None)
@@ -293,7 +298,7 @@ def main() -> None:
     p_tr.add_argument("--batch-size", type=int, default=32)
     p_tr.add_argument("--lr", type=float, default=3e-4)
     p_tr.add_argument("--encoder-lr-scale", type=float, default=0.25)
-    p_tr.add_argument("--freeze-encoder-epochs", type=float, default=0.5)
+    p_tr.add_argument("--freeze-encoder-epochs", type=float, default=0.25)
     p_tr.add_argument("--device", type=str, default="cuda")
     p_tr.add_argument("--fp16", action="store_true")
     p_tr.add_argument("--num-workers", type=int, default=0)
@@ -301,9 +306,18 @@ def main() -> None:
     p_tr.add_argument("--occ-replay-weight", type=float, default=0.5)
     p_tr.add_argument("--udf-replay-weight", type=float, default=1.0)
     p_tr.add_argument("--min-geo-retention-iou", type=float, default=0.80)
+    p_tr.add_argument(
+        "--port-query-mode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Plan B dual-branch mode: query Mesh2Token 33 spatial latents at exact 3D ports (default: True)",
+    )
+    p_tr.add_argument("--port-pos-jitter-mm", type=float, default=0.25)
+    p_tr.add_argument("--port-normal-jitter-deg", type=float, default=2.0)
+    p_tr.add_argument("--port-type-weight", type=float, default=1.0)
     p_tr.add_argument("--contact-pos-weight", type=float, default=16.0)
     p_tr.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
-    p_tr.add_argument("--compat-weight", type=float, default=0.5)
+    p_tr.add_argument("--compat-weight", type=float, default=1.0)
     p_tr.add_argument("--geo-retention-cache", type=str, default=None)
 
     p_ev = sub.add_parser("eval-stage0b", help="Run 4-tier calibrated Stage 0B + geometry retention evaluation")
@@ -313,6 +327,12 @@ def main() -> None:
     p_ev.add_argument("--batch-size", type=int, default=32)
     p_ev.add_argument("--device", type=str, default="cuda")
     p_ev.add_argument("--num-replay-queries", type=int, default=256)
+    p_ev.add_argument(
+        "--port-query-mode",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Evaluate using Plan B spatial port queries (default: True)",
+    )
     p_ev.add_argument("--contact-distance-scale-mm", type=float, default=0.0)
     p_ev.add_argument("--geo-retention-cache", type=str, default=None)
     p_ev.add_argument("--include-test", action="store_true")

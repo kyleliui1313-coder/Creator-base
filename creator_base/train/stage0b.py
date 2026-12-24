@@ -73,6 +73,11 @@ class Stage0BConfig:
     dice_weight: float = 0.5
     udf_replay_weight: float = 1.0
     min_geo_retention_iou: float = 0.80
+    # Plan B dual-branch spatial port query mode (exact ports + Mesh2Token 33-token query)
+    port_query_mode: bool = False
+    port_pos_jitter_mm: float = 0.25
+    port_normal_jitter_deg: float = 2.0
+    port_type_weight: float = 1.0
     # Primary Stage 0B anchor, pose-conditioned contact & pose-free compatibility weights
     anchor_pos_weight: float = 2.0
     anchor_normal_weight: float = 0.5
@@ -815,6 +820,7 @@ _STAGE0B_ENCODER_HEAD_PREFIXES = (
     "anchor_normal_head.",
     "anchor_type_head.",
     "anchor_feat_head.",
+    "port_query_head.",
 )
 _STAGE0B_AUX_HEAD_PREFIXES = (
     "contact_",
@@ -992,40 +998,40 @@ class Stage0BContactTrainer:
             )
         return None, None
 
+    def _query_ports_with_jitter(
+        self,
+        out,
+        pos_mm: torch.Tensor,
+        normal: torch.Tensor,
+        *,
+        apply_jitter: bool,
+    ):
+        q_pos = pos_mm.to(device=self.device, dtype=out.global_latent.dtype)
+        q_norm = F.normalize(
+            normal.to(device=self.device, dtype=out.global_latent.dtype), p=2, dim=-1, eps=1e-6
+        )
+        if apply_jitter:
+            pos_std = float(self.cfg.port_pos_jitter_mm) / math.sqrt(3.0)
+            if pos_std > 0.0:
+                q_pos = q_pos + torch.randn_like(q_pos) * pos_std
+            ang_rad = math.radians(max(0.0, float(self.cfg.port_normal_jitter_deg)))
+            if ang_rad > 0.0:
+                q_norm = F.normalize(
+                    q_norm + torch.randn_like(q_norm) * ang_rad, p=2, dim=-1, eps=1e-6
+                )
+        return self.encoder.query_ports(out, q_pos, q_norm)
+
     def _forward_and_loss(self, batch: dict[str, torch.Tensor]) -> LossBreakdown:
         pts_a = _to_device(batch["points_a"], self.device)
         gf_a = _to_device(batch["global_feat_a"], self.device)
         out_a = self.encoder(pts_a, gf_a)
 
         out_b = None
-        contact_logits = None
-        contact_targets = None
-        compat_logits = None
-        compat_targets = None
-        compat_mask = None
         if "points_b" in batch:
             out_b = self.encoder(
                 _to_device(batch["points_b"], self.device),
                 _to_device(batch["global_feat_b"], self.device),
             )
-            if "contact_heatmap_targets" in batch:
-                rel_pos = (
-                    _to_device(batch.get("rel_pos_mm"), self.device)
-                    if self.cfg.use_rel_pose_for_contact
-                    else None
-                )
-                rel_rot = (
-                    _to_device(batch.get("rel_rot"), self.device)
-                    if self.cfg.use_rel_pose_for_contact
-                    else None
-                )
-                contact_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
-                contact_targets = _to_device(batch["contact_heatmap_targets"], self.device)
-
-            if self.cfg.compat_weight > 0.0:
-                compat_targets, compat_mask = self._resolve_compat_targets(batch)
-                if compat_targets is not None:
-                    compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
 
         occ_logits = None
         occ_targets = None
@@ -1065,6 +1071,139 @@ class Stage0BContactTrainer:
         if "points_a_view2" in batch and self.cfg.e_part_inv_weight > 0.0:
             out_a2 = self.encoder(_to_device(batch["points_a_view2"], self.device), gf_a)
             e_part_view2 = out_a2.e_part
+
+        if self.cfg.port_query_mode and "anchor_pos_mm" in batch:
+            # Plan B dual-branch path: query Mesh2Token's 33 spatial latents at exact port coords
+            # (zero Hungarian mismatch noise, exact valid-cell masking, preserves Stage 0A geometry)
+            base_bd = stage0_mesh2token_loss(
+                out_a=out_a,
+                occ_logits=occ_logits,
+                occ_targets=occ_targets,
+                udf_pred=udf_pred if udf_targets is not None else None,
+                udf_targets=udf_targets,
+                e_part_geo_pred=e_part_geo_pred,
+                target_e_part_geo=target_e_part_geo,
+                e_part_view2=e_part_view2,
+                occ_weight=self.cfg.occ_replay_weight,
+                dice_weight=self.cfg.dice_weight,
+                udf_weight=self.cfg.udf_replay_weight,
+                e_part_geo_weight=self.cfg.e_part_geo_weight,
+                e_part_inv_weight=self.cfg.e_part_inv_weight,
+                use_hungarian=False,
+            )
+            total = base_bd.total
+            terms = dict(base_bd.terms)
+
+            apply_jitter = bool(self.encoder.training)
+            port_a = self._query_ports_with_jitter(
+                out_a, batch["anchor_pos_mm"], batch["anchor_normal"], apply_jitter=apply_jitter
+            )
+            valid_a = (
+                _to_device(batch["anchor_valid"], self.device).to(torch.bool)
+                if "anchor_valid" in batch
+                else torch.ones(port_a.anchor_pos_mm.shape[:2], dtype=torch.bool, device=self.device)
+            )
+
+            role_losses: list[torch.Tensor] = []
+            if "anchor_type" in batch and bool(valid_a.any()):
+                ta = _to_device(batch["anchor_type"], self.device).long()
+                role_losses.append(F.cross_entropy(port_a.anchor_type_logits[valid_a], ta[valid_a]))
+
+            port_b = None
+            valid_b = None
+            if out_b is not None and "anchor_pos_mm_b" in batch:
+                port_b = self._query_ports_with_jitter(
+                    out_b,
+                    batch["anchor_pos_mm_b"],
+                    batch["anchor_normal_b"],
+                    apply_jitter=apply_jitter,
+                )
+                valid_b = (
+                    _to_device(batch["anchor_valid_b"], self.device).to(torch.bool)
+                    if "anchor_valid_b" in batch
+                    else torch.ones(
+                        port_b.anchor_pos_mm.shape[:2], dtype=torch.bool, device=self.device
+                    )
+                )
+                if "anchor_type_b" in batch and bool(valid_b.any()):
+                    tb = _to_device(batch["anchor_type_b"], self.device).long()
+                    role_losses.append(
+                        F.cross_entropy(port_b.anchor_type_logits[valid_b], tb[valid_b])
+                    )
+
+            if role_losses and self.cfg.port_type_weight > 0.0:
+                l_role = torch.stack(role_losses).mean()
+                total = total + float(self.cfg.port_type_weight) * l_role
+                terms["port_type"] = float(l_role.item())
+
+            if port_b is not None and valid_b is not None:
+                pair_valid = valid_a.unsqueeze(2) & valid_b.unsqueeze(1)  # [B, Ka, Kb]
+                if "contact_heatmap_targets" in batch and self.cfg.contact_weight > 0.0:
+                    rel_pos = (
+                        _to_device(batch.get("rel_pos_mm"), self.device)
+                        if self.cfg.use_rel_pose_for_contact
+                        else None
+                    )
+                    rel_rot = (
+                        _to_device(batch.get("rel_rot"), self.device)
+                        if self.cfg.use_rel_pose_for_contact
+                        else None
+                    )
+                    c_logits = self._contact_logits(port_a, port_b, rel_pos, rel_rot)
+                    c_tgt = _to_device(batch["contact_heatmap_targets"], self.device).float()
+                    if bool(pair_valid.any()):
+                        pw = c_logits.new_tensor(float(self.cfg.contact_pos_weight))
+                        raw_c = F.binary_cross_entropy_with_logits(
+                            c_logits, c_tgt, pos_weight=pw, reduction="none"
+                        )
+                        l_ct = raw_c[pair_valid].mean()
+                        total = total + float(self.cfg.contact_weight) * l_ct
+                        terms["contact_heatmap"] = float(l_ct.item())
+
+                if self.cfg.compat_weight > 0.0:
+                    compat_targets, compat_mask = self._resolve_compat_targets(batch)
+                    if compat_targets is not None:
+                        compat_logits = self.aux_heads.predict_compatibility_heatmap(port_a, port_b)
+                        c_msk = (
+                            (compat_mask.float() > 0.5) & pair_valid
+                            if compat_mask is not None
+                            else pair_valid
+                        )
+                        if bool(c_msk.any()):
+                            raw_cp = F.binary_cross_entropy_with_logits(
+                                compat_logits, compat_targets.float(), reduction="none"
+                            )
+                            l_cp = raw_cp[c_msk].mean()
+                            total = total + float(self.cfg.compat_weight) * l_cp
+                            terms["compat_bce"] = float(l_cp.item())
+
+            terms["total"] = float(total.item())
+            return LossBreakdown(total=total, terms=terms)
+
+        contact_logits = None
+        contact_targets = None
+        compat_logits = None
+        compat_targets = None
+        compat_mask = None
+        if out_b is not None:
+            if "contact_heatmap_targets" in batch:
+                rel_pos = (
+                    _to_device(batch.get("rel_pos_mm"), self.device)
+                    if self.cfg.use_rel_pose_for_contact
+                    else None
+                )
+                rel_rot = (
+                    _to_device(batch.get("rel_rot"), self.device)
+                    if self.cfg.use_rel_pose_for_contact
+                    else None
+                )
+                contact_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
+                contact_targets = _to_device(batch["contact_heatmap_targets"], self.device)
+
+            if self.cfg.compat_weight > 0.0:
+                compat_targets, compat_mask = self._resolve_compat_targets(batch)
+                if compat_targets is not None:
+                    compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
 
         return stage0_mesh2token_loss(
             out_a=out_a,
@@ -1150,143 +1289,264 @@ class Stage0BContactTrainer:
             out_a = self.encoder(pts_a, gf_a)
 
             metrics: dict[str, float] = {}
-            matches_a = None
-            matches_b = None
 
-            def _accumulate_anchor_stats(
-                out,
-                t_pos: torch.Tensor,
-                t_norm: torch.Tensor,
-                t_type: torch.Tensor,
-                t_valid: torch.Tensor | None,
-            ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[float], list[float], list[float]]:
-                ms = match_anchors_hungarian(
-                    out.anchor_pos_mm,
-                    out.anchor_normal,
-                    out.anchor_type_logits,
-                    t_pos,
-                    t_norm,
-                    t_type,
-                    t_valid,
+            if self.cfg.port_query_mode and "anchor_pos_mm" in batch:
+                port_a = self._query_ports_with_jitter(
+                    out_a, batch["anchor_pos_mm"], batch["anchor_normal"], apply_jitter=False
                 )
-                pos_errs: list[float] = []
-                ang_errs: list[float] = []
+                valid_a = (
+                    _to_device(batch["anchor_valid"], self.device).to(torch.bool)
+                    if "anchor_valid" in batch
+                    else torch.ones(
+                        port_a.anchor_pos_mm.shape[:2], dtype=torch.bool, device=self.device
+                    )
+                )
                 role_hits: list[float] = []
-                for b, (pi, gi) in enumerate(ms):
-                    if pi.numel() == 0:
-                        continue
-                    dist = torch.norm(out.anchor_pos_mm[b, pi] - t_pos[b, gi], dim=-1)
-                    pos_errs.extend(dist.cpu().tolist())
-                    tn = F.normalize(t_norm[b, gi].float(), p=2, dim=-1, eps=1e-6)
-                    cos = (out.anchor_normal[b, pi] * tn).sum(dim=-1).clamp(-1.0, 1.0)
-                    deg = torch.rad2deg(torch.acos(cos))
-                    ang_errs.extend(deg.cpu().tolist())
-                    pred_cls = out.anchor_type_logits[b, pi].argmax(dim=-1)
-                    role_hits.extend((pred_cls == t_type[b, gi].long()).float().cpu().tolist())
-                return ms, pos_errs, ang_errs, role_hits
+                if "anchor_type" in batch and bool(valid_a.any()):
+                    ta = _to_device(batch["anchor_type"], self.device).long()
+                    pred_a = port_a.anchor_type_logits[valid_a].argmax(dim=-1)
+                    role_hits.extend((pred_a == ta[valid_a]).float().cpu().tolist())
 
-            all_pos_errs: list[float] = []
-            all_ang_errs: list[float] = []
-            all_role_hits: list[float] = []
-
-            if "anchor_pos_mm" in batch:
-                matches_a, pe, ae, rh = _accumulate_anchor_stats(
-                    out_a,
-                    _to_device(batch["anchor_pos_mm"], self.device),
-                    _to_device(batch["anchor_normal"], self.device),
-                    _to_device(batch["anchor_type"], self.device),
-                    _to_device(batch.get("anchor_valid"), self.device),
-                )
-                all_pos_errs.extend(pe)
-                all_ang_errs.extend(ae)
-                all_role_hits.extend(rh)
-
-            if "points_b" in batch:
-                out_b = self.encoder(
-                    _to_device(batch["points_b"], self.device),
-                    _to_device(batch["global_feat_b"], self.device),
-                )
-                if "anchor_pos_mm_b" in batch:
-                    matches_b, pe_b, ae_b, rh_b = _accumulate_anchor_stats(
+                if "points_b" in batch and "anchor_pos_mm_b" in batch:
+                    out_b = self.encoder(
+                        _to_device(batch["points_b"], self.device),
+                        _to_device(batch["global_feat_b"], self.device),
+                    )
+                    port_b = self._query_ports_with_jitter(
                         out_b,
-                        _to_device(batch["anchor_pos_mm_b"], self.device),
-                        _to_device(batch["anchor_normal_b"], self.device),
-                        _to_device(batch["anchor_type_b"], self.device),
-                        _to_device(batch.get("anchor_valid_b"), self.device),
+                        batch["anchor_pos_mm_b"],
+                        batch["anchor_normal_b"],
+                        apply_jitter=False,
                     )
-                    all_pos_errs.extend(pe_b)
-                    all_ang_errs.extend(ae_b)
-                    all_role_hits.extend(rh_b)
-
-                if "contact_heatmap_targets" in batch:
-                    rel_pos = (
-                        _to_device(batch.get("rel_pos_mm"), self.device)
-                        if self.cfg.use_rel_pose_for_contact
-                        else None
+                    valid_b = (
+                        _to_device(batch["anchor_valid_b"], self.device).to(torch.bool)
+                        if "anchor_valid_b" in batch
+                        else torch.ones(
+                            port_b.anchor_pos_mm.shape[:2], dtype=torch.bool, device=self.device
+                        )
                     )
-                    rel_rot = (
-                        _to_device(batch.get("rel_rot"), self.device)
-                        if self.cfg.use_rel_pose_for_contact
-                        else None
+                    if "anchor_type_b" in batch and bool(valid_b.any()):
+                        tb = _to_device(batch["anchor_type_b"], self.device).long()
+                        pred_b = port_b.anchor_type_logits[valid_b].argmax(dim=-1)
+                        role_hits.extend((pred_b == tb[valid_b]).float().cpu().tolist())
+
+                    pair_valid = valid_a.unsqueeze(2) & valid_b.unsqueeze(1)
+                    if "contact_heatmap_targets" in batch and bool(pair_valid.any()):
+                        rel_pos = (
+                            _to_device(batch.get("rel_pos_mm"), self.device)
+                            if self.cfg.use_rel_pose_for_contact
+                            else None
+                        )
+                        rel_rot = (
+                            _to_device(batch.get("rel_rot"), self.device)
+                            if self.cfg.use_rel_pose_for_contact
+                            else None
+                        )
+                        hm_logits = self._contact_logits(port_a, port_b, rel_pos, rel_rot)
+                        hm_tgt = _to_device(batch["contact_heatmap_targets"], self.device).float()
+                        raw_bce = F.binary_cross_entropy_with_logits(
+                            hm_logits, hm_tgt, reduction="none"
+                        )
+                        metrics["contact_bce"] = float(raw_bce[pair_valid].mean().item())
+                        pred_pos = (hm_logits >= float(contact_threshold)) & pair_valid
+                        true_pos = (hm_tgt > 0.5) & pair_valid
+                        tp = float((pred_pos & true_pos).sum().item())
+                        fp = float((pred_pos & (~true_pos) & pair_valid).sum().item())
+                        fn = float(((~pred_pos) & true_pos).sum().item())
+                        metrics["contact_f1"] = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
+                        metrics.update(contact_tp=tp, contact_fp=fp, contact_fn=fn)
+                        if return_contact_arrays:
+                            hm_logits_np = (
+                                hm_logits[pair_valid].detach().cpu().numpy().astype(np.float32)
+                            )
+                            hm_tgt_np = (
+                                hm_tgt[pair_valid].detach().cpu().numpy().astype(np.float32)
+                            )
+
+                        masked_logits = hm_logits.masked_fill(~pair_valid, -1e4)
+                        top1_hits: list[float] = []
+                        for b in range(hm_logits.shape[0]):
+                            if bool(true_pos[b].any()):
+                                flat_top = int(masked_logits[b].reshape(-1).argmax().item())
+                                top1_hits.append(float(true_pos[b].reshape(-1)[flat_top].item()))
+                        if top1_hits:
+                            metrics["contact_top1_acc"] = float(np.mean(top1_hits))
+                            metrics["top1_hits"] = float(sum(top1_hits))
+                            metrics["positive_pairs"] = float(len(top1_hits))
+
+                    compat_tgt, compat_msk = self._resolve_compat_targets(batch)
+                    if compat_tgt is not None:
+                        compat_logits = self.aux_heads.predict_compatibility_heatmap(port_a, port_b)
+                        c_tgt = compat_tgt.float()
+                        valid_c = (
+                            (compat_msk.float() > 0.5) & pair_valid
+                            if compat_msk is not None
+                            else pair_valid
+                        )
+                        if bool(valid_c.any()):
+                            raw_c = F.binary_cross_entropy_with_logits(
+                                compat_logits, c_tgt, reduction="none"
+                            )
+                            metrics["compat_bce"] = float(raw_c[valid_c].mean().item())
+                            cp = (compat_logits >= 0.0) & valid_c
+                            ct = (c_tgt > 0.5) & valid_c
+                            ctp = float((cp & ct).sum().item())
+                            cfp = float((cp & (~ct) & valid_c).sum().item())
+                            cfn = float(((~cp) & ct).sum().item())
+                            ctn = float(((~cp) & (~ct) & valid_c).sum().item())
+                            metrics["compat_tp"] = ctp
+                            metrics["compat_fp"] = cfp
+                            metrics["compat_fn"] = cfn
+                            metrics["compat_tn"] = ctn
+                            metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
+                            metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+
+                if role_hits:
+                    acc_val = float(np.mean(role_hits))
+                    metrics["port_role_acc"] = acc_val
+                    metrics["anchor_role_acc"] = acc_val
+            else:
+                matches_a = None
+                matches_b = None
+
+                def _accumulate_anchor_stats(
+                    out,
+                    t_pos: torch.Tensor,
+                    t_norm: torch.Tensor,
+                    t_type: torch.Tensor,
+                    t_valid: torch.Tensor | None,
+                ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[float], list[float], list[float]]:
+                    ms = match_anchors_hungarian(
+                        out.anchor_pos_mm,
+                        out.anchor_normal,
+                        out.anchor_type_logits,
+                        t_pos,
+                        t_norm,
+                        t_type,
+                        t_valid,
                     )
-                    hm_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
-                    hm_tgt = _to_device(batch["contact_heatmap_targets"], self.device).float()
-                    if matches_a is not None and matches_b is not None:
-                        hm_tgt = align_contact_heatmap_targets(hm_tgt, matches_a, matches_b)
-                    metrics["contact_bce"] = float(
-                        F.binary_cross_entropy_with_logits(hm_logits, hm_tgt).item()
+                    pos_errs: list[float] = []
+                    ang_errs: list[float] = []
+                    role_hits_local: list[float] = []
+                    for b, (pi, gi) in enumerate(ms):
+                        if pi.numel() == 0:
+                            continue
+                        dist = torch.norm(out.anchor_pos_mm[b, pi] - t_pos[b, gi], dim=-1)
+                        pos_errs.extend(dist.cpu().tolist())
+                        tn = F.normalize(t_norm[b, gi].float(), p=2, dim=-1, eps=1e-6)
+                        cos = (out.anchor_normal[b, pi] * tn).sum(dim=-1).clamp(-1.0, 1.0)
+                        deg = torch.rad2deg(torch.acos(cos))
+                        ang_errs.extend(deg.cpu().tolist())
+                        pred_cls = out.anchor_type_logits[b, pi].argmax(dim=-1)
+                        role_hits_local.extend((pred_cls == t_type[b, gi].long()).float().cpu().tolist())
+                    return ms, pos_errs, ang_errs, role_hits_local
+
+                all_pos_errs: list[float] = []
+                all_ang_errs: list[float] = []
+                all_role_hits: list[float] = []
+
+                if "anchor_pos_mm" in batch:
+                    matches_a, pe, ae, rh = _accumulate_anchor_stats(
+                        out_a,
+                        _to_device(batch["anchor_pos_mm"], self.device),
+                        _to_device(batch["anchor_normal"], self.device),
+                        _to_device(batch["anchor_type"], self.device),
+                        _to_device(batch.get("anchor_valid"), self.device),
                     )
-                    pred_pos = hm_logits >= float(contact_threshold)
-                    true_pos = hm_tgt > 0.5
-                    tp = float((pred_pos & true_pos).sum().item())
-                    fp = float((pred_pos & (~true_pos)).sum().item())
-                    fn = float(((~pred_pos) & true_pos).sum().item())
-                    metrics["contact_f1"] = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
-                    metrics.update(contact_tp=tp, contact_fp=fp, contact_fn=fn)
-                    if return_contact_arrays:
-                        hm_logits_np = hm_logits.detach().cpu().numpy().astype(np.float32)
-                        hm_tgt_np = hm_tgt.detach().cpu().numpy().astype(np.float32)
+                    all_pos_errs.extend(pe)
+                    all_ang_errs.extend(ae)
+                    all_role_hits.extend(rh)
 
-                    top1_hits: list[float] = []
-                    for b in range(hm_logits.shape[0]):
-                        if bool(true_pos[b].any()):
-                            flat_top = int(hm_logits[b].reshape(-1).argmax().item())
-                            top1_hits.append(float(true_pos[b].reshape(-1)[flat_top].item()))
-                    if top1_hits:
-                        metrics["contact_top1_acc"] = float(np.mean(top1_hits))
-                        metrics["top1_hits"] = float(sum(top1_hits))
-                        metrics["positive_pairs"] = float(len(top1_hits))
+                if "points_b" in batch:
+                    out_b = self.encoder(
+                        _to_device(batch["points_b"], self.device),
+                        _to_device(batch["global_feat_b"], self.device),
+                    )
+                    if "anchor_pos_mm_b" in batch:
+                        matches_b, pe_b, ae_b, rh_b = _accumulate_anchor_stats(
+                            out_b,
+                            _to_device(batch["anchor_pos_mm_b"], self.device),
+                            _to_device(batch["anchor_normal_b"], self.device),
+                            _to_device(batch["anchor_type_b"], self.device),
+                            _to_device(batch.get("anchor_valid_b"), self.device),
+                        )
+                        all_pos_errs.extend(pe_b)
+                        all_ang_errs.extend(ae_b)
+                        all_role_hits.extend(rh_b)
 
-                # Evaluate dedicated pose-free compatibility head over valid masked cells
-                compat_tgt, compat_msk = self._resolve_compat_targets(batch)
-                if compat_tgt is not None:
-                    compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
-                    c_tgt = compat_tgt.float()
-                    c_msk = compat_msk.float() if compat_msk is not None else torch.ones_like(c_tgt)
-                    if matches_a is not None and matches_b is not None:
-                        c_tgt = align_contact_heatmap_targets(c_tgt, matches_a, matches_b)
-                        c_msk = align_contact_heatmap_targets(c_msk, matches_a, matches_b)
-                    valid_c = c_msk > 0.5
-                    if bool(valid_c.any()):
-                        raw_c = F.binary_cross_entropy_with_logits(compat_logits, c_tgt, reduction="none")
-                        metrics["compat_bce"] = float(raw_c[valid_c].mean().item())
-                        cp = (compat_logits >= 0.0) & valid_c
-                        ct = (c_tgt > 0.5) & valid_c
-                        ctp = float((cp & ct).sum().item())
-                        cfp = float((cp & (~ct) & valid_c).sum().item())
-                        cfn = float(((~cp) & ct).sum().item())
-                        ctn = float(((~cp) & (~ct) & valid_c).sum().item())
-                        metrics["compat_tp"] = ctp
-                        metrics["compat_fp"] = cfp
-                        metrics["compat_fn"] = cfn
-                        metrics["compat_tn"] = ctn
-                        metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
-                        metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+                    if "contact_heatmap_targets" in batch:
+                        rel_pos = (
+                            _to_device(batch.get("rel_pos_mm"), self.device)
+                            if self.cfg.use_rel_pose_for_contact
+                            else None
+                        )
+                        rel_rot = (
+                            _to_device(batch.get("rel_rot"), self.device)
+                            if self.cfg.use_rel_pose_for_contact
+                            else None
+                        )
+                        hm_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
+                        hm_tgt = _to_device(batch["contact_heatmap_targets"], self.device).float()
+                        if matches_a is not None and matches_b is not None:
+                            hm_tgt = align_contact_heatmap_targets(hm_tgt, matches_a, matches_b)
+                        metrics["contact_bce"] = float(
+                            F.binary_cross_entropy_with_logits(hm_logits, hm_tgt).item()
+                        )
+                        pred_pos = hm_logits >= float(contact_threshold)
+                        true_pos = hm_tgt > 0.5
+                        tp = float((pred_pos & true_pos).sum().item())
+                        fp = float((pred_pos & (~true_pos)).sum().item())
+                        fn = float(((~pred_pos) & true_pos).sum().item())
+                        metrics["contact_f1"] = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
+                        metrics.update(contact_tp=tp, contact_fp=fp, contact_fn=fn)
+                        if return_contact_arrays:
+                            hm_logits_np = hm_logits.detach().cpu().numpy().astype(np.float32)
+                            hm_tgt_np = hm_tgt.detach().cpu().numpy().astype(np.float32)
 
-            if all_pos_errs:
-                metrics["anchor_pos_mae_mm"] = float(np.mean(all_pos_errs))
-                metrics["anchor_normal_deg"] = float(np.mean(all_ang_errs))
-                metrics["anchor_role_acc"] = float(np.mean(all_role_hits))
+                        top1_hits_legacy: list[float] = []
+                        for b in range(hm_logits.shape[0]):
+                            if bool(true_pos[b].any()):
+                                flat_top = int(hm_logits[b].reshape(-1).argmax().item())
+                                top1_hits_legacy.append(
+                                    float(true_pos[b].reshape(-1)[flat_top].item())
+                                )
+                        if top1_hits_legacy:
+                            metrics["contact_top1_acc"] = float(np.mean(top1_hits_legacy))
+                            metrics["top1_hits"] = float(sum(top1_hits_legacy))
+                            metrics["positive_pairs"] = float(len(top1_hits_legacy))
+
+                    # Evaluate dedicated pose-free compatibility head over valid masked cells
+                    compat_tgt, compat_msk = self._resolve_compat_targets(batch)
+                    if compat_tgt is not None:
+                        compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
+                        c_tgt = compat_tgt.float()
+                        c_msk = compat_msk.float() if compat_msk is not None else torch.ones_like(c_tgt)
+                        if matches_a is not None and matches_b is not None:
+                            c_tgt = align_contact_heatmap_targets(c_tgt, matches_a, matches_b)
+                            c_msk = align_contact_heatmap_targets(c_msk, matches_a, matches_b)
+                        valid_c = c_msk > 0.5
+                        if bool(valid_c.any()):
+                            raw_c = F.binary_cross_entropy_with_logits(
+                                compat_logits, c_tgt, reduction="none"
+                            )
+                            metrics["compat_bce"] = float(raw_c[valid_c].mean().item())
+                            cp = (compat_logits >= 0.0) & valid_c
+                            ct = (c_tgt > 0.5) & valid_c
+                            ctp = float((cp & ct).sum().item())
+                            cfp = float((cp & (~ct) & valid_c).sum().item())
+                            cfn = float(((~cp) & ct).sum().item())
+                            ctn = float(((~cp) & (~ct) & valid_c).sum().item())
+                            metrics["compat_tp"] = ctp
+                            metrics["compat_fp"] = cfp
+                            metrics["compat_fn"] = cfn
+                            metrics["compat_tn"] = ctn
+                            metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
+                            metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+
+                if all_pos_errs:
+                    metrics["anchor_pos_mae_mm"] = float(np.mean(all_pos_errs))
+                    metrics["anchor_normal_deg"] = float(np.mean(all_ang_errs))
+                    metrics["anchor_role_acc"] = float(np.mean(all_role_hits))
 
             if "occ_query_xyz" in batch and "occ_targets" in batch:
                 occ_logits, udf_pred = self.aux_heads.decode_part(
@@ -1590,7 +1850,16 @@ class Stage0BContactTrainer:
 
                 if out_path is not None:
                     self.save_checkpoint(out_path / "last_stage0b.pt", epoch=epoch, metrics=val_summary)
-                    score = val_summary.get("val_anchor_pos_mae_mm", train_summary.get("train_total", 0.0))
+                    if self.cfg.port_query_mode and val_summary:
+                        score = -(
+                            float(val_summary.get("val_compat_f1", 0.0))
+                            + float(val_summary.get("val_port_role_acc", 0.0))
+                            + 0.5 * float(val_summary.get("val_cal_contact_f1", 0.0))
+                        )
+                    else:
+                        score = val_summary.get(
+                            "val_anchor_pos_mae_mm", train_summary.get("train_total", 0.0)
+                        )
                     geo_iou = val_summary.get("geo_retention_iou")
                     passes_geo = (
                         geo_iou is None

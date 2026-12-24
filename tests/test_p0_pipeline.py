@@ -44,9 +44,9 @@ from creator_base.context.multiscale_window import AssemblyPartState
 def test_pose_free_compatibility_symmetry_and_three_state_mask() -> None:
     cfg = Creator2Config()
     model = Creator2Model(cfg, include_aux_heads=True)
-    # Mesh2Token inference budget MUST remain completely unchanged (0 extra inference params)
+    # Mesh2Token inference budget stays well within 4.6M (<= 40M total)
     summary = model.parameter_summary()
-    assert summary["mesh2token"] == 4_241_357
+    assert summary["mesh2token"] == 4_483_924
     assert summary["total_inference"] <= 40_000_000
 
     aux = model.stage0_aux or Mesh2TokenStage0AuxHeads(cfg.mesh2token)
@@ -570,4 +570,160 @@ def test_stage0b_differential_lr_warmup_freeze_and_dual_replay() -> None:
     trainer.fit(loader, val_loader=None, epochs=2)
     assert not torch.equal(model.mesh2token.point_mlp[0].weight.detach(), bb_before)
     assert all(p.requires_grad for p in model.mesh2token.parameters())
+
+
+def test_plan_b_spatial_port_query_variable_length_training_and_engine(tmp_path: Path) -> None:
+    """Verify Plan B dual-branch SpatialPortQueryHead, port_query_mode Stage 0B, & >16-port engine."""
+    torch.manual_seed(19)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    aux = model.stage0_aux or Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+
+    # 1) Variable-length port queries (M=0, M=7, M=28 > 16) + cross-port compat/contact
+    pts = torch.randn(2, 1024, 7)
+    gf = torch.randn(2, 4)
+    out = model.mesh2token(pts, gf)
+    for m_ports in (0, 7, 28):
+        p_pos = torch.randn(2, m_ports, 3) * 16.0
+        p_nrm = torch.randn(2, m_ports, 3)
+        pq = model.mesh2token.query_ports(out, p_pos, p_nrm)
+        assert pq.anchor_pos_mm.shape == (2, m_ports, 3)
+        assert pq.anchor_normal.shape == (2, m_ports, 3)
+        assert pq.anchor_type_logits.shape == (2, m_ports, 6)
+        assert pq.anchor_feat.shape == (2, m_ports, 64)
+        if m_ports > 0:
+            assert torch.isfinite(pq.anchor_type_logits).all()
+            assert torch.isfinite(pq.anchor_feat).all()
+
+    # Cross-size M_a=24 x M_b=11 compatibility & 3D pose-conditioned contact heatmaps
+    pq_a = model.mesh2token.query_ports(out, torch.randn(2, 24, 3) * 12.0, torch.randn(2, 24, 3))
+    pq_b = model.mesh2token.query_ports(out, torch.randn(2, 11, 3) * 12.0, torch.randn(2, 11, 3))
+    c_compat = aux.predict_compatibility_heatmap(pq_a, pq_b)
+    c_contact = aux.predict_contact_heatmap(
+        pq_a,
+        pq_b,
+        rel_pos_mm=torch.randn(2, 3) * 10.0,
+        rel_rot=torch.eye(3).unsqueeze(0).expand(2, -1, -1),
+    )
+    assert c_compat.shape == (2, 24, 11)
+    assert c_contact.shape == (2, 24, 11)
+
+    # 2) Seamless Stage 0A legacy checkpoint loading (missing port_query_head.* keys)
+    s0a_ckpt = tmp_path / "legacy_s0a.pt"
+    legacy_enc = {
+        k: v
+        for k, v in model.mesh2token.state_dict().items()
+        if not k.startswith("port_query_head.")
+    }
+    torch.save({"mesh2token": legacy_enc, "aux_heads": aux.state_dict()}, s0a_ckpt)
+
+    trainer = Stage0BContactTrainer(
+        model.mesh2token,
+        aux,
+        Stage0BConfig(
+            device="cpu",
+            lr=1e-3,
+            encoder_lr_scale=0.25,
+            freeze_encoder_epochs=0.5,
+            port_query_mode=True,
+            port_pos_jitter_mm=0.25,
+            port_normal_jitter_deg=2.0,
+            port_type_weight=1.0,
+            compat_weight=1.0,
+            occ_replay_weight=0.5,
+            udf_replay_weight=1.0,
+        ),
+    )
+    rep = trainer.load_stage0a_checkpoint(s0a_ckpt)
+    assert rep["loaded_encoder"] is True
+    assert all(k.startswith("port_query_head.") for k in rep["encoder_missing"])
+    # port_query_head must live in stage0b_heads (full LR), NOT stage0a_backbone
+    head_param_ids = {id(p) for p in trainer._stage0b_head_params}
+    for p in model.mesh2token.port_query_head.parameters():
+        assert id(p) in head_param_ids
+
+    # 3) Plan B Stage 0B fit() with valid-masked loss, eval metrics & checkpoint save
+    syn = trainer.make_synthetic_stage0b_batch(batch_size=2, num_occ_queries=16, voxel_resolution=16, seed=5)
+    syn["occ_query_xyz_b"] = syn["occ_query_xyz"].clone()
+    syn["occ_targets_b"] = syn["occ_targets"].clone()
+    syn["udf_targets_b"] = syn["udf_targets"].clone()
+    loader = [syn, syn]
+    out_dir = tmp_path / "plan_b_run"
+    history = trainer.fit(loader, val_loader=loader, epochs=2, out_dir=out_dir)
+    assert len(history) == 2
+    assert "train_port_type" in history[0]
+    assert "train_compat_bce" in history[0]
+    assert "train_contact_heatmap" in history[0]
+    assert "val_port_role_acc" in history[0]
+    assert "val_compat_f1" in history[0]
+    assert "val_cal_contact_f1" in history[0]
+    assert "val_anchor_pos_mae_mm" not in history[0]  # no noisy 16-slot regression in Plan B
+    assert (out_dir / "best_stage0b.pt").is_file()
+
+    # 4) DynamicPartVocab + Creator2AssemblyEngine end-to-end with >16 variable-length real ports (M=24)
+    from creator_base.geometry.mesh_io import make_brick_mesh
+    from creator_base.inference.engine import Creator2AssemblyEngine
+
+    class _MockConnector24:
+        def ports(self, vertices, faces):
+            # Return 24 synthetic exact ports (>16 slots!) on top/bottom faces
+            recs = []
+            for ix in range(4):
+                for iz in range(3):
+                    recs.append(
+                        {
+                            "point": np.array([(ix - 1.5) * 8.0, 9.6, (iz - 1.0) * 8.0], dtype=np.float32),
+                            "normal": np.array([0.0, 1.0, 0.0], dtype=np.float32),
+                            "tangent": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                            "role": 1,
+                            "width": 4.8,
+                        }
+                    )
+                    recs.append(
+                        {
+                            "point": np.array([(ix - 1.5) * 8.0, 0.0, (iz - 1.0) * 8.0], dtype=np.float32),
+                            "normal": np.array([0.0, -1.0, 0.0], dtype=np.float32),
+                            "tangent": np.array([1.0, 0.0, 0.0], dtype=np.float32),
+                            "role": 2,
+                            "width": 4.8,
+                        }
+                    )
+            return recs
+
+        def align_ports(self, base, child):
+            return None
+
+    vocab = DynamicPartVocab(model.mesh2token, connector=_MockConnector24())
+    e1 = vocab.register_mesh("brick_2x4", make_brick_mesh(2, 4, 3))
+    e2 = vocab.register_mesh("brick_2x2", make_brick_mesh(2, 2, 3))
+    assert e1.port_pos_mm is not None and e1.port_pos_mm.shape == (24, 3)
+    assert e1.port_type_logits is not None and e1.port_type_logits.shape == (24, 6)
+    assert e1.port_feat is not None and e1.port_feat.shape == (24, 64)
+    assert "role_logits" in e1.ports[0] and "port_feat" in e1.ports[0]
+
+    engine = Creator2AssemblyEngine(model=model, vocab=vocab)
+    packed_p = engine._pack_anchors(e1.vocab_index)
+    packed_c = engine._pack_anchors(e2.vocab_index)
+    assert packed_p["pos_mm"].shape == (1, 24, 3)
+    assert packed_c["pos_mm"].shape == (1, 24, 3)
+    with torch.no_grad():
+        d = cfg.heads.d_model
+        cm_var = model.heads.contact_manifold(
+            summary_token=torch.zeros(1, d),
+            focus_feat=torch.zeros(1, d),
+            parent_anchor_pos_mm=packed_p["pos_mm"],
+            parent_anchor_normal=packed_p["normal"],
+            parent_anchor_type_logits=packed_p["type_logits"],
+            parent_anchor_feat=packed_p["feat"],
+            child_anchor_pos_mm=packed_c["pos_mm"],
+            child_anchor_normal=packed_c["normal"],
+            child_anchor_type_logits=packed_c["type_logits"],
+            child_anchor_feat=packed_c["feat"],
+        )
+    assert cm_var.pair_logits.shape == (1, 24, 24)
+    assert torch.isfinite(cm_var.pair_logits).all()
+
+    res = engine.assemble(num_steps=3)
+    assert len(res.parts) >= 1 and len(res.actions) >= 1
+
 

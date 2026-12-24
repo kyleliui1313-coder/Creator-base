@@ -96,11 +96,12 @@ class Creator2AssemblyEngine:
 
     def _pack_anchors(self, vocab_idx: int) -> dict[str, torch.Tensor]:
         entry = self.vocab.get_by_index(vocab_idx)
+        pos_mm, normal, type_logits, feat = entry.active_anchors()
         return {
-            "pos_mm": entry.anchor_pos_mm.unsqueeze(0).to(self.device),
-            "normal": entry.anchor_normal.unsqueeze(0).to(self.device),
-            "type_logits": entry.anchor_type_logits.unsqueeze(0).to(self.device),
-            "feat": entry.anchor_feat.unsqueeze(0).to(self.device),
+            "pos_mm": pos_mm.unsqueeze(0).to(self.device),
+            "normal": normal.unsqueeze(0).to(self.device),
+            "type_logits": type_logits.unsqueeze(0).to(self.device),
+            "feat": feat.unsqueeze(0).to(self.device),
         }
 
     @staticmethod
