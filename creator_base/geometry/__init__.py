@@ -6,6 +6,7 @@ from creator_base.geometry.kinematics import (
     mirror_rotation_matrix_np,
     quat_to_rotmat_np,
     rotmat_to_quat_np,
+    world_pose_to_contact_manifold,
 )
 from creator_base.geometry.mesh_io import (
     LDU_TO_MM,
@@ -33,9 +34,11 @@ from creator_base.geometry.stage0b_anchors import (
 )
 from creator_base.geometry.stage0b_contacts import (
     COMPATIBLE_ROLE_PAIRS,
+    INCOMPATIBLE_ROLE_PAIRS,
     ContactPairRecord,
     PlacedPartInstance,
     anchors_to_world,
+    build_pose_free_compatibility_targets,
     compute_pairwise_contact_matrix,
     extract_omr_contact_pairs,
     generate_synthetic_contact_pair,
@@ -46,6 +49,7 @@ from creator_base.geometry.stage0b_contacts import (
 __all__ = [
     "COMPATIBLE_ROLE_PAIRS",
     "ContactPairRecord",
+    "INCOMPATIBLE_ROLE_PAIRS",
     "LDU_TO_MM",
     "PartAnchors",
     "PlacedPartInstance",
@@ -54,6 +58,7 @@ __all__ = [
     "Stage0GeometryLabels",
     "TriangleMesh",
     "anchors_to_world",
+    "build_pose_free_compatibility_targets",
     "compute_calibrated_occupancy_metrics",
     "compute_pairwise_contact_matrix",
     "contact_manifold_to_world_pose",
@@ -76,4 +81,5 @@ __all__ = [
     "rotmat_to_quat_np",
     "sample_part_surface",
     "sample_stage0_geometry_queries",
+    "world_pose_to_contact_manifold",
 ]

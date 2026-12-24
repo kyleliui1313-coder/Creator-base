@@ -235,6 +235,9 @@ def stage0_mesh2token_loss(
     target_anchor_valid_b: torch.Tensor | None = None,
     contact_heatmap_logits: torch.Tensor | None = None,
     contact_heatmap_targets: torch.Tensor | None = None,
+    compat_logits: torch.Tensor | None = None,
+    compat_targets: torch.Tensor | None = None,
+    compat_mask: torch.Tensor | None = None,
     e_part_geo_pred: torch.Tensor | None = None,
     target_e_part_geo: torch.Tensor | None = None,
     e_part_view2: torch.Tensor | None = None,
@@ -246,12 +249,13 @@ def stage0_mesh2token_loss(
     anchor_type_weight: float = 0.5,
     contact_weight: float = 1.5,
     contact_pos_weight: float = 12.0,
+    compat_weight: float = 0.5,
     e_part_geo_weight: float = 0.5,
     e_part_inv_weight: float = 0.25,
     use_hungarian: bool = False,
     unmatched_chamfer_weight: float = 0.15,
 ) -> LossBreakdown:
-    """Unified Stage 0A (Occupancy + UDF) and Stage 0B (Hungarian Anchors + Contact + e_part) loss."""
+    """Unified Stage 0A (Occupancy + UDF) and Stage 0B (Hungarian Anchors + Contact + Compat + e_part) loss."""
     terms: dict[str, float] = {}
     total = out_a.e_part.new_tensor(0.0)
 
@@ -340,6 +344,23 @@ def stage0_mesh2token_loss(
         total = total + float(contact_weight) * loss_hm
         terms["contact_heatmap"] = float(loss_hm.detach().item())
 
+    # 3b) Dedicated SE(3) Pose-Free Connector Compatibility Loss (masked: ignores uncertain/padded cells)
+    if compat_logits is not None and compat_targets is not None and compat_weight > 0.0:
+        c_tgt = compat_targets.float()
+        c_msk = (
+            compat_mask.float()
+            if compat_mask is not None
+            else torch.ones_like(c_tgt)
+        )
+        if use_hungarian and matches_a is not None and matches_b is not None:
+            c_tgt = align_contact_heatmap_targets(c_tgt, matches_a, matches_b)
+            c_msk = align_contact_heatmap_targets(c_msk, matches_a, matches_b)
+        if bool((c_msk > 0.5).any()):
+            raw_compat = F.binary_cross_entropy_with_logits(compat_logits, c_tgt, reduction="none")
+            loss_compat = _masked_mean(raw_compat, c_msk)
+            total = total + float(compat_weight) * loss_compat
+            terms["compat_bce"] = float(loss_compat.detach().item())
+
     # 4) Global 448D e_part geometric & resampling-invariance supervision (for E_vocab retrieval)
     if e_part_geo_pred is not None and target_e_part_geo is not None and e_part_geo_weight > 0.0:
         loss_eg = F.smooth_l1_loss(e_part_geo_pred, target_e_part_geo.float(), beta=0.05)
@@ -395,20 +416,39 @@ def assembly_decision_loss(
 ) -> LossBreakdown:
     """Unified Stage 1 & Stage 2 supervised loss across Focus, Op, Open Vocab, Contact, MTP, Critic.
 
-    Applies op-conditional masking (DELETE/FOLD skip part-selection & contact losses)
-    and exact valid/visible token masking for 2D-3D projection alignment.
+    Applies op-conditional masking (DELETE/FOLD skip part-selection & contact losses),
+    hard-negative validity masking (invalid negative contact samples supervise ONLY p_valid_bce,
+    never pulling focus/op/vocab/pair/angle/delta toward invalid poses), and exact valid/visible
+    token masking for 2D-3D projection alignment.
     """
     terms: dict[str, float] = {}
+    total = actions.op_logits.new_tensor(0.0)
 
-    loss_focus = F.cross_entropy(actions.focus_logits, target_focus_idx)
-    loss_op = F.cross_entropy(actions.op_logits, target_op)
-    total = loss_focus + loss_op
-    terms["focus_ce"] = float(loss_focus.detach().item())
-    terms["op_ce"] = float(loss_op.detach().item())
+    # Hard-negative samples (target_valid == 0) only train p_valid_bce so invalid actions
+    # never corrupt positive imitation targets.
+    is_pos_sample = (
+        (target_valid > 0.5)
+        if target_valid is not None
+        else torch.ones_like(target_op, dtype=torch.bool)
+    )
+
+    if is_pos_sample.any():
+        loss_focus = _masked_mean(
+            F.cross_entropy(actions.focus_logits, target_focus_idx, reduction="none"),
+            is_pos_sample,
+        )
+        loss_op = _masked_mean(
+            F.cross_entropy(actions.op_logits, target_op, reduction="none"),
+            is_pos_sample,
+        )
+        total = total + loss_focus + loss_op
+        terms["focus_ce"] = float(loss_focus.detach().item())
+        terms["op_ce"] = float(loss_op.detach().item())
 
     # Ops: 0=ADD, 1=MERGE, 2=REPLACE, 3=DELETE, 4=FOLD
-    needs_part_mask = (target_op <= 2)  # ADD / MERGE / REPLACE select a target part & color
-    needs_contact_mask = (target_op == 0)  # ADD uses contact manifold pose synthesis
+    needs_part_mask = (target_op <= 2) & is_pos_sample  # positive ADD / MERGE / REPLACE
+    needs_contact_mask = (target_op == 0)                # all ADD samples (positive + hard negative)
+    pos_contact_mask = needs_contact_mask & is_pos_sample
 
     if actions.vocab_logits is not None and target_vocab_idx is not None and needs_part_mask.any():
         per_vocab = F.cross_entropy(actions.vocab_logits, target_vocab_idx, reduction="none")
@@ -424,22 +464,23 @@ def assembly_decision_loss(
 
     if actions.contact is not None and needs_contact_mask.any():
         c = actions.contact
-        if target_pair_flat_idx is not None:
-            per_pair = F.cross_entropy(c.pair_logits.flatten(1), target_pair_flat_idx, reduction="none")
-            loss_pair = _masked_mean(per_pair, needs_contact_mask)
-            total = total + loss_pair
-            terms["contact_pair_ce"] = float(loss_pair.detach().item())
-        if target_cos_sin is not None:
-            t_cs = F.normalize(target_cos_sin, p=2, dim=-1)
-            per_ang = 1.0 - (c.cos_sin * t_cs).sum(dim=-1)
-            loss_ang = _masked_mean(per_ang, needs_contact_mask)
-            total = total + loss_ang
-            terms["angle_cos"] = float(loss_ang.detach().item())
-        if target_delta_mm is not None:
-            per_delta = F.smooth_l1_loss(c.delta_mm, target_delta_mm, reduction="none").mean(dim=-1)
-            loss_delta = _masked_mean(per_delta, needs_contact_mask)
-            total = total + 0.5 * loss_delta
-            terms["delta_l1"] = float(loss_delta.detach().item())
+        if pos_contact_mask.any():
+            if target_pair_flat_idx is not None:
+                per_pair = F.cross_entropy(c.pair_logits.flatten(1), target_pair_flat_idx, reduction="none")
+                loss_pair = _masked_mean(per_pair, pos_contact_mask)
+                total = total + loss_pair
+                terms["contact_pair_ce"] = float(loss_pair.detach().item())
+            if target_cos_sin is not None:
+                t_cs = F.normalize(target_cos_sin, p=2, dim=-1)
+                per_ang = 1.0 - (c.cos_sin * t_cs).sum(dim=-1)
+                loss_ang = _masked_mean(per_ang, pos_contact_mask)
+                total = total + loss_ang
+                terms["angle_cos"] = float(loss_ang.detach().item())
+            if target_delta_mm is not None:
+                per_delta = F.smooth_l1_loss(c.delta_mm, target_delta_mm, reduction="none").mean(dim=-1)
+                loss_delta = _masked_mean(per_delta, pos_contact_mask)
+                total = total + 0.5 * loss_delta
+                terms["delta_l1"] = float(loss_delta.detach().item())
         if target_valid is not None:
             per_val = F.binary_cross_entropy_with_logits(
                 c.p_valid_logit, target_valid.float(), reduction="none"

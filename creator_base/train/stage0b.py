@@ -1,26 +1,31 @@
-"""Stage 0B: Local Contact Anchor & Pairwise 16x16 Contact Manifold Pretraining Pipeline.
+"""Stage 0B: Local Contact Anchor, Pose-Free Compatibility & Pairwise 16x16 Contact Pretraining.
 
 Bridges Stage 0A (spatial Occupancy + Truncated UDF) to Stage 1–3 (`DynamicPartVocab` +
 `ContactManifoldHead`) with direct loading of spatial Stage 0A checkpoints.
 
-Key capabilities:
-  1. `prepare_stage0b_dataset`: offline extraction of LDraw primitive + geometric anchors,
-     dual-view 1024-point surfaces, Stage 0A replay queries, and ZeroLeakage-filtered OMR
-     pairwise contact heatmaps (`16x16` + relative pose).
-  2. `Stage0BDataset`: lightweight PyTorch dataset yielding matched contacting & hard
-     negative pairs with random view augmentation.
-  3. `Stage0BContactTrainer`: checkpoint-compatible loader for Stage 0A weights, Hungarian
-     bipartite anchor matching, slot-aligned `16x16` contact heatmap training, 448D `e_part`
-     geometric & resampling-invariance supervision, and Stage 0A geometry anti-forgetting replay.
+P0 capabilities:
+  1. `prepare_stage0b_dataset`: zero cross-stage leakage (excludes T4 lock + Stage 0A
+     heldout test parts from Stage 0B train), exact OMR set/content deduplication, and
+     4-tier evaluation splits (`unseen_sets`, `one_unseen`, `both_unseen`, plus external
+     Stage 0A geometry retention).
+  2. Dedicated SE(3) pose-free compatibility supervision (`compat_proj_a/b`) alongside the
+     pose-conditioned contact heatmap, using three-state targets (compatible / incompatible
+     / masked-ignore) so multi-placement part pairs never produce contradictory gradients.
+  3. Validation-only automatic F1 threshold calibration (`sweep_contact_threshold`), full
+     4-tier evaluation, independent Stage 0A geometry retention check, and 448D `e_part`
+     cross-view retrieval diagnostics (`evaluate_epart_retrieval`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import re
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -36,8 +41,10 @@ from creator_base.geometry.stage0_labels import (
 from creator_base.geometry.stage0b_anchors import PartAnchors, extract_ldraw_part_anchors
 from creator_base.geometry.stage0b_contacts import (
     ContactPairRecord,
+    build_pose_free_compatibility_targets,
     extract_omr_contact_pairs,
     generate_synthetic_contact_pair,
+    parse_ldraw_assembly,
 )
 from creator_base.models.mesh2token import Mesh2Token, Mesh2TokenStage0AuxHeads
 from creator_base.train.losses import (
@@ -51,7 +58,7 @@ from creator_base.train.stages import ZeroLeakageFilter, _make_autocast, _to_dev
 
 @dataclass
 class Stage0BConfig:
-    """Hyperparameters for Stage 0B anchor & pairwise contact manifold training."""
+    """Hyperparameters for Stage 0B anchor, pose-free compatibility & contact training."""
 
     device: str = "cpu"
     fp16: bool = False
@@ -63,13 +70,14 @@ class Stage0BConfig:
     occ_replay_weight: float = 0.25
     dice_weight: float = 0.5
     udf_replay_weight: float = 0.5
-    # Primary Stage 0B anchor & contact weights
+    # Primary Stage 0B anchor, pose-conditioned contact & pose-free compatibility weights
     anchor_pos_weight: float = 2.0
     anchor_normal_weight: float = 0.5
     anchor_type_weight: float = 0.5
     contact_weight: float = 1.5
-    contact_pos_weight: float = 12.0
+    contact_pos_weight: float = 16.0
     contact_distance_scale_mm: float = 0.0
+    compat_weight: float = 0.5
     unmatched_chamfer_weight: float = 0.15
     # Global 448D e_part prototype supervision (for E_vocab retrieval)
     e_part_geo_weight: float = 0.5
@@ -96,11 +104,131 @@ def _find_ldraw_part_file(part_id: str, ldraw_dir: Path) -> Path | None:
     return None
 
 
+def _part_family_key(part_id: str) -> str:
+    """Group LDraw part variants (e.g. `3001a.dat`, `3001p01.dat`) into a shared family key."""
+    stem = Path(part_id.replace("\\", "/")).stem.lower()
+    m = re.match(r"^(\d+)", stem)
+    return m.group(1) if m else stem
+
+
+def load_stage0a_heldout_parts(path: str | Path) -> set[str]:
+    """Load Stage 0A heldout test (and optional reserved) part IDs from JSON to prevent cross-stage leakage."""
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    items: list[str] = []
+    if isinstance(raw, list):
+        items.extend(str(x) for x in raw)
+    elif isinstance(raw, dict):
+        for key in ("test", "test_parts", "heldout_parts", "excluded_parts"):
+            val = raw.get(key)
+            if isinstance(val, list):
+                items.extend(str(x) for x in val)
+        # Also support nested {"splits": {"test": [...]}}
+        if isinstance(raw.get("splits"), dict):
+            for key in ("test", "test_parts"):
+                val = raw["splits"].get(key)
+                if isinstance(val, list):
+                    items.extend(str(x) for x in val)
+    return {ZeroLeakageFilter._part_key(x) for x in items}
+
+
+def _assembly_content_hash(insts: Sequence[Any]) -> str:
+    """Order-invariant structural fingerprint to deduplicate identical OMR assemblies."""
+    counts = Counter(inst.part_id.lower() for inst in insts)
+    payload = "|".join(f"{pid}:{cnt}" for pid, cnt in sorted(counts.items()))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def sweep_contact_threshold(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    num_grid: int = 81,
+) -> dict[str, float]:
+    """Find optimal logit threshold maximizing micro-F1 on a validation split (never call on test!)."""
+    lg = np.asarray(logits, dtype=np.float64).reshape(-1)
+    yt = np.asarray(targets, dtype=np.float64).reshape(-1) > 0.5
+    if lg.size == 0:
+        return {
+            "best_threshold": 0.0,
+            "best_f1": 0.0,
+            "best_precision": 0.0,
+            "best_recall": 0.0,
+            "best_tp": 0.0,
+            "best_fp": 0.0,
+            "best_fn": 0.0,
+        }
+
+    # Combine uniform grid + quantile candidates around positive/high logits for sharp resolution
+    lo = float(np.percentile(lg, 50))
+    hi = float(np.max(lg))
+    grid = np.linspace(min(-1.0, lo), max(6.0, hi + 0.1), num_grid)
+    pos_lg = lg[yt]
+    extra = (
+        np.quantile(pos_lg, np.linspace(0.05, 0.95, 19))
+        if pos_lg.size > 0
+        else np.array([], dtype=np.float64)
+    )
+    candidates = np.unique(np.concatenate([grid, extra, np.array([0.0])]))
+
+    best = {
+        "best_threshold": 0.0,
+        "best_f1": -1.0,
+        "best_precision": 0.0,
+        "best_recall": 0.0,
+        "best_tp": 0.0,
+        "best_fp": 0.0,
+        "best_fn": float(yt.sum()),
+    }
+    total_pos = float(yt.sum())
+    for thr in candidates:
+        pred = lg >= thr
+        tp = float(np.sum(pred & yt))
+        fp = float(np.sum(pred & (~yt)))
+        fn = total_pos - tp
+        f1 = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
+        if f1 > best["best_f1"] or (f1 == best["best_f1"] and fp < best["best_fp"]):
+            best = {
+                "best_threshold": float(thr),
+                "best_f1": float(f1),
+                "best_precision": float(tp / max(tp + fp, 1.0)),
+                "best_recall": float(tp / max(total_pos, 1.0)),
+                "best_tp": tp,
+                "best_fp": fp,
+                "best_fn": fn,
+            }
+    return best
+
+
+def _eval_contact_at_threshold(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    threshold: float,
+) -> dict[str, float]:
+    lg = np.asarray(logits, dtype=np.float64).reshape(-1)
+    yt = np.asarray(targets, dtype=np.float64).reshape(-1) > 0.5
+    pred = lg >= float(threshold)
+    tp = float(np.sum(pred & yt))
+    fp = float(np.sum(pred & (~yt)))
+    fn = float(np.sum((~pred) & yt))
+    return {
+        "threshold": float(threshold),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": float(tp / max(tp + fp, 1.0)),
+        "recall": float(tp / max(tp + fn, 1.0)),
+        "f1": float((2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)),
+    }
+
+
 def prepare_stage0b_dataset(
     ldraw_dir: str | Path,
     omr_dir: str | Path,
     out_dir: str | Path,
     splits_lock_path: str | Path | None = None,
+    stage0a_split_path: str | Path | None = None,
+    extra_heldout_parts: Sequence[str] = (),
     num_replay_queries: int = 512,
     voxel_resolution: int = 64,
     neg_ratio: float = 0.5,
@@ -108,15 +236,20 @@ def prepare_stage0b_dataset(
     max_sets: int | None = None,
     val_fraction: float = 0.10,
     test_fraction: float = 0.05,
+    unseen_part_val_fraction: float = 0.0,
+    unseen_part_test_fraction: float = 0.0,
+    drop_sets_with_excluded_parts: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Build cached Stage 0B parts + OMR pairwise contact datasets under `out_dir`.
+    """Build cached Stage 0B parts + OMR pairwise contact datasets with 4-tier evaluation & zero leakage.
 
     Guarantees:
-      - Zero leakage: skips heldout OMR sets and excluded LDraw parts from `splits_lock.json`.
-      - Set-disjoint splits: train / val / test are split at OMR assembly level.
-      - Each cached part stores two independent 1024-pt surface samplings, 16 canonical anchors,
-        global descriptors, and compact Stage 0A Occupancy/UDF replay queries.
+      - Zero benchmark leakage: skips heldout OMR sets & T4 excluded LDraw parts from `splits_lock.json`.
+      - Zero cross-stage leakage: parts from `stage0a_split_path` (`test` split) and reserved
+        unseen-part families NEVER enter `pairs_train.pt`.
+      - Assembly deduplication: removes duplicate `set_key` and duplicate content hashes with full audit counts.
+      - 4-tier evaluation splits: writes `pairs_{val,test}_{unseen_sets,one_unseen,both_unseen}.pt`
+        alongside standard `pairs_{train,val,test}.pt`.
     """
     ldraw_root = Path(ldraw_dir)
     omr_root = Path(omr_dir)
@@ -124,6 +257,11 @@ def prepare_stage0b_dataset(
     out_root.mkdir(parents=True, exist_ok=True)
 
     zl_filter = ZeroLeakageFilter.from_lock_file(splits_lock_path) if splits_lock_path else None
+    stage0a_heldout: set[str] = (
+        load_stage0a_heldout_parts(stage0a_split_path) if stage0a_split_path else set()
+    )
+    for pid in extra_heldout_parts:
+        stage0a_heldout.add(ZeroLeakageFilter._part_key(pid))
 
     omr_files = sorted(
         [
@@ -135,21 +273,43 @@ def prepare_stage0b_dataset(
     if max_sets is not None:
         omr_files = omr_files[: int(max_sets)]
 
-    # Phase 1: Filter assemblies & discover referenced LDraw leaf parts
-    from creator_base.geometry.stage0b_contacts import parse_ldraw_assembly
-
+    # Phase 1: Filter & deduplicate assemblies with explicit step-by-step accounting
     allowed_assemblies: list[tuple[str, Path]] = []
     referenced_parts: set[str] = set()
-    skipped_sets = 0
+    seen_set_keys: set[str] = set()
+    seen_content_hashes: set[str] = set()
+    audit_counts = {
+        "scanned": len(omr_files),
+        "skipped_heldout_lock": 0,
+        "skipped_duplicate_set_id": 0,
+        "skipped_empty_or_single": 0,
+        "skipped_contains_excluded_part": 0,
+        "skipped_duplicate_content": 0,
+    }
 
     for omr_path in omr_files:
         set_id = ZeroLeakageFilter.set_key(omr_path.stem)
         if zl_filter is not None and not zl_filter.is_omr_set_allowed(set_id):
-            skipped_sets += 1
+            audit_counts["skipped_heldout_lock"] += 1
+            continue
+        if set_id in seen_set_keys:
+            audit_counts["skipped_duplicate_set_id"] += 1
             continue
         insts = parse_ldraw_assembly(omr_path)
         if len(insts) < 2:
+            audit_counts["skipped_empty_or_single"] += 1
             continue
+        if drop_sets_with_excluded_parts and zl_filter is not None:
+            if any(not zl_filter.is_part_allowed(part_id=inst.part_id) for inst in insts):
+                audit_counts["skipped_contains_excluded_part"] += 1
+                continue
+        c_hash = _assembly_content_hash(insts)
+        if c_hash in seen_content_hashes:
+            audit_counts["skipped_duplicate_content"] += 1
+            continue
+
+        seen_set_keys.add(set_id)
+        seen_content_hashes.add(c_hash)
         allowed_assemblies.append((set_id, omr_path))
         for inst in insts:
             pid = inst.part_id.lower()
@@ -214,8 +374,38 @@ def prepare_stage0b_dataset(
             "udf_targets": geo.udf_norm.astype(np.float32),
         }
 
-    # Phase 3: Split OMR assemblies into disjoint train / val / test sets and extract contact pairs
+    # Phase 2b: Partition cached part families into Stage 0B train vs reserved unseen-val/test parts
+    # Any part from Stage 0A's heldout test set (or its family) is strictly banned from Stage 0B train!
     rng = np.random.default_rng(seed)
+    s0a_test_families = {_part_family_key(p) for p in stage0a_heldout}
+    unseen_test_parts: set[str] = {
+        pid
+        for pid in parts_cache
+        if ZeroLeakageFilter._part_key(pid) in stage0a_heldout
+        or _part_family_key(pid) in s0a_test_families
+    }
+    unseen_val_parts: set[str] = set()
+
+    remaining_families = sorted(
+        {_part_family_key(pid) for pid in parts_cache if pid not in unseen_test_parts}
+    )
+    if remaining_families and (unseen_part_val_fraction > 0.0 or unseen_part_test_fraction > 0.0):
+        fam_perm = list(rng.permutation(remaining_families))
+        n_fam = len(fam_perm)
+        n_ut = int(round(n_fam * float(unseen_part_test_fraction)))
+        n_uv = int(round(n_fam * float(unseen_part_val_fraction)))
+        ut_fams = set(fam_perm[:n_ut])
+        uv_fams = set(fam_perm[n_ut : n_ut + n_uv])
+        for pid in parts_cache:
+            fk = _part_family_key(pid)
+            if fk in ut_fams:
+                unseen_test_parts.add(pid)
+            elif fk in uv_fams:
+                unseen_val_parts.add(pid)
+
+    reserved_unseen_parts = unseen_val_parts | unseen_test_parts
+
+    # Phase 3: Split OMR assemblies into disjoint train / val / test sets & route into 4-tier eval splits
     set_ids = sorted({sid for sid, _ in allowed_assemblies})
     perm = rng.permutation(set_ids)
     n_total = len(set_ids)
@@ -228,6 +418,9 @@ def prepare_stage0b_dataset(
     val_ids = set(perm[n_test : n_test + n_val])
 
     split_pairs: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    train_seen_parts: set[str] = set()
+    dropped_cross_stage_train_pairs = 0
+
     for i, (set_id, omr_path) in enumerate(allowed_assemblies):
         records = extract_omr_contact_pairs(
             assembly_path=omr_path,
@@ -240,42 +433,106 @@ def prepare_stage0b_dataset(
             max_pos_pairs=max_pairs_per_set,
             seed=seed + i,
         )
-        split = "test" if set_id in test_ids else ("val" if set_id in val_ids else "train")
+        base_split = "test" if set_id in test_ids else ("val" if set_id in val_ids else "train")
         for rec in records:
-            split_pairs[split].append(
-                {
-                    "set_id": rec.set_id,
-                    "part_a_id": rec.part_a_id,
-                    "part_b_id": rec.part_b_id,
-                    "contact_matrix": rec.contact_matrix.astype(np.float32),
-                    "is_positive": bool(rec.is_positive),
-                    "num_contacts": int(rec.num_contacts),
-                    "rel_pos_mm": rec.rel_pos_mm.astype(np.float32),
-                    "rel_rot": rec.rel_rot.astype(np.float32),
-                }
-            )
+            pa_id, pb_id = rec.part_a_id, rec.part_b_id
+            touches_test_part = (pa_id in unseen_test_parts) or (pb_id in unseen_test_parts)
+            touches_val_part = (pa_id in unseen_val_parts) or (pb_id in unseen_val_parts)
+
+            item = {
+                "set_id": rec.set_id,
+                "part_a_id": pa_id,
+                "part_b_id": pb_id,
+                "contact_matrix": rec.contact_matrix.astype(np.float32),
+                "is_positive": bool(rec.is_positive),
+                "num_contacts": int(rec.num_contacts),
+                "rel_pos_mm": rec.rel_pos_mm.astype(np.float32),
+                "rel_rot": rec.rel_rot.astype(np.float32),
+            }
+            if base_split == "train":
+                if touches_test_part:
+                    # Strictly ban Stage 0A test / unseen-test parts from Stage 0B train; route to test
+                    split_pairs["test"].append(item)
+                    dropped_cross_stage_train_pairs += 1
+                elif touches_val_part:
+                    split_pairs["val"].append(item)
+                    dropped_cross_stage_train_pairs += 1
+                else:
+                    split_pairs["train"].append(item)
+                    train_seen_parts.add(pa_id)
+                    train_seen_parts.add(pb_id)
+            elif base_split == "val":
+                if touches_test_part:
+                    split_pairs["test"].append(item)
+                else:
+                    split_pairs["val"].append(item)
+            else:
+                split_pairs["test"].append(item)
+
+    # Tag every val/test pair with its exact generalization tier (relative to actual train_seen_parts!)
+    tier_splits: dict[str, list[dict[str, Any]]] = {}
+    for split_name in ("val", "test"):
+        tier_buckets: dict[str, list[dict[str, Any]]] = {
+            "unseen_sets": [],
+            "one_unseen": [],
+            "both_unseen": [],
+        }
+        for item in split_pairs[split_name]:
+            a_seen = item["part_a_id"] in train_seen_parts
+            b_seen = item["part_b_id"] in train_seen_parts
+            if a_seen and b_seen:
+                tier = "unseen_sets"
+            elif a_seen or b_seen:
+                tier = "one_unseen"
+            else:
+                tier = "both_unseen"
+            item["eval_tier"] = tier
+            tier_buckets[tier].append(item)
+        for tier, rows in tier_buckets.items():
+            tier_splits[f"{split_name}_{tier}"] = rows
+
+    for item in split_pairs["train"]:
+        item["eval_tier"] = "train"
 
     torch.save(parts_cache, out_root / "parts_cache.pt")
     for split, items in split_pairs.items():
         torch.save(items, out_root / f"pairs_{split}.pt")
+    for tier_name, items in tier_splits.items():
+        torch.save(items, out_root / f"pairs_{tier_name}.pt")
+
+    def _pair_stats(items: list[dict[str, Any]]) -> dict[str, int]:
+        return {
+            "total": len(items),
+            "positive": sum(1 for x in items if x["is_positive"]),
+            "negative": sum(1 for x in items if not x["is_positive"]),
+        }
 
     meta = {
-        "set_ids": {"train": sorted(set(set_ids) - test_ids - val_ids),
-                    "val": sorted(val_ids), "test": sorted(test_ids)},
+        "audit_counts": audit_counts,
+        "set_ids": {
+            "train": sorted(set(set_ids) - test_ids - val_ids),
+            "val": sorted(val_ids),
+            "test": sorted(test_ids),
+        },
+        "part_splits": {
+            "train_seen_count": len(train_seen_parts),
+            "unseen_val_reserved_count": len(unseen_val_parts),
+            "unseen_test_reserved_count": len(unseen_test_parts),
+            "stage0a_heldout_overlap_in_train": len(
+                {ZeroLeakageFilter._part_key(p) for p in train_seen_parts} & stage0a_heldout
+            ),
+            "dropped_cross_stage_train_pairs": dropped_cross_stage_train_pairs,
+        },
         "skipped_reasons": skipped_reasons,
         "num_assemblies_scanned": len(omr_files),
         "num_assemblies_allowed": len(allowed_assemblies),
-        "num_assemblies_skipped_leakage": skipped_sets,
+        "num_assemblies_skipped_leakage": audit_counts["skipped_heldout_lock"],
         "num_parts_cached": len(parts_cache),
         "num_parts_skipped": skipped_parts,
         "anchor_role_counts": {ANCHOR_ROLES[i]: int(role_counts[i]) for i in range(len(ANCHOR_ROLES))},
         "pairs": {
-            split: {
-                "total": len(items),
-                "positive": sum(1 for x in items if x["is_positive"]),
-                "negative": sum(1 for x in items if not x["is_positive"]),
-            }
-            for split, items in split_pairs.items()
+            **{split: _pair_stats(items) for split, items in split_pairs.items()},
+            **{tier_name: _pair_stats(items) for tier_name, items in tier_splits.items()},
         },
     }
     with open(out_root / "metadata.json", "w", encoding="utf-8") as f:
@@ -284,7 +541,7 @@ def prepare_stage0b_dataset(
 
 
 class Stage0BDataset(Dataset):
-    """PyTorch Dataset yielding paired parts, canonical 16 anchors, contact maps & Stage 0A replay."""
+    """PyTorch Dataset yielding paired parts, canonical 16 anchors, contact & pose-free compat maps."""
 
     def __init__(
         self,
@@ -320,8 +577,11 @@ class Stage0BDataset(Dataset):
 
         q_total = len(pa["occ_query_xyz"])
         if q_total > self.num_replay_queries:
-            sel = (np.random.choice(q_total, size=self.num_replay_queries, replace=False)
-                   if self.augment_views else np.arange(self.num_replay_queries))
+            sel = (
+                np.random.choice(q_total, size=self.num_replay_queries, replace=False)
+                if self.augment_views
+                else np.arange(self.num_replay_queries)
+            )
             occ_xyz = pa["occ_query_xyz"][sel]
             occ_y = pa["occ_targets"][sel]
             udf_y = pa["udf_targets"][sel]
@@ -329,6 +589,14 @@ class Stage0BDataset(Dataset):
             occ_xyz = pa["occ_query_xyz"]
             occ_y = pa["occ_targets"]
             udf_y = pa["udf_targets"]
+
+        compat_tgt, compat_msk = build_pose_free_compatibility_targets(
+            pa["anchor_type"],
+            pa["anchor_valid"],
+            pb["anchor_type"],
+            pb["anchor_valid"],
+            observed_contact=pair["contact_matrix"],
+        )
 
         return {
             "points_a": torch.from_numpy(pts_a.copy()),
@@ -346,6 +614,8 @@ class Stage0BDataset(Dataset):
             "anchor_type_b": torch.from_numpy(pb["anchor_type"].copy()),
             "anchor_valid_b": torch.from_numpy(pb["anchor_valid"].copy()),
             "contact_heatmap_targets": torch.from_numpy(pair["contact_matrix"].copy()),
+            "compat_targets": torch.from_numpy(compat_tgt),
+            "compat_mask": torch.from_numpy(compat_msk),
             "rel_pos_mm": torch.from_numpy(pair["rel_pos_mm"].copy()),
             "rel_rot": torch.from_numpy(pair["rel_rot"].copy()),
             "occ_query_xyz": torch.from_numpy(occ_xyz.copy()),
@@ -355,7 +625,7 @@ class Stage0BDataset(Dataset):
 
 
 def summarize_validation(metrics: dict[str, list[float]]) -> dict[str, float]:
-    """Micro-average contact cells and top-1 hits across the entire split."""
+    """Micro-average contact cells, pose-free compatibility, and top-1 hits across the split."""
     summary = {f"val_{k}": float(np.mean(vs)) for k, vs in metrics.items()}
     if "contact_tp" in metrics:
         for key in ("contact_tp", "contact_fp", "contact_fn", "positive_pairs", "top1_hits"):
@@ -363,15 +633,24 @@ def summarize_validation(metrics: dict[str, list[float]]) -> dict[str, float]:
         tp = summary["val_contact_tp"]
         fp = summary["val_contact_fp"]
         fn = summary["val_contact_fn"]
-        summary["val_contact_f1"] = 2 * tp / max(1., 2 * tp + fp + fn)
-        summary["val_contact_precision"] = tp / max(1., tp + fp)
-        summary["val_contact_recall"] = tp / max(1., tp + fn)
-        summary["val_contact_top1_acc"] = summary["val_top1_hits"] / max(1., summary["val_positive_pairs"])
+        summary["val_contact_f1"] = 2.0 * tp / max(1.0, 2.0 * tp + fp + fn)
+        summary["val_contact_precision"] = tp / max(1.0, tp + fp)
+        summary["val_contact_recall"] = tp / max(1.0, tp + fn)
+        summary["val_contact_top1_acc"] = summary["val_top1_hits"] / max(
+            1.0, summary["val_positive_pairs"]
+        )
+    if "compat_tp" in metrics:
+        ctp = float(sum(metrics.get("compat_tp", [])))
+        cfp = float(sum(metrics.get("compat_fp", [])))
+        cfn = float(sum(metrics.get("compat_fn", [])))
+        ctn = float(sum(metrics.get("compat_tn", [])))
+        summary["val_compat_f1"] = 2.0 * ctp / max(1.0, 2.0 * ctp + cfp + cfn)
+        summary["val_compat_acc"] = (ctp + ctn) / max(1.0, ctp + ctn + cfp + cfn)
     return summary
 
 
 class Stage0BContactTrainer:
-    """Stage 0B Trainer: Hungarian Anchors + 16x16 Contact Heatmap + 448D e_part + Stage 0A Replay."""
+    """Stage 0B Trainer: Hungarian Anchors + Pose-Free Compat + 16x16 Contact + Stage 0A Replay."""
 
     def __init__(
         self,
@@ -383,6 +662,7 @@ class Stage0BContactTrainer:
         self.device = torch.device(self.cfg.device)
         self.encoder = encoder.to(self.device)
         self.aux_heads = aux_heads.to(self.device)
+        self.best_contact_threshold: float = 0.0
         self.optimizer = torch.optim.AdamW(
             list(self.encoder.parameters()) + list(self.aux_heads.parameters()),
             lr=self.cfg.lr,
@@ -392,16 +672,14 @@ class Stage0BContactTrainer:
         self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
 
     def load_stage0a_checkpoint(self, ckpt_path: str | Path) -> dict[str, Any]:
-        """Load Stage 0A weights cleanly (supports both Creator-base and local Stage 0A ckpt formats).
-
-        `Mesh2Token` loads strictly when keys match; `aux_heads` loads with `strict=False` so
-        Stage 0B heads (`rel_pose_proj`, `e_part_geo_head`) initialize fresh without errors.
-        """
+        """Load Stage 0A (or Stage 0B) weights cleanly with graceful `strict=False` on aux_heads."""
         raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         enc_state = None
         aux_state = None
 
         if isinstance(raw, dict):
+            if "best_contact_threshold" in raw:
+                self.best_contact_threshold = float(raw["best_contact_threshold"])
             for k in ("mesh2token", "encoder", "enc", "model_state_dict"):
                 if k in raw and isinstance(raw[k], dict):
                     enc_state = raw[k]
@@ -410,7 +688,6 @@ class Stage0BContactTrainer:
                 if k in raw and isinstance(raw[k], dict):
                     aux_state = raw[k]
                     break
-            # Handle unified Creator2Model or flat state_dict with `mesh2token.` prefixes
             if enc_state is None and "model" in raw and isinstance(raw["model"], dict):
                 sd = raw["model"]
                 if any(key.startswith("mesh2token.") for key in sd):
@@ -442,7 +719,12 @@ class Stage0BContactTrainer:
             report["aux_unexpected"] = list(res_aux.unexpected_keys)
         return report
 
-    def save_checkpoint(self, path: str | Path, epoch: int = 0, metrics: dict[str, float] | None = None) -> None:
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        epoch: int = 0,
+        metrics: dict[str, float] | None = None,
+    ) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         torch.save(
@@ -452,6 +734,7 @@ class Stage0BContactTrainer:
                 "aux_heads": self.aux_heads.state_dict(),
                 "optimizer": self.optimizer.state_dict(),
                 "stage0b_cfg": asdict(self.cfg),
+                "best_contact_threshold": float(self.best_contact_threshold),
                 "metrics": metrics or {},
             },
             p,
@@ -463,14 +746,43 @@ class Stage0BContactTrainer:
         )
         scale = self.cfg.contact_distance_scale_mm
         if scale > 0 and rel_pos is not None and rel_rot is not None:
-            # Poses are expressed in centroid frames. Use predicted anchors only.
-            # Keep the heatmap from pulling anchor positions away from their targets.
             with torch.no_grad():
                 b_in_a = out_b.anchor_pos_mm @ rel_rot.transpose(-1, -2) + rel_pos[:, None]
                 d2 = (out_a.anchor_pos_mm[:, :, None] - b_in_a[:, None]).square().sum(-1)
                 bias = (1.5 - 0.5 * d2 / scale**2).clamp_min(-8.0)
             logits = logits + bias
         return logits
+
+    def _resolve_compat_targets(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if "compat_targets" in batch:
+            return (
+                _to_device(batch["compat_targets"], self.device),
+                _to_device(batch.get("compat_mask"), self.device),
+            )
+        if "anchor_type" in batch and "anchor_type_b" in batch:
+            va = batch.get("anchor_valid")
+            vb = batch.get("anchor_valid_b")
+            va_np = va.cpu().numpy() if va is not None else np.ones_like(batch["anchor_type"].cpu().numpy(), dtype=bool)
+            vb_np = vb.cpu().numpy() if vb is not None else np.ones_like(batch["anchor_type_b"].cpu().numpy(), dtype=bool)
+            obs_np = (
+                batch["contact_heatmap_targets"].cpu().numpy()
+                if "contact_heatmap_targets" in batch
+                else None
+            )
+            tgt_np, msk_np = build_pose_free_compatibility_targets(
+                batch["anchor_type"].cpu().numpy(),
+                va_np,
+                batch["anchor_type_b"].cpu().numpy(),
+                vb_np,
+                observed_contact=obs_np,
+            )
+            return (
+                torch.from_numpy(tgt_np).to(self.device),
+                torch.from_numpy(msk_np).to(self.device),
+            )
+        return None, None
 
     def _forward_and_loss(self, batch: dict[str, torch.Tensor]) -> LossBreakdown:
         pts_a = _to_device(batch["points_a"], self.device)
@@ -480,6 +792,9 @@ class Stage0BContactTrainer:
         out_b = None
         contact_logits = None
         contact_targets = None
+        compat_logits = None
+        compat_targets = None
+        compat_mask = None
         if "points_b" in batch:
             out_b = self.encoder(
                 _to_device(batch["points_b"], self.device),
@@ -499,10 +814,17 @@ class Stage0BContactTrainer:
                 contact_logits = self._contact_logits(out_a, out_b, rel_pos, rel_rot)
                 contact_targets = _to_device(batch["contact_heatmap_targets"], self.device)
 
+            if self.cfg.compat_weight > 0.0:
+                compat_targets, compat_mask = self._resolve_compat_targets(batch)
+                if compat_targets is not None:
+                    compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
+
         occ_logits = None
         udf_pred = None
         if "occ_query_xyz" in batch and "occ_targets" in batch:
-            occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
+            occ_logits, udf_pred = self.aux_heads.decode_part(
+                out_a, _to_device(batch["occ_query_xyz"], self.device)
+            )
 
         e_part_geo_pred = None
         target_e_part_geo = _to_device(batch.get("e_part_geo"), self.device)
@@ -531,6 +853,9 @@ class Stage0BContactTrainer:
             target_anchor_valid_b=_to_device(batch.get("anchor_valid_b"), self.device),
             contact_heatmap_logits=contact_logits,
             contact_heatmap_targets=contact_targets,
+            compat_logits=compat_logits,
+            compat_targets=compat_targets,
+            compat_mask=compat_mask,
             e_part_geo_pred=e_part_geo_pred,
             target_e_part_geo=target_e_part_geo,
             e_part_view2=e_part_view2,
@@ -542,6 +867,7 @@ class Stage0BContactTrainer:
             anchor_type_weight=self.cfg.anchor_type_weight,
             contact_weight=self.cfg.contact_weight,
             contact_pos_weight=self.cfg.contact_pos_weight,
+            compat_weight=self.cfg.compat_weight,
             e_part_geo_weight=self.cfg.e_part_geo_weight,
             e_part_inv_weight=self.cfg.e_part_inv_weight,
             use_hungarian=True,
@@ -577,12 +903,18 @@ class Stage0BContactTrainer:
         return bd
 
     @torch.no_grad()
-    def evaluate_batch(self, batch: dict[str, torch.Tensor]) -> dict[str, float]:
-        """Evaluate Hungarian-matched anchor accuracy, 16x16 contact quality, and Stage 0A replay."""
+    def _eval_batch_internal(
+        self,
+        batch: dict[str, torch.Tensor],
+        contact_threshold: float = 0.0,
+        return_contact_arrays: bool = False,
+    ) -> tuple[dict[str, float], np.ndarray | None, np.ndarray | None]:
         was_enc = self.encoder.training
         was_aux = self.aux_heads.training
         self.encoder.eval()
         self.aux_heads.eval()
+        hm_logits_np = None
+        hm_tgt_np = None
         try:
             pts_a = _to_device(batch["points_a"], self.device)
             gf_a = _to_device(batch["global_feat_a"], self.device)
@@ -675,15 +1007,17 @@ class Stage0BContactTrainer:
                     metrics["contact_bce"] = float(
                         F.binary_cross_entropy_with_logits(hm_logits, hm_tgt).item()
                     )
-                    pred_pos = hm_logits >= 0.0
+                    pred_pos = hm_logits >= float(contact_threshold)
                     true_pos = hm_tgt > 0.5
                     tp = float((pred_pos & true_pos).sum().item())
                     fp = float((pred_pos & (~true_pos)).sum().item())
                     fn = float(((~pred_pos) & true_pos).sum().item())
                     metrics["contact_f1"] = (2.0 * tp) / max(2.0 * tp + fp + fn, 1.0)
                     metrics.update(contact_tp=tp, contact_fp=fp, contact_fn=fn)
+                    if return_contact_arrays:
+                        hm_logits_np = hm_logits.detach().cpu().numpy().astype(np.float32)
+                        hm_tgt_np = hm_tgt.detach().cpu().numpy().astype(np.float32)
 
-                    # Top-1 contact accuracy on positive pairs
                     top1_hits: list[float] = []
                     for b in range(hm_logits.shape[0]):
                         if bool(true_pos[b].any()):
@@ -694,13 +1028,41 @@ class Stage0BContactTrainer:
                         metrics["top1_hits"] = float(sum(top1_hits))
                         metrics["positive_pairs"] = float(len(top1_hits))
 
+                # Evaluate dedicated pose-free compatibility head over valid masked cells
+                compat_tgt, compat_msk = self._resolve_compat_targets(batch)
+                if compat_tgt is not None:
+                    compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
+                    c_tgt = compat_tgt.float()
+                    c_msk = compat_msk.float() if compat_msk is not None else torch.ones_like(c_tgt)
+                    if matches_a is not None and matches_b is not None:
+                        c_tgt = align_contact_heatmap_targets(c_tgt, matches_a, matches_b)
+                        c_msk = align_contact_heatmap_targets(c_msk, matches_a, matches_b)
+                    valid_c = c_msk > 0.5
+                    if bool(valid_c.any()):
+                        raw_c = F.binary_cross_entropy_with_logits(compat_logits, c_tgt, reduction="none")
+                        metrics["compat_bce"] = float(raw_c[valid_c].mean().item())
+                        cp = (compat_logits >= 0.0) & valid_c
+                        ct = (c_tgt > 0.5) & valid_c
+                        ctp = float((cp & ct).sum().item())
+                        cfp = float((cp & (~ct) & valid_c).sum().item())
+                        cfn = float(((~cp) & ct).sum().item())
+                        ctn = float(((~cp) & (~ct) & valid_c).sum().item())
+                        metrics["compat_tp"] = ctp
+                        metrics["compat_fp"] = cfp
+                        metrics["compat_fn"] = cfn
+                        metrics["compat_tn"] = ctn
+                        metrics["compat_f1"] = (2.0 * ctp) / max(2.0 * ctp + cfp + cfn, 1.0)
+                        metrics["compat_acc"] = (ctp + ctn) / max(ctp + ctn + cfp + cfn, 1.0)
+
             if all_pos_errs:
                 metrics["anchor_pos_mae_mm"] = float(np.mean(all_pos_errs))
                 metrics["anchor_normal_deg"] = float(np.mean(all_ang_errs))
                 metrics["anchor_role_acc"] = float(np.mean(all_role_hits))
 
             if "occ_query_xyz" in batch and "occ_targets" in batch:
-                occ_logits, udf_pred = self.aux_heads.decode_part(out_a, _to_device(batch["occ_query_xyz"], self.device))
+                occ_logits, udf_pred = self.aux_heads.decode_part(
+                    out_a, _to_device(batch["occ_query_xyz"], self.device)
+                )
                 occ_m = compute_calibrated_occupancy_metrics(
                     occ_logits.cpu().numpy(),
                     batch["occ_targets"].cpu().numpy(),
@@ -711,12 +1073,195 @@ class Stage0BContactTrainer:
                     metrics["replay_udf_mae_mm"] = float(
                         (udf_pred - udf_tgt).abs().mean().item() * self.aux_heads.max_udf_mm
                     )
-            return metrics
+            return metrics, hm_logits_np, hm_tgt_np
         finally:
             if was_enc:
                 self.encoder.train()
             if was_aux:
                 self.aux_heads.train()
+
+    @torch.no_grad()
+    def evaluate_batch(
+        self,
+        batch: dict[str, torch.Tensor],
+        contact_threshold: float = 0.0,
+    ) -> dict[str, float]:
+        """Evaluate Hungarian-matched anchor accuracy, pose-free compat, 16x16 contact & replay."""
+        metrics, _, _ = self._eval_batch_internal(
+            batch, contact_threshold=contact_threshold, return_contact_arrays=False
+        )
+        return metrics
+
+    @torch.no_grad()
+    def evaluate_loader(
+        self,
+        loader: DataLoader,
+        *,
+        prefix: str = "val",
+        contact_threshold: float | None = None,
+        tune_threshold: bool = False,
+    ) -> dict[str, float]:
+        """Evaluate a full DataLoader with optional validation-only F1 threshold sweep."""
+        if loader is None or len(loader) == 0:
+            return {}
+        acc: dict[str, list[float]] = {}
+        all_logits: list[np.ndarray] = []
+        all_targets: list[np.ndarray] = []
+        base_thr = 0.0 if contact_threshold is None else float(contact_threshold)
+
+        for batch in loader:
+            m, lg, tg = self._eval_batch_internal(
+                batch,
+                contact_threshold=base_thr,
+                return_contact_arrays=(tune_threshold or contact_threshold is not None),
+            )
+            for k, v in m.items():
+                acc.setdefault(k, []).append(float(v))
+            if lg is not None and tg is not None:
+                all_logits.append(lg.reshape(-1))
+                all_targets.append(tg.reshape(-1))
+
+        raw_summary = summarize_validation(acc)
+        summary = {
+            (f"{prefix}_{k[4:]}" if k.startswith("val_") else f"{prefix}_{k}"): v
+            for k, v in raw_summary.items()
+        }
+
+        if all_logits:
+            cat_l = np.concatenate(all_logits, axis=0)
+            cat_t = np.concatenate(all_targets, axis=0)
+            if tune_threshold:
+                cal = sweep_contact_threshold(cat_l, cat_t)
+                summary[f"{prefix}_cal_threshold"] = cal["best_threshold"]
+                summary[f"{prefix}_cal_contact_f1"] = cal["best_f1"]
+                summary[f"{prefix}_cal_contact_precision"] = cal["best_precision"]
+                summary[f"{prefix}_cal_contact_recall"] = cal["best_recall"]
+                summary[f"{prefix}_cal_contact_fp"] = cal["best_fp"]
+            elif contact_threshold is not None:
+                cal = _eval_contact_at_threshold(cat_l, cat_t, contact_threshold)
+                summary[f"{prefix}_cal_threshold"] = cal["threshold"]
+                summary[f"{prefix}_cal_contact_f1"] = cal["f1"]
+                summary[f"{prefix}_cal_contact_precision"] = cal["precision"]
+                summary[f"{prefix}_cal_contact_recall"] = cal["recall"]
+                summary[f"{prefix}_cal_contact_fp"] = cal["fp"]
+        return summary
+
+    @torch.no_grad()
+    def evaluate_geometry_retention(
+        self,
+        parts_cache: Mapping[str, Mapping[str, np.ndarray]] | str | Path,
+        *,
+        part_ids: Sequence[str] | None = None,
+        max_parts: int | None = None,
+        batch_size: int = 16,
+    ) -> dict[str, float]:
+        """Measure independent Stage 0A Occupancy IoU & UDF MAE (mm) to verify zero geometry forgetting."""
+        cache = (
+            torch.load(parts_cache, map_location="cpu", weights_only=False)
+            if isinstance(parts_cache, (str, Path))
+            else parts_cache
+        )
+        keys = list(part_ids) if part_ids is not None else sorted(cache.keys())
+        keys = [k for k in keys if k in cache]
+        if max_parts is not None:
+            keys = keys[: int(max_parts)]
+        if not keys:
+            return {}
+
+        was_enc, was_aux = self.encoder.training, self.aux_heads.training
+        self.encoder.eval()
+        self.aux_heads.eval()
+        inter_tot = 0.0
+        union_tot = 0.0
+        udf_errs: list[float] = []
+        try:
+            for i0 in range(0, len(keys), batch_size):
+                batch_keys = keys[i0 : i0 + batch_size]
+                pts = torch.from_numpy(
+                    np.stack([cache[k].get("points_v1", cache[k].get("points")) for k in batch_keys])
+                ).to(self.device)
+                gf = torch.from_numpy(np.stack([cache[k]["global_feat"] for k in batch_keys])).to(self.device)
+                q_xyz = torch.from_numpy(np.stack([cache[k]["occ_query_xyz"] for k in batch_keys])).to(self.device)
+                occ_y = np.stack([cache[k]["occ_targets"] for k in batch_keys]) > 0.5
+                udf_y = torch.from_numpy(np.stack([cache[k]["udf_targets"] for k in batch_keys])).to(self.device).float()
+
+                out = self.encoder(pts, gf)
+                occ_l, udf_p = self.aux_heads.decode_part(out, q_xyz)
+                pred = occ_l.cpu().numpy() >= 0.0
+                inter_tot += float(np.sum(pred & occ_y))
+                union_tot += float(np.sum(pred | occ_y))
+                udf_errs.append(float((udf_p - udf_y).abs().mean().item() * self.aux_heads.max_udf_mm))
+            return {
+                "geo_retention_parts": float(len(keys)),
+                "geo_retention_iou": float(inter_tot / max(union_tot, 1.0)),
+                "geo_retention_udf_mae_mm": float(np.mean(udf_errs)) if udf_errs else 0.0,
+            }
+        finally:
+            if was_enc:
+                self.encoder.train()
+            if was_aux:
+                self.aux_heads.train()
+
+    @torch.no_grad()
+    def evaluate_epart_retrieval(
+        self,
+        parts_cache: Mapping[str, Mapping[str, np.ndarray]] | str | Path,
+        *,
+        part_ids: Sequence[str] | None = None,
+        max_parts: int | None = None,
+        batch_size: int = 32,
+    ) -> dict[str, float]:
+        """Measure 448D `e_part` cross-view retrieval (Top-1, Top-5, MRR, cosine gap) across cached parts."""
+        cache = (
+            torch.load(parts_cache, map_location="cpu", weights_only=False)
+            if isinstance(parts_cache, (str, Path))
+            else parts_cache
+        )
+        keys = list(part_ids) if part_ids is not None else sorted(cache.keys())
+        keys = [k for k in keys if k in cache and "points_v1" in cache[k] and "points_v2" in cache[k]]
+        if max_parts is not None:
+            keys = keys[: int(max_parts)]
+        if len(keys) < 2:
+            return {}
+
+        was_enc = self.encoder.training
+        self.encoder.eval()
+        z1_list: list[torch.Tensor] = []
+        z2_list: list[torch.Tensor] = []
+        try:
+            for i0 in range(0, len(keys), batch_size):
+                bk = keys[i0 : i0 + batch_size]
+                p1 = torch.from_numpy(np.stack([cache[k]["points_v1"] for k in bk])).to(self.device)
+                p2 = torch.from_numpy(np.stack([cache[k]["points_v2"] for k in bk])).to(self.device)
+                gf = torch.from_numpy(np.stack([cache[k]["global_feat"] for k in bk])).to(self.device)
+                z1_list.append(F.normalize(self.encoder(p1, gf).e_part, p=2, dim=-1).cpu())
+                z2_list.append(F.normalize(self.encoder(p2, gf).e_part, p=2, dim=-1).cpu())
+
+            z1 = torch.cat(z1_list, dim=0)  # [N, 448]
+            z2 = torch.cat(z2_list, dim=0)  # [N, 448]
+            sim = torch.matmul(z1, z2.transpose(0, 1))  # [N, N]
+            n = sim.shape[0]
+            diag = sim.diagonal()
+            # Rank of true match (1-indexed)
+            ranks = (sim > diag[:, None]).sum(dim=1) + 1
+            top1 = float((ranks == 1).float().mean().item())
+            top5 = float((ranks <= min(5, n)).float().mean().item())
+            mrr = float((1.0 / ranks.float()).mean().item())
+            neg_mask = ~torch.eye(n, dtype=torch.bool)
+            pos_cos = float(diag.mean().item())
+            neg_cos = float(sim[neg_mask].mean().item())
+            return {
+                "epart_num_parts": float(n),
+                "epart_top1_acc": top1,
+                "epart_top5_acc": top5,
+                "epart_mrr": mrr,
+                "epart_pos_cos": pos_cos,
+                "epart_neg_cos": neg_cos,
+                "epart_cos_margin": pos_cos - neg_cos,
+            }
+        finally:
+            if was_enc:
+                self.encoder.train()
 
     def fit(
         self,
@@ -724,8 +1269,11 @@ class Stage0BContactTrainer:
         val_loader: DataLoader | None = None,
         epochs: int = 15,
         out_dir: str | Path | None = None,
+        extra_val_loaders: Mapping[str, DataLoader] | None = None,
+        geo_retention_cache: Mapping[str, Mapping[str, np.ndarray]] | str | Path | None = None,
+        geo_retention_part_ids: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Run full Stage 0B training with cosine LR schedule, validation, and checkpointing."""
+        """Run full Stage 0B training with cosine LR, Val threshold calibration & 4-tier eval."""
         total_steps = max(len(train_loader) * max(epochs, 1), 1)
         warmup_steps = min(max(total_steps // 20, 1), 500)
         global_step = 0
@@ -741,7 +1289,6 @@ class Stage0BContactTrainer:
             n_batches = 0
             for batch in train_loader:
                 global_step += 1
-                # Linear warmup -> cosine decay
                 if global_step <= warmup_steps:
                     lr_now = self.cfg.lr * float(global_step) / float(warmup_steps)
                 else:
@@ -759,20 +1306,36 @@ class Stage0BContactTrainer:
 
             train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
             val_summary: dict[str, float] = {}
+            cal_thr = self.best_contact_threshold
             if val_loader is not None and len(val_loader) > 0:
-                val_acc: dict[str, list[float]] = {}
-                for v_batch in val_loader:
-                    vm = self.evaluate_batch(v_batch)
-                    for k, v in vm.items():
-                        val_acc.setdefault(k, []).append(float(v))
-                val_summary = summarize_validation(val_acc)
+                val_summary = self.evaluate_loader(val_loader, prefix="val", tune_threshold=True)
+                cal_thr = float(val_summary.get("val_cal_threshold", 0.0))
+                self.best_contact_threshold = cal_thr
+
+            if extra_val_loaders:
+                for tier_name, t_loader in extra_val_loaders.items():
+                    if t_loader is not None and len(t_loader) > 0:
+                        val_summary.update(
+                            self.evaluate_loader(
+                                t_loader,
+                                prefix=tier_name,
+                                contact_threshold=cal_thr,
+                                tune_threshold=False,
+                            )
+                        )
+
+            if geo_retention_cache is not None:
+                val_summary.update(
+                    self.evaluate_geometry_retention(
+                        geo_retention_cache, part_ids=geo_retention_part_ids
+                    )
+                )
 
             row: dict[str, Any] = {"epoch": epoch, **train_summary, **val_summary}
             history.append(row)
 
             if out_path is not None:
                 self.save_checkpoint(out_path / "last_stage0b.pt", epoch=epoch, metrics=val_summary)
-                # Lower anchor_pos_mae_mm (or train_total if no val) is better
                 score = val_summary.get("val_anchor_pos_mae_mm", train_summary.get("train_total", 0.0))
                 if score < best_score:
                     best_score = score
@@ -794,7 +1357,8 @@ class Stage0BContactTrainer:
         anc_pa, anc_na, anc_ta, anc_va, e_geo_a = [], [], [], [], []
         pts_b, gf_b = [], []
         anc_pb, anc_nb, anc_tb, anc_vb = [], [], [], []
-        hm_list, rel_p_list, rel_r_list = [], [], []
+        hm_list, compat_t_list, compat_m_list = [], [], []
+        rel_p_list, rel_r_list = [], []
         occ_q, occ_y, udf_y = [], [], []
 
         for i in range(batch_size):
@@ -807,6 +1371,9 @@ class Stage0BContactTrainer:
             sb = sample_part_surface(mb, seed=seed + i * 4 + 2)
             geo = sample_stage0_geometry_queries(
                 ma, num_queries=num_occ_queries, voxel_resolution=voxel_resolution, seed=seed + i
+            )
+            ct, cm = build_pose_free_compatibility_targets(
+                aa.role_ids, aa.valid_mask, ab.role_ids, ab.valid_mask, observed_contact=hm
             )
 
             pts_a.append(sa1.points)
@@ -826,6 +1393,8 @@ class Stage0BContactTrainer:
             anc_vb.append(ab.valid_mask)
 
             hm_list.append(hm)
+            compat_t_list.append(ct)
+            compat_m_list.append(cm)
             rel_p_list.append(rel_p)
             rel_r_list.append(rel_r)
             occ_q.append(geo.query_xyz_scaled)
@@ -848,6 +1417,8 @@ class Stage0BContactTrainer:
             "anchor_type_b": torch.from_numpy(np.stack(anc_tb)),
             "anchor_valid_b": torch.from_numpy(np.stack(anc_vb)),
             "contact_heatmap_targets": torch.from_numpy(np.stack(hm_list)),
+            "compat_targets": torch.from_numpy(np.stack(compat_t_list)),
+            "compat_mask": torch.from_numpy(np.stack(compat_m_list)),
             "rel_pos_mm": torch.from_numpy(np.stack(rel_p_list)),
             "rel_rot": torch.from_numpy(np.stack(rel_r_list)),
             "occ_query_xyz": torch.from_numpy(np.stack(occ_q)),

@@ -244,6 +244,18 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
             nn.SiLU(),
             nn.Linear(64, 64),
         )
+        # Dedicated SE(3) pose-free compatibility head: depends ONLY on intrinsic anchor_feat (64D)
+        # Symmetrized indefinite bilinear form allows stud<->tube (+), stud<->stud (-), tube<->tube (+)
+        self.compat_proj_a = nn.Sequential(
+            nn.Linear(c.anchor_feat_dim, 64),
+            nn.SiLU(),
+            nn.Linear(64, 64),
+        )
+        self.compat_proj_b = nn.Sequential(
+            nn.Linear(c.anchor_feat_dim, 64),
+            nn.SiLU(),
+            nn.Linear(64, 64),
+        )
         # Global 448D e_part geometric & anchor-role supervision head:
         # predicts [dx/50, dy/50, dz/50, vol_ratio, role_hist(6)] = 10 dims
         self.e_part_geo_head = nn.Sequential(
@@ -315,6 +327,26 @@ class Mesh2TokenStage0AuxHeads(nn.Module):
     def predict_e_part_geo(self, e_part: torch.Tensor) -> torch.Tensor:
         """Predict [dx/50, dy/50, dz/50, vol_ratio, role_hist(6)] [B, 10] from 448D e_part."""
         return self.e_part_geo_head(e_part)
+
+    def predict_compatibility_heatmap(
+        self,
+        out_a: Mesh2TokenOutput,
+        out_b: Mesh2TokenOutput,
+    ) -> torch.Tensor:
+        """Predict pose-free 16x16 connector compatibility logits [B, 16, 16] from anchor_feat only.
+
+        Strictly SE(3) invariant and symmetric (`compat(A, B) == compat(B, A)^T`). Trains
+        `anchor_feat` to learn intrinsic connector complementarity independently of relative pose.
+        """
+        fa = out_a.anchor_feat
+        fb = out_b.anchor_feat
+        qa_a = self.compat_proj_a(fa)
+        kb_b = self.compat_proj_b(fb)
+        qa_b = self.compat_proj_b(fa)
+        kb_a = self.compat_proj_a(fb)
+        logits_ab = torch.matmul(qa_a, kb_b.transpose(-2, -1))
+        logits_ba = torch.matmul(qa_b, kb_a.transpose(-2, -1))
+        return 0.5 * (logits_ab + logits_ba) / math.sqrt(64.0)
 
     def predict_contact_heatmap(
         self,
