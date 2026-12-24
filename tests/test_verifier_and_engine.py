@@ -118,6 +118,9 @@ def test_physics_verifier_0_05mm_tolerance_and_rotated_collision() -> None:
 
 
 def test_end_to_end_assembly_engine_and_action_ir_jsonl(tmp_path: Path) -> None:
+    import torch
+
+    torch.manual_seed(0)
     cfg = Creator2Config()
     model = Creator2Model(cfg)
     vocab = DynamicPartVocab(model.mesh2token)

@@ -22,6 +22,7 @@ from creator_base.train.stage0b import (
     Stage0BDataset,
     load_stage0a_heldout_parts,
     prepare_stage0b_dataset,
+    repartition_stage0b_cache,
     sweep_contact_threshold,
 )
 from creator_base.train.stages import (
@@ -57,6 +58,7 @@ __all__ = [
     "make_hard_negative_step_batch",
     "match_anchors_hungarian",
     "prepare_stage0b_dataset",
+    "repartition_stage0b_cache",
     "stage0_mesh2token_loss",
     "step_batch",
     "sweep_contact_threshold",

@@ -175,15 +175,58 @@ def test_stage1_full_action_supervision_and_hard_negative_masking() -> None:
     for k in ("focus_ce", "op_ce", "vocab_ce", "color_ce", "contact_pair_ce", "angle_cos", "delta_l1", "p_valid_bce"):
         assert k in bd_pos.terms and np.isfinite(bd_pos.terms[k])
 
+    # Verify valid_head explicitly responds to candidate_cos_sin & candidate_delta_mm
+    # (no contradictory identical-input supervision for wrong_angle / wrong_offset!)
+    model.eval()
+    with torch.no_grad():
+        def _run_valid_logit(b: dict) -> float:
+            out = model.forward_step(
+                macro_e_part=b["macro_e_part"],
+                macro_meta=b["macro_meta"],
+                macro_mask=b["macro_mask"],
+                local_e_part=b["local_e_part"],
+                local_meta=b["local_meta"],
+                local_pos_mm=b["local_pos_mm"],
+                local_quat_xyzw=b["local_quat_xyzw"],
+                local_mask=b["local_mask"],
+                local_contact_types=b["local_contact_types"],
+                e_vocab=b["e_vocab"],
+                num_loops=1,
+                focus_index=b["target_focus_idx"],
+                parent_anchors=b["parent_anchors"],
+                child_anchors=b["child_anchors"],
+                parent_anchor_idx=b["parent_anchor_idx"],
+                child_anchor_idx=b["child_anchor_idx"],
+                candidate_cos_sin=b["candidate_cos_sin"],
+                candidate_delta_mm=b["candidate_delta_mm"],
+            )
+            return float(out.actions.contact.p_valid_logit[0].item())
+
+        pos_logit = _run_valid_logit(pos_batch)
+        neg_ang = make_hard_negative_step_batch(step, cache, engine, kind="wrong_angle", seed=7, verify=False)
+        neg_off = make_hard_negative_step_batch(step, cache, engine, kind="wrong_offset", seed=7, verify=False)
+        neg_part = make_hard_negative_step_batch(step, cache, engine, kind="wrong_part", seed=7, verify=False)
+        assert neg_ang is not None and neg_off is not None and neg_part is not None
+        assert abs(_run_valid_logit(neg_ang) - pos_logit) > 1e-6, "valid_head must depend on candidate_cos_sin"
+        assert abs(_run_valid_logit(neg_off) - pos_logit) > 1e-6, "valid_head must depend on candidate_delta_mm"
+        # wrong_part MUST swap to a genuinely different child part & child_anchors
+        assert int(neg_part["target_vocab_idx"][0].item()) != int(pos_batch["target_vocab_idx"][0].item())
+        assert not torch.allclose(neg_part["child_anchors"]["pos_mm"], pos_batch["child_anchors"]["pos_mm"])
+
     # Hard negative MUST train ONLY p_valid_bce, never pulling pose/action heads toward invalid poses!
-    for neg_kind in ("wrong_anchor", "wrong_angle", "wrong_offset"):
-        neg_batch = make_hard_negative_step_batch(step, cache, engine, kind=neg_kind, seed=7)
+    for neg_kind in ("wrong_anchor", "wrong_angle", "wrong_offset", "wrong_part"):
+        neg_batch = make_hard_negative_step_batch(step, cache, engine, kind=neg_kind, seed=7, verify=False)
+        assert neg_batch is not None
         assert float(neg_batch["target_valid"][0].item()) == 0.0
         bd_neg = trainer.train_step(neg_batch, num_loops=1)
         assert "p_valid_bce" in bd_neg.terms and np.isfinite(bd_neg.terms["p_valid_bce"])
         assert "focus_ce" not in bd_neg.terms
         assert "contact_pair_ce" not in bd_neg.terms
         assert "angle_cos" not in bd_neg.terms
+
+    # PhysicsVerifier-backed wrong_offset (penetrating -2mm) must be verified invalid
+    verified_neg_off = make_hard_negative_step_batch(step, cache, engine, kind="wrong_offset", seed=7, verify=True)
+    assert verified_neg_off is not None and float(verified_neg_off["target_valid"][0].item()) == 0.0
 
 
 def _write_multi_part_ldraw_lib(root: Path) -> Path:
@@ -232,6 +275,8 @@ def _write_multi_part_ldraw_lib(root: Path) -> Path:
 
 
 def test_stage0b_zero_cross_stage_leakage_4tier_eval_and_threshold_sweep(tmp_path: Path) -> None:
+    from creator_base.train.stage0b import repartition_stage0b_cache
+
     # 1) Threshold sweep recovers calibrated optimal F1 on positively shifted logits (pos_weight=64 effect)
     rng = np.random.default_rng(42)
     y = np.zeros(2000, dtype=np.float32)
@@ -245,12 +290,11 @@ def test_stage0b_zero_cross_stage_leakage_4tier_eval_and_threshold_sweep(tmp_pat
     assert cal["best_threshold"] > 1.5
     assert cal["best_f1"] > raw_f1 + 0.5
 
-    # 2) Cross-stage zero leakage + assembly content deduplication + 4-tier eval splits
+    # 2) Strict set-disjointness + cross-stage zero leakage + content dedup + repartition helper
     lib = _write_multi_part_ldraw_lib(tmp_path / "ldraw")
     omr = tmp_path / "omr"
     omr.mkdir()
 
-    # Train assemblies using 3001 + 3003
     set_content_a = "\n".join(
         [
             "1 4 0 0 0    1 0 0 0 1 0 0 0 1 3001.dat",
@@ -259,36 +303,21 @@ def test_stage0b_zero_cross_stage_leakage_4tier_eval_and_threshold_sweep(tmp_pat
     )
     (omr / "1001-1.ldr").write_text(set_content_a, encoding="utf-8")
     (omr / "1002-1.ldr").write_text(set_content_a, encoding="utf-8")  # exact content duplicate!
-    (omr / "1003-1.ldr").write_text(
-        "\n".join(
-            [
-                "1 4 0 0 0    1 0 0 0 1 0 0 0 1 3001.dat",
-                "1 4 0 -24 0  1 0 0 0 1 0 0 0 1 3001.dat",
-                "1 4 0 -48 0  1 0 0 0 1 0 0 0 1 3003.dat",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    # Assembly mixing known (3001) + Stage 0A heldout test part (3005) + 3005<->3005 (both_unseen!)
-    (omr / "1004-1.ldr").write_text(
-        "\n".join(
-            [
-                "1 4 0 0 0     1 0 0 0 1 0 0 0 1 3005.dat",
-                "1 4 0 -24 0   1 0 0 0 1 0 0 0 1 3005.dat",
-                "1 4 10 -48 10 1 0 0 0 1 0 0 0 1 3001.dat",
-            ]
-        ),
-        encoding="utf-8",
-    )
-    (omr / "1005-1.ldr").write_text(
-        "\n".join(
-            [
-                "1 4 0 0 0    1 0 0 0 1 0 0 0 1 3003.dat",
-                "1 4 0 -24 0  1 0 0 0 1 0 0 0 1 3004.dat",
-            ]
-        ),
-        encoding="utf-8",
-    )
+    # Every assembly includes a Stage 0A heldout part (3005) alongside known parts to stress-test
+    # strict set disjointness (train sets with 3005 must DROP those pairs, NEVER leak sets into test!)
+    for idx in range(3, 10):
+        (omr / f"100{idx}-1.ldr").write_text(
+            "\n".join(
+                [
+                    "1 4 0 0 0      1 0 0 0 1 0 0 0 1 3001.dat",
+                    "1 4 0 -24 0    1 0 0 0 1 0 0 0 1 3003.dat",
+                    f"1 4 {idx*2} 0 80  1 0 0 0 1 0 0 0 1 3005.dat",
+                    f"1 4 {idx*2} -24 80 1 0 0 0 1 0 0 0 1 3005.dat",
+                    "1 4 0 -48 0    1 0 0 0 1 0 0 0 1 3004.dat",
+                ]
+            ),
+            encoding="utf-8",
+        )
 
     s0a_split = tmp_path / "stage0a_split.json"
     s0a_split.write_text(json.dumps({"test": ["3005.dat"]}), encoding="utf-8")
@@ -304,11 +333,30 @@ def test_stage0b_zero_cross_stage_leakage_4tier_eval_and_threshold_sweep(tmp_pat
         neg_ratio=0.5,
         val_fraction=0.25,
         test_fraction=0.25,
+        unseen_part_val_fraction=0.25,
+        unseen_part_test_fraction=0.0,
         seed=7,
     )
     assert meta["audit_counts"]["skipped_duplicate_content"] == 1
     assert meta["part_splits"]["stage0a_heldout_overlap_in_train"] == 0
+    # Strict zero set overlap across ALL splits!
+    assert meta["set_overlap_audit"] == {"train_val": 0, "train_test": 0, "val_test": 0}
     assert meta["pairs"]["test_both_unseen"]["positive"] >= 1
+
+    # Also verify fast repartition_stage0b_cache maintains exact zero set overlap & zero part leakage
+    repart_dir = tmp_path / "s0b_repart"
+    re_meta = repartition_stage0b_cache(
+        data_dir=cache_dir,
+        out_dir=repart_dir,
+        stage0a_split_path=s0a_split,
+        val_fraction=0.25,
+        test_fraction=0.25,
+        unseen_part_val_fraction=0.25,
+        unseen_part_test_fraction=0.0,
+        seed=13,
+    )
+    assert re_meta["set_overlap_audit"] == {"train_val": 0, "train_test": 0, "val_test": 0}
+    assert re_meta["part_splits"]["stage0a_heldout_overlap_in_train"] == 0
 
     # 3) Trainer fit with pose-free compat + automatic Val threshold calibration + geo retention + e_part retrieval
     cfg = Creator2Config()
