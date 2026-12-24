@@ -423,3 +423,83 @@ def test_stage1_hard_negative_physics_verification_and_ignore_mask(tmp_path: Pat
     pen_delta = np.array([0.0, 0.0, -2.0], dtype=np.float32)
     assert ds._verify_candidate_invalid(parent_state, [parent_state], 0, 0, 0, 1, base_cs, pen_delta, base_chk) is True
 
+
+
+def test_pilot_contact_profiles():
+    import pytest
+
+    pytest.importorskip("trimesh.ray.ray_pyembree")
+    from creator_base.geometry.stage0b_anchors import ROLE_TO_ID
+    from creator_base.train.stage1 import _connector_role_to_anchor_role, _match_bank_contact_pair
+
+    def entry(role, kind, width=4.8):
+        return {
+            "port_pos_mm": torch.zeros(1, 3),
+            "port_normal": torch.tensor([[0., 1., 0.]]),
+            "port_roles": [_connector_role_to_anchor_role(role)],
+            "pilot_ports": [dict(role=role, kind=kind, width=width, section_width=width)],
+        }
+
+    pin, axle = entry(4, "pin"), entry(5, "axle")
+    hole, cross = entry(3, "round_bore"), entry(3, "cross_bore")
+    assert pin["port_roles"] == axle["port_roles"] == [ROLE_TO_ID["axle_hinge"]]
+    assert hole["port_roles"] == cross["port_roles"] == [ROLE_TO_ID["tube_hole"]]
+    q = np.array([0., 0., 0., 1.])
+    origin = np.zeros(3)
+    for a, b, expected in [
+        (pin, hole, True), (axle, cross, True), (pin, cross, False), (axle, hole, False),
+        (pin, entry(3, "round_bore", 6.), False), (axle, entry(3, "unknown_bore"), False),
+        (hole, cross, False), (pin, axle, False),
+    ]:
+        for parent, child in ((a, b), (b, a)):
+            result = _match_bank_contact_pair(origin, q, parent, origin, q, child)
+            assert (result is not None) == expected
+
+
+def test_pilot_bank_roundtrip_keeps_training_embeddings(tmp_path, monkeypatch):
+    from creator_base.models.mesh2token import Mesh2Token
+    from creator_base.train.stage1 import build_stage1_part_bank
+
+    lib = tmp_path / "ldraw"
+    _write_ldraw_primitives(lib)
+    _write_ldraw_brick(lib / "parts" / "3001.dat", 2, 2)
+    enc = Mesh2Token().eval()
+
+    class Detector:
+        def ports(self, vertices, faces):
+            return [dict(role=3, kind="round_bore", section_width=4.8,
+                         point=np.ones(3), normal=np.array([0., 1., 0.]), feature=torch.ones(24))]
+
+    raw = dict(
+        points_v1=np.zeros((64, enc.cfg.point_feat_dim), dtype=np.float32),
+        global_feat=np.zeros(enc.cfg.global_feat_dim, dtype=np.float32),
+        anchor_pos_mm=np.zeros((16, 3)), anchor_normal=np.zeros((16, 3)),
+        anchor_valid=np.ones(16, dtype=bool), anchor_type=np.zeros(16, dtype=np.int64),
+        centroid_mm=np.array([1., 2., 3.]), bbox_size_mm=np.ones(3),
+    )
+    cache = tmp_path / "parts.pt"
+    torch.save({"3001.dat": raw}, cache)
+    kwargs = dict(ldraw_dir=lib, connector=Detector())
+    bank = build_stage1_part_bank(cache, enc, **kwargs)
+    path = tmp_path / "bank.pt"
+    bank.save(path)
+    bank = Stage1PartBank.load(path)
+    rec = bank.entries[0]
+    assert rec["pilot_ports"][0]["kind"] == "round_bore"
+    assert rec["pilot_ports"][0]["section_width"] == 4.8
+    bank.e_vocab.fill_(0.125)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Unexpected re-encoding or detection")
+
+    with monkeypatch.context() as m:
+        m.setattr(enc, "forward", unexpected)
+        m.setattr(Detector, "ports", unexpected)
+        row = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
+        assert torch.equal(row.e_part, bank.e_vocab[0])
+        assert torch.equal(row.anchor_feat, rec["port_feat"])
+        np.testing.assert_array_equal(row.ports[0]["point"], [0., -1., -2.])
+    del rec["pilot_ports"]
+    legacy = bank.to_dynamic_vocab(enc, **kwargs).get_by_index(0)
+    assert torch.equal(legacy.e_part, bank.e_vocab[0])
+    assert len(legacy.ports) == 1

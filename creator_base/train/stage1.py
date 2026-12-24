@@ -88,12 +88,35 @@ def _resolve_part_dat_path(part_id: str, ldraw_root: Path) -> Path | None:
 
 
 def _connector_role_to_anchor_role(pilot_role: int) -> int:
-    """Map Pilot binary connector role (1=male/stud, 2=female/socket) to ANCHOR_ROLES id."""
-    if int(pilot_role) == 1:
-        return ROLE_TO_ID["stud"]
-    if int(pilot_role) == 2:
-        return ROLE_TO_ID["tube_hole"]
-    return ROLE_TO_ID["flat_face"]
+    """Project Pilot roles onto the frozen six-class head."""
+    roles = {1: "stud", 2: "tube_hole", 3: "tube_hole", 4: "axle_hinge", 5: "axle_hinge"}
+    return ROLE_TO_ID[roles.get(int(pilot_role), "flat_face")]
+
+
+def _pilot_ports(connector, mesh, centroid):
+    ports = []
+    for raw in connector.ports(mesh.vertices, mesh.faces):
+        port = dict(raw, point=np.asarray(raw["point"], dtype=np.float32) - centroid)
+        # Avoid serializing an entire dense feature map for a single port.
+        if isinstance(port.get("feature"), torch.Tensor):
+            port["feature"] = port["feature"].detach().cpu().clone()
+        ports.append(port)
+    return ports
+
+
+def _pilot_pair_allowed(a, b) -> bool:
+    """Filter positives by profile. A failed fit alone is not a negative label."""
+    if a["role"] in (1, 2) and b["role"] in (1, 2):
+        return a["role"] != b["role"]
+    if a["role"] == 3:
+        a, b = b, a
+    if a["role"] not in (4, 5) or b["role"] != 3:
+        return False
+    if not a.get("kind") or not b.get("kind") or "width" not in a:
+        return False
+    from creator_base.connectors import shaft_compatible
+
+    return shaft_compatible(a, b)
 
 
 def _mesh_local_boxes(mesh: TriangleMesh, c_mm: np.ndarray, obb_off: np.ndarray, bbox: np.ndarray):
@@ -210,77 +233,57 @@ class Stage1PartBank:
                                 ldraw_search_dirs=[ldraw_root],
                                 strict=(connector is not None),
                             )
-                            sampled = sample_part_surface(
-                                mesh,
-                                num_points=encoder.cfg.num_surface_points,
-                                uniform_ratio=encoder.cfg.uniform_ratio,
-                                physical_scale_mm=encoder.cfg.physical_scale_mm,
-                                seed=42,
-                            )
-                            c_mm = sampled.centroid_mm.astype(np.float32)
-                            bbox = sampled.bbox_size_mm.astype(np.float32)
-                            obb_off = (sampled.bbox_center_mm - c_mm).astype(np.float32)
+                            # Keep geometry in the same centroid frame as the training bank.
+                            obb_off = (mesh.bbox_center - c_mm).astype(np.float32)
                             local_boxes = _mesh_local_boxes(mesh, c_mm, obb_off, bbox)
-
-                            pts_t = torch.from_numpy(sampled.points).unsqueeze(0).to(dev)
-                            gf_t = torch.from_numpy(sampled.global_feat).unsqueeze(0).to(dev)
-
+                            upgrade = None
                             if connector is not None:
-                                det_ports = [
-                                    dict(p, point=np.asarray(p["point"], dtype=np.float32) - c_mm)
-                                    for p in connector.ports(mesh.vertices, mesh.faces)
-                                ]
-                                if det_ports:
-                                    out = encoder(pts_t, gf_t)
-                                    e_part = out.e_part[0].detach().float().cpu()
-                                    pp_np = np.stack(
-                                        [np.asarray(p["point"], dtype=np.float32) for p in det_ports],
-                                        axis=0,
-                                    )
-                                    pn_np = np.stack(
-                                        [np.asarray(p["normal"], dtype=np.float32) for p in det_ports],
-                                        axis=0,
-                                    )
-                                    pq = encoder.query_ports(
-                                        out,
-                                        torch.from_numpy(pp_np).unsqueeze(0).to(dev),
-                                        torch.from_numpy(pn_np).unsqueeze(0).to(dev),
-                                    )
-                                    p_pos = pq.anchor_pos_mm[0].detach().float().cpu()
-                                    p_nrm = pq.anchor_normal[0].detach().float().cpu()
-                                    p_tl = pq.anchor_type_logits[0].detach().float().cpu()
-                                    p_ft = pq.anchor_feat[0].detach().float().cpu()
-                                    for ip, drec in enumerate(det_ports):
-                                        drec["role_logits"] = p_tl[ip].numpy()
-                                        drec["port_feat"] = p_ft[ip].numpy()
-                                    ports = det_ports
+                                cached = rec.get("pilot_ports")
+                                if cached:
+                                    ports = [dict(port) for port in cached]
+                                else:
+                                    ports = _pilot_ports(connector, mesh, c_mm)
+                                    if ports:
+                                        upgrade = (
+                                            np.stack([port["point"] for port in ports]),
+                                            np.stack([port["normal"] for port in ports]),
+                                        )
                             elif rec.get("ports_source", "parts_cache") == "parts_cache":
-                                # Upgrade 16-slot parts_cache entries to full unbounded LDraw ports
                                 full_anc = extract_ldraw_part_anchors(
-                                    dat_path,
-                                    ldraw_search_dirs=[ldraw_root],
-                                    mesh=mesh,
-                                    num_anchors=None,
+                                    dat_path, ldraw_search_dirs=[ldraw_root], mesh=mesh, num_anchors=None,
                                 )
-                                v_idx = np.flatnonzero(full_anc.valid_mask)
-                                if len(v_idx) > 0:
-                                    out = encoder(pts_t, gf_t)
-                                    e_part = out.e_part[0].detach().float().cpu()
-                                    pp_t = (
-                                        torch.from_numpy(full_anc.pos_mm[v_idx].astype(np.float32))
-                                        .unsqueeze(0)
-                                        .to(dev)
+                                valid = np.flatnonzero(full_anc.valid_mask)
+                                if len(valid):
+                                    upgrade = (
+                                        full_anc.pos_mm[valid] + (full_anc.centroid_mm - c_mm),
+                                        full_anc.normal[valid],
                                     )
-                                    pn_t = (
-                                        torch.from_numpy(full_anc.normal[v_idx].astype(np.float32))
-                                        .unsqueeze(0)
-                                        .to(dev)
-                                    )
-                                    pq = encoder.query_ports(out, pp_t, pn_t)
-                                    p_pos = pq.anchor_pos_mm[0].detach().float().cpu()
-                                    p_nrm = pq.anchor_normal[0].detach().float().cpu()
-                                    p_tl = pq.anchor_type_logits[0].detach().float().cpu()
-                                    p_ft = pq.anchor_feat[0].detach().float().cpu()
+                            if upgrade is not None:
+                                # Legacy banks may need new port features. Always retain e_vocab.
+                                sampled = sample_part_surface(
+                                    mesh,
+                                    num_points=encoder.cfg.num_surface_points,
+                                    uniform_ratio=encoder.cfg.uniform_ratio,
+                                    physical_scale_mm=encoder.cfg.physical_scale_mm,
+                                    seed=42,
+                                )
+                                out = encoder(
+                                    torch.from_numpy(sampled.points).unsqueeze(0).to(dev),
+                                    torch.from_numpy(sampled.global_feat).unsqueeze(0).to(dev),
+                                )
+                                pp, pn = upgrade
+                                pq = encoder.query_ports(
+                                    out,
+                                    torch.as_tensor(pp, dtype=torch.float32, device=dev)[None],
+                                    torch.as_tensor(pn, dtype=torch.float32, device=dev)[None],
+                                )
+                                p_pos = pq.anchor_pos_mm[0].detach().float().cpu()
+                                p_nrm = pq.anchor_normal[0].detach().float().cpu()
+                                p_tl = pq.anchor_type_logits[0].detach().float().cpu()
+                                p_ft = pq.anchor_feat[0].detach().float().cpu()
+                            for ip, port in enumerate(ports):
+                                port["role_logits"] = p_tl[ip].numpy()
+                                port["port_feat"] = p_ft[ip].numpy()
                         except (ValueError, OSError):
                             mesh = None
 
@@ -377,6 +380,7 @@ def build_stage1_part_bank(
                     raw.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)),
                     dtype=np.float32,
                 ).copy()
+                pilot_ports = []
                 ports_source = "parts_cache"
                 port_pos_t: torch.Tensor | None = None
                 port_nrm_t: torch.Tensor | None = None
@@ -405,10 +409,10 @@ def build_stage1_part_bank(
                                 anchor_latents=out.anchor_latents[bi : bi + 1],
                             )
                             if connector is not None:
-                                det = connector.ports(mesh.vertices, mesh.faces)
+                                det = _pilot_ports(connector, mesh, c_mm)
                                 if det:
                                     pp_np = np.stack(
-                                        [np.asarray(p["point"], dtype=np.float32) - c_mm for p in det],
+                                        [p["point"] for p in det],
                                         axis=0,
                                     )
                                     pn_np = np.stack(
@@ -428,6 +432,7 @@ def build_stage1_part_bank(
                                         [_connector_role_to_anchor_role(p["role"]) for p in det],
                                         dtype=np.int64,
                                     )
+                                    pilot_ports = det
                                     ports_source = "connector_pilot"
                             else:
                                 full_anc = extract_ldraw_part_anchors(
@@ -481,6 +486,7 @@ def build_stage1_part_bank(
                         "bbox_size_mm": bbox,
                         "obb_center_offset_mm": obb_off,
                         "ports_source": ports_source,
+                        "pilot_ports": pilot_ports,
                     }
                 )
     finally:
@@ -525,26 +531,30 @@ def _match_bank_contact_pair(
     dist = np.linalg.norm(pw[:, None, :] - cw[None, :, :], axis=-1)
     dot = nw_a @ nw_b.T
 
-    best: tuple[int, int, float] | None = None
+    p_ports = parent_entry.get("pilot_ports")
+    c_ports = child_entry.get("pilot_ports")
+    # Check profiles only for nearby candidates, especially on large plates.
+    opposing = (dist <= dist_tol_mm) & (dot <= normal_dot_max)
+    coaxial = (dist <= 2.0) & (np.abs(dot) >= 0.90)
+    best = None
     best_dist = float("inf")
-    for ia in range(len(p_loc)):
-        ra_role = int(p_roles[ia])
-        for ib in range(len(c_loc)):
-            rb_role = int(c_roles[ib])
-            if (ra_role, rb_role) not in COMPATIBLE_ROLE_PAIRS:
+    for ia, ib in zip(*np.nonzero(opposing | coaxial)):
+        d = float(dist[ia, ib])
+        if d >= best_dist:
+            continue
+        roles = (int(p_roles[ia]), int(c_roles[ib]))
+        if p_ports and c_ports:
+            pa, cb = p_ports[ia], c_ports[ib]
+            if not _pilot_pair_allowed(pa, cb):
                 continue
-            d = float(dist[ia, ib])
-            c = float(dot[ia, ib])
-            is_opposing = d <= dist_tol_mm and c <= normal_dot_max
-            is_coaxial = (
-                ra_role in (1, 2)
-                and rb_role in (1, 2)
-                and d <= 2.0
-                and abs(c) >= 0.90
-            )
-            if (is_opposing or is_coaxial) and d < best_dist:
-                best_dist = d
-                best = (ia, ib, d)
+            allow_coaxial = pa["role"] == 3 or cb["role"] == 3
+        else:
+            if roles not in COMPATIBLE_ROLE_PAIRS:
+                continue
+            allow_coaxial = all(role in (1, 2) for role in roles)
+        if opposing[ia, ib] or (allow_coaxial and coaxial[ia, ib]):
+            best_dist = d
+            best = (int(ia), int(ib), d)
     return best
 
 
