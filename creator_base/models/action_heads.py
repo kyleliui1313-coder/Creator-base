@@ -162,7 +162,7 @@ class ContactManifoldHead(nn.Module):
             nn.Linear(h, h),
             RMSNorm(h),
         )
-        self.ctx_to_pair = nn.Linear(d * 2, h)
+        self.ctx_to_pair = nn.Linear(d * 2, h * 2)
 
         # Continuous manifold regression conditioned on selected anchor pair + context
         self.manifold_mlp = nn.Sequential(
@@ -213,9 +213,15 @@ class ContactManifoldHead(nn.Module):
             child_anchor_pos_mm, child_anchor_normal, child_anchor_type_logits, child_anchor_feat
         )
 
-        ctx = self.ctx_to_pair(torch.cat([summary_token, focus_feat], dim=-1))  # [B, h]
-        p_emb = self.parent_anchor_proj(p_raw) + ctx.unsqueeze(1)  # [B, 16, h]
-        c_emb = self.child_anchor_proj(c_raw)                      # [B, 16, h]
+        # FiLM modulation yields genuine 3-way (parent_i, child_j, context) interaction
+        ctx_scale, ctx_shift = self.ctx_to_pair(
+            torch.cat([summary_token, focus_feat], dim=-1)
+        ).chunk(2, dim=-1)
+        p_emb = (
+            self.parent_anchor_proj(p_raw) * (1.0 + torch.tanh(ctx_scale).unsqueeze(1))
+            + ctx_shift.unsqueeze(1)
+        )  # [B, 16, h]
+        c_emb = self.child_anchor_proj(c_raw)  # [B, 16, h]
 
         pair_logits = torch.matmul(p_emb, c_emb.transpose(-2, -1)) / math.sqrt(self.cfg.contact_hidden_dim)
 

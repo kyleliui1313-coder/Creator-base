@@ -282,7 +282,7 @@ def test_stage0b_prep_dataset_trainer_and_stage0a_ckpt_loading(tmp_path: Path) -
     s0a_aux_sd = {
         k: v
         for k, v in model.stage0_aux.state_dict().items()
-        if not k.startswith("rel_pose_proj.") and not k.startswith("e_part_geo_head.")
+        if not k.startswith(("contact_gate_", "contact_pair_mlp.", "compat_", "e_part_geo_head."))
     }
     torch.save({"mesh2token": model.mesh2token.state_dict(), "aux_heads": s0a_aux_sd}, s0a_ckpt)
 

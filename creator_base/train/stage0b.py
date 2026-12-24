@@ -64,12 +64,15 @@ class Stage0BConfig:
     fp16: bool = False
     lr: float = 3e-4
     min_lr: float = 3e-5
+    encoder_lr_scale: float = 0.25
+    freeze_encoder_epochs: float = 0.0
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
-    # Anti-forgetting Stage 0A geometry replay weights
-    occ_replay_weight: float = 0.25
+    # Anti-forgetting Stage 0A geometry replay weights & retention gate
+    occ_replay_weight: float = 0.5
     dice_weight: float = 0.5
-    udf_replay_weight: float = 0.5
+    udf_replay_weight: float = 1.0
+    min_geo_retention_iou: float = 0.80
     # Primary Stage 0B anchor, pose-conditioned contact & pose-free compatibility weights
     anchor_pos_weight: float = 2.0
     anchor_normal_weight: float = 0.5
@@ -726,20 +729,23 @@ class Stage0BDataset(Dataset):
             pts_a, pts_a_v2 = pa["points_v1"], pa["points_v2"]
             pts_b = pb["points_v1"]
 
-        q_total = len(pa["occ_query_xyz"])
-        if q_total > self.num_replay_queries:
-            sel = (
-                np.random.choice(q_total, size=self.num_replay_queries, replace=False)
-                if self.augment_views
-                else np.arange(self.num_replay_queries)
-            )
-            occ_xyz = pa["occ_query_xyz"][sel]
-            occ_y = pa["occ_targets"][sel]
-            udf_y = pa["udf_targets"][sel]
-        else:
-            occ_xyz = pa["occ_query_xyz"]
-            occ_y = pa["occ_targets"]
-            udf_y = pa["udf_targets"]
+        def _sample_replay(part_rec: dict[str, np.ndarray]):
+            q_total = len(part_rec["occ_query_xyz"])
+            if q_total > self.num_replay_queries:
+                sel = (
+                    np.random.choice(q_total, size=self.num_replay_queries, replace=False)
+                    if self.augment_views
+                    else np.arange(self.num_replay_queries)
+                )
+                return (
+                    part_rec["occ_query_xyz"][sel],
+                    part_rec["occ_targets"][sel],
+                    part_rec["udf_targets"][sel],
+                )
+            return part_rec["occ_query_xyz"], part_rec["occ_targets"], part_rec["udf_targets"]
+
+        occ_xyz, occ_y, udf_y = _sample_replay(pa)
+        occ_xyz_b, occ_y_b, udf_y_b = _sample_replay(pb)
 
         compat_tgt, compat_msk = build_pose_free_compatibility_targets(
             pa["anchor_type"],
@@ -772,6 +778,9 @@ class Stage0BDataset(Dataset):
             "occ_query_xyz": torch.from_numpy(occ_xyz.copy()),
             "occ_targets": torch.from_numpy(occ_y.copy()),
             "udf_targets": torch.from_numpy(udf_y.copy()),
+            "occ_query_xyz_b": torch.from_numpy(occ_xyz_b.copy()),
+            "occ_targets_b": torch.from_numpy(occ_y_b.copy()),
+            "udf_targets_b": torch.from_numpy(udf_y_b.copy()),
         }
 
 
@@ -800,8 +809,23 @@ def summarize_validation(metrics: dict[str, list[float]]) -> dict[str, float]:
     return summary
 
 
+_STAGE0B_ENCODER_HEAD_PREFIXES = (
+    "anchor_trunk.",
+    "anchor_pos_head.",
+    "anchor_normal_head.",
+    "anchor_type_head.",
+    "anchor_feat_head.",
+)
+_STAGE0B_AUX_HEAD_PREFIXES = (
+    "contact_",
+    "compat_",
+    "e_part_geo_head.",
+    "rel_pose_proj.",
+)
+
+
 class Stage0BContactTrainer:
-    """Stage 0B Trainer: Hungarian Anchors + Pose-Free Compat + 16x16 Contact + Stage 0A Replay."""
+    """Stage 0B Trainer: Hungarian Anchors + Pose-Free Compat + 3D Contact + Stage 0A Replay."""
 
     def __init__(
         self,
@@ -814,13 +838,46 @@ class Stage0BContactTrainer:
         self.encoder = encoder.to(self.device)
         self.aux_heads = aux_heads.to(self.device)
         self.best_contact_threshold: float = 0.0
+
+        self._stage0a_params: list[torch.nn.Parameter] = []
+        self._stage0b_head_params: list[torch.nn.Parameter] = []
+        for name, param in self.encoder.named_parameters():
+            if name.startswith(_STAGE0B_ENCODER_HEAD_PREFIXES):
+                self._stage0b_head_params.append(param)
+            else:
+                self._stage0a_params.append(param)
+        for name, param in self.aux_heads.named_parameters():
+            if name.startswith(_STAGE0B_AUX_HEAD_PREFIXES):
+                self._stage0b_head_params.append(param)
+            else:
+                self._stage0a_params.append(param)
+
+        enc_scale = max(0.0, float(self.cfg.encoder_lr_scale))
         self.optimizer = torch.optim.AdamW(
-            list(self.encoder.parameters()) + list(self.aux_heads.parameters()),
+            [
+                {
+                    "name": "stage0a_backbone",
+                    "params": self._stage0a_params,
+                    "lr": self.cfg.lr * enc_scale,
+                    "lr_scale": enc_scale,
+                },
+                {
+                    "name": "stage0b_heads",
+                    "params": self._stage0b_head_params,
+                    "lr": self.cfg.lr,
+                    "lr_scale": 1.0,
+                },
+            ],
             lr=self.cfg.lr,
             weight_decay=self.cfg.weight_decay,
         )
         use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
         self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+
+    def _set_stage0a_frozen(self, frozen: bool) -> None:
+        req = not frozen
+        for p in self._stage0a_params:
+            p.requires_grad = req
 
     def load_stage0a_checkpoint(self, ckpt_path: str | Path) -> dict[str, Any]:
         """Load Stage 0A (or Stage 0B) weights cleanly with graceful `strict=False` on aux_heads."""
@@ -971,11 +1028,33 @@ class Stage0BContactTrainer:
                     compat_logits = self.aux_heads.predict_compatibility_heatmap(out_a, out_b)
 
         occ_logits = None
+        occ_targets = None
         udf_pred = None
+        udf_targets = None
         if "occ_query_xyz" in batch and "occ_targets" in batch:
             occ_logits, udf_pred = self.aux_heads.decode_part(
                 out_a, _to_device(batch["occ_query_xyz"], self.device)
             )
+            occ_targets = _to_device(batch["occ_targets"], self.device)
+            if "udf_targets" in batch:
+                udf_targets = _to_device(batch["udf_targets"], self.device)
+            if (
+                out_b is not None
+                and "occ_query_xyz_b" in batch
+                and "occ_targets_b" in batch
+            ):
+                occ_logits_b, udf_pred_b = self.aux_heads.decode_part(
+                    out_b, _to_device(batch["occ_query_xyz_b"], self.device)
+                )
+                occ_logits = torch.cat([occ_logits, occ_logits_b], dim=0)
+                occ_targets = torch.cat(
+                    [occ_targets, _to_device(batch["occ_targets_b"], self.device)], dim=0
+                )
+                if udf_targets is not None and "udf_targets_b" in batch:
+                    udf_pred = torch.cat([udf_pred, udf_pred_b], dim=0)
+                    udf_targets = torch.cat(
+                        [udf_targets, _to_device(batch["udf_targets_b"], self.device)], dim=0
+                    )
 
         e_part_geo_pred = None
         target_e_part_geo = _to_device(batch.get("e_part_geo"), self.device)
@@ -990,9 +1069,9 @@ class Stage0BContactTrainer:
         return stage0_mesh2token_loss(
             out_a=out_a,
             occ_logits=occ_logits,
-            occ_targets=_to_device(batch.get("occ_targets"), self.device),
-            udf_pred=udf_pred if "udf_targets" in batch else None,
-            udf_targets=_to_device(batch.get("udf_targets"), self.device),
+            occ_targets=occ_targets,
+            udf_pred=udf_pred if udf_targets is not None else None,
+            udf_targets=udf_targets,
             target_anchor_pos_mm=_to_device(batch.get("anchor_pos_mm"), self.device),
             target_anchor_normal=_to_device(batch.get("anchor_normal"), self.device),
             target_anchor_type=_to_device(batch.get("anchor_type"), self.device),
@@ -1035,21 +1114,20 @@ class Stage0BContactTrainer:
         if not torch.isfinite(bd.total).item():
             raise FloatingPointError("Non-finite Stage 0B loss before optimizer update")
 
+        trainable_params = [
+            p
+            for p in list(self.encoder.parameters()) + list(self.aux_heads.parameters())
+            if p.requires_grad
+        ]
         if self.scaler is not None:
             self.scaler.scale(bd.total).backward()
             self.scaler.unscale_(self.optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                list(self.encoder.parameters()) + list(self.aux_heads.parameters()),
-                self.cfg.max_grad_norm,
-            )
+            torch.nn.utils.clip_grad_norm_(trainable_params, self.cfg.max_grad_norm)
             self.scaler.step(self.optimizer)
             self.scaler.update()
         else:
             bd.total.backward()
-            torch.nn.utils.clip_grad_norm_(
-                list(self.encoder.parameters()) + list(self.aux_heads.parameters()),
-                self.cfg.max_grad_norm,
-            )
+            torch.nn.utils.clip_grad_norm_(trainable_params, self.cfg.max_grad_norm)
             self.optimizer.step()
         return bd
 
@@ -1424,75 +1502,119 @@ class Stage0BContactTrainer:
         geo_retention_cache: Mapping[str, Mapping[str, np.ndarray]] | str | Path | None = None,
         geo_retention_part_ids: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Run full Stage 0B training with cosine LR, Val threshold calibration & 4-tier eval."""
-        total_steps = max(len(train_loader) * max(epochs, 1), 1)
+        """Run full Stage 0B training with differential LR, optional warmup freeze & 4-tier eval."""
+        steps_per_epoch = max(len(train_loader), 1)
+        total_steps = max(steps_per_epoch * max(epochs, 1), 1)
         warmup_steps = min(max(total_steps // 20, 1), 500)
+        freeze_steps = int(round(max(0.0, float(self.cfg.freeze_encoder_epochs)) * steps_per_epoch))
+        unfreeze_ramp_steps = min(max(warmup_steps, 1), max(total_steps - freeze_steps, 1))
         global_step = 0
         best_score = float("inf")
+        best_passing_score = float("inf")
+        has_passing_ckpt = False
         history: list[dict[str, Any]] = []
 
         out_path = Path(out_dir) if out_dir is not None else None
         if out_path is not None:
             out_path.mkdir(parents=True, exist_ok=True)
 
-        for epoch in range(1, epochs + 1):
-            term_sums: dict[str, float] = {}
-            n_batches = 0
-            for batch in train_loader:
-                global_step += 1
-                if global_step <= warmup_steps:
-                    lr_now = self.cfg.lr * float(global_step) / float(warmup_steps)
-                else:
-                    prog = float(global_step - warmup_steps) / float(max(total_steps - warmup_steps, 1))
-                    lr_now = self.cfg.min_lr + 0.5 * (self.cfg.lr - self.cfg.min_lr) * (
-                        1.0 + math.cos(math.pi * min(prog, 1.0))
-                    )
-                for pg in self.optimizer.param_groups:
-                    pg["lr"] = lr_now
-
-                bd = self.train_step(batch)
-                for k, v in bd.terms.items():
-                    term_sums[k] = term_sums.get(k, 0.0) + float(v)
-                n_batches += 1
-
-            train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
-            val_summary: dict[str, float] = {}
-            cal_thr = self.best_contact_threshold
-            if val_loader is not None and len(val_loader) > 0:
-                val_summary = self.evaluate_loader(val_loader, prefix="val", tune_threshold=True)
-                cal_thr = float(val_summary.get("val_cal_threshold", 0.0))
-                self.best_contact_threshold = cal_thr
-
-            if extra_val_loaders:
-                for tier_name, t_loader in extra_val_loaders.items():
-                    if t_loader is not None and len(t_loader) > 0:
-                        val_summary.update(
-                            self.evaluate_loader(
-                                t_loader,
-                                prefix=tier_name,
-                                contact_threshold=cal_thr,
-                                tune_threshold=False,
-                            )
+        stage0a_frozen = False
+        try:
+            for epoch in range(1, epochs + 1):
+                term_sums: dict[str, float] = {}
+                n_batches = 0
+                for batch in train_loader:
+                    global_step += 1
+                    if global_step <= warmup_steps:
+                        lr_now = self.cfg.lr * float(global_step) / float(warmup_steps)
+                    else:
+                        prog = float(global_step - warmup_steps) / float(max(total_steps - warmup_steps, 1))
+                        lr_now = self.cfg.min_lr + 0.5 * (self.cfg.lr - self.cfg.min_lr) * (
+                            1.0 + math.cos(math.pi * min(prog, 1.0))
                         )
 
-            if geo_retention_cache is not None:
-                val_summary.update(
-                    self.evaluate_geometry_retention(
-                        geo_retention_cache, part_ids=geo_retention_part_ids
+                    should_freeze = freeze_steps > 0 and global_step <= freeze_steps
+                    if should_freeze != stage0a_frozen:
+                        self._set_stage0a_frozen(should_freeze)
+                        stage0a_frozen = should_freeze
+
+                    if should_freeze:
+                        enc_ramp = 0.0
+                    elif freeze_steps > 0:
+                        steps_since_unfreeze = global_step - freeze_steps
+                        enc_ramp = min(1.0, float(steps_since_unfreeze) / float(unfreeze_ramp_steps))
+                    else:
+                        enc_ramp = 1.0
+
+                    for pg in self.optimizer.param_groups:
+                        scale = float(pg.get("lr_scale", 1.0))
+                        if pg.get("name") == "stage0a_backbone":
+                            pg["lr"] = lr_now * scale * enc_ramp
+                        else:
+                            pg["lr"] = lr_now * scale
+
+                    bd = self.train_step(batch)
+                    for k, v in bd.terms.items():
+                        term_sums[k] = term_sums.get(k, 0.0) + float(v)
+                    n_batches += 1
+
+                train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
+                val_summary: dict[str, float] = {}
+                cal_thr = self.best_contact_threshold
+                if val_loader is not None and len(val_loader) > 0:
+                    val_summary = self.evaluate_loader(val_loader, prefix="val", tune_threshold=True)
+                    cal_thr = float(val_summary.get("val_cal_threshold", 0.0))
+                    self.best_contact_threshold = cal_thr
+
+                if extra_val_loaders:
+                    for tier_name, t_loader in extra_val_loaders.items():
+                        if t_loader is not None and len(t_loader) > 0:
+                            val_summary.update(
+                                self.evaluate_loader(
+                                    t_loader,
+                                    prefix=tier_name,
+                                    contact_threshold=cal_thr,
+                                    tune_threshold=False,
+                                )
+                            )
+
+                if geo_retention_cache is not None:
+                    val_summary.update(
+                        self.evaluate_geometry_retention(
+                            geo_retention_cache, part_ids=geo_retention_part_ids
+                        )
                     )
-                )
 
-            row: dict[str, Any] = {"epoch": epoch, **train_summary, **val_summary}
-            history.append(row)
+                row: dict[str, Any] = {"epoch": epoch, **train_summary, **val_summary}
+                history.append(row)
 
-            if out_path is not None:
-                self.save_checkpoint(out_path / "last_stage0b.pt", epoch=epoch, metrics=val_summary)
-                score = val_summary.get("val_anchor_pos_mae_mm", train_summary.get("train_total", 0.0))
-                if score < best_score:
-                    best_score = score
-                    self.save_checkpoint(out_path / "best_stage0b.pt", epoch=epoch, metrics=val_summary)
-                with open(out_path / "history.jsonl", "a", encoding="utf-8") as f:
-                    f.write(json.dumps(row) + "\n")
+                if out_path is not None:
+                    self.save_checkpoint(out_path / "last_stage0b.pt", epoch=epoch, metrics=val_summary)
+                    score = val_summary.get("val_anchor_pos_mae_mm", train_summary.get("train_total", 0.0))
+                    geo_iou = val_summary.get("geo_retention_iou")
+                    passes_geo = (
+                        geo_iou is None
+                        or float(self.cfg.min_geo_retention_iou) <= 0.0
+                        or float(geo_iou) >= float(self.cfg.min_geo_retention_iou)
+                    )
+                    if passes_geo:
+                        if (not has_passing_ckpt) or (score < best_passing_score):
+                            has_passing_ckpt = True
+                            best_passing_score = score
+                            best_score = min(best_score, score)
+                            self.save_checkpoint(
+                                out_path / "best_stage0b.pt", epoch=epoch, metrics=val_summary
+                            )
+                    elif (not has_passing_ckpt) and (score < best_score):
+                        best_score = score
+                        self.save_checkpoint(
+                            out_path / "best_stage0b.pt", epoch=epoch, metrics=val_summary
+                        )
+                    with open(out_path / "history.jsonl", "a", encoding="utf-8") as f:
+                        f.write(json.dumps(row) + "\n")
+        finally:
+            if stage0a_frozen:
+                self._set_stage0a_frozen(False)
 
         return history
 

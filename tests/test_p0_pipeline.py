@@ -390,3 +390,184 @@ def test_stage0b_zero_cross_stage_leakage_4tier_eval_and_threshold_sweep(tmp_pat
     assert epart_m["epart_num_parts"] >= 3
     assert 0.0 <= epart_m["epart_top1_acc"] <= 1.0
     assert 0.0 <= epart_m["epart_mrr"] <= 1.0
+
+
+def test_pose_conditioned_contact_head_3d_interaction_se3_and_symmetry() -> None:
+    """Verify predict_contact_heatmap has genuine 3-way (a_i, b_j, T_ab) interaction, SE(3) invariance & symmetry."""
+    torch.manual_seed(42)
+    cfg = Creator2Config()
+    aux = Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    aux.eval()
+
+    def _make_out(pos: torch.Tensor, norm: torch.Tensor, feat: torch.Tensor):
+        from creator_base.models.mesh2token import Mesh2TokenOutput
+
+        B, K = pos.shape[0], pos.shape[1]
+        return Mesh2TokenOutput(
+            e_part=torch.zeros(B, cfg.mesh2token.d_vocab),
+            anchor_pos_mm=pos,
+            anchor_normal=torch.nn.functional.normalize(norm, dim=-1),
+            anchor_type_logits=torch.zeros(B, K, cfg.mesh2token.num_anchor_types),
+            anchor_feat=feat,
+            global_latent=torch.zeros(B, cfg.mesh2token.d_mesh),
+            spatial=torch.zeros(B, 32, cfg.mesh2token.d_mesh),
+            seed_xyz=torch.zeros(B, 32, 3),
+            anchor_latents=torch.zeros(B, K, cfg.mesh2token.d_mesh),
+        )
+
+    pos_a = torch.randn(1, 16, 3) * 12.0
+    norm_a = torch.nn.functional.normalize(torch.randn(1, 16, 3), dim=-1)
+    feat_a = torch.randn(1, 16, cfg.mesh2token.anchor_feat_dim)
+    pos_b = torch.randn(1, 16, 3) * 12.0
+    norm_b = torch.nn.functional.normalize(torch.randn(1, 16, 3), dim=-1)
+    feat_b = torch.randn(1, 16, cfg.mesh2token.anchor_feat_dim)
+
+    pos_a.requires_grad_(True)
+    norm_a.requires_grad_(True)
+    feat_a.requires_grad_(True)
+
+    out_a = _make_out(pos_a, norm_a, feat_a)
+    out_b = _make_out(pos_b, norm_b, feat_b)
+
+    # 1) Genuine 3-way (a_i, b_j, rel_pose) interaction: changing rel_pos must change row-relative differences!
+    rot_i = torch.eye(3).unsqueeze(0)
+    t1 = torch.tensor([[0.0, 9.6, 0.0]])
+    t2 = torch.tensor([[16.0, -4.0, 8.0]])
+    lg1 = aux.predict_contact_heatmap(out_a, out_b, rel_pos_mm=t1, rel_rot=rot_i)
+    lg2 = aux.predict_contact_heatmap(out_a, out_b, rel_pos_mm=t2, rel_rot=rot_i)
+    row_diff_1 = lg1[0, 0, :] - lg1[0, 1, :]
+    row_diff_2 = lg2[0, 0, :] - lg2[0, 1, :]
+    assert float((row_diff_1 - row_diff_2).abs().max().item()) > 1e-3
+
+    # Gradients flow smoothly to anchor_pos_mm, anchor_normal, and anchor_feat
+    lg1.sum().backward()
+    assert pos_a.grad is not None and torch.isfinite(pos_a.grad).all() and pos_a.grad.abs().sum() > 0
+    assert norm_a.grad is not None and torch.isfinite(norm_a.grad).all() and norm_a.grad.abs().sum() > 0
+    assert feat_a.grad is not None and torch.isfinite(feat_a.grad).all() and feat_a.grad.abs().sum() > 0
+
+    with torch.no_grad():
+        out_a_ng = _make_out(pos_a.detach(), norm_a.detach(), feat_a.detach())
+        out_b_ng = _make_out(pos_b.detach(), norm_b.detach(), feat_b.detach())
+
+        # 2) Exact SE(3) frame invariance under independent local frame rotations Q_A, Q_B
+        qa, _ = torch.linalg.qr(torch.randn(3, 3))
+        if torch.det(qa) < 0:
+            qa[:, 0] *= -1
+        qb, _ = torch.linalg.qr(torch.randn(3, 3))
+        if torch.det(qb) < 0:
+            qb[:, 0] *= -1
+
+        rel_rot_0, _ = torch.linalg.qr(torch.randn(3, 3))
+        if torch.det(rel_rot_0) < 0:
+            rel_rot_0[:, 0] *= -1
+        rel_pos_0 = torch.tensor([[8.0, 9.6, -4.0]])
+        base_lg = aux.predict_contact_heatmap(
+            out_a_ng, out_b_ng, rel_pos_mm=rel_pos_0, rel_rot=rel_rot_0.unsqueeze(0)
+        )
+
+        out_a_rot = _make_out(
+            pos_a.detach() @ qa.T, norm_a.detach() @ qa.T, feat_a.detach()
+        )
+        out_b_rot = _make_out(
+            pos_b.detach() @ qb.T, norm_b.detach() @ qb.T, feat_b.detach()
+        )
+        rel_rot_prime = (qa @ rel_rot_0 @ qb.T).unsqueeze(0)
+        rel_pos_prime = rel_pos_0 @ qa.T
+        rot_lg = aux.predict_contact_heatmap(
+            out_a_rot, out_b_rot, rel_pos_mm=rel_pos_prime, rel_rot=rel_rot_prime
+        )
+        assert torch.allclose(base_lg, rot_lg, atol=1e-4)
+
+        # 3) Exact A<->B physical symmetry: contact(A, B, T_ab) == contact(B, A, T_ba)^T
+        rel_rot_ba = rel_rot_0.T.unsqueeze(0)
+        rel_pos_ba = -(rel_pos_0 @ rel_rot_0)  # -R^T @ t in row-vector form
+        swap_lg = aux.predict_contact_heatmap(
+            out_b_ng, out_a_ng, rel_pos_mm=rel_pos_ba, rel_rot=rel_rot_ba
+        )
+        assert torch.allclose(base_lg, swap_lg.transpose(-1, -2), atol=1e-5)
+
+
+def test_contact_manifold_head_film_3way_context_interaction() -> None:
+    """Verify ContactManifoldHead FiLM modulation produces genuine 3-way (parent_i, child_j, ctx) interaction."""
+    torch.manual_seed(7)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg)
+    assert model.parameter_summary()["total_inference"] <= 40_000_000
+    head = model.heads.contact_manifold
+    head.eval()
+
+    d = cfg.heads.d_model
+    p_pos = torch.randn(1, 16, 3) * 10.0
+    p_norm = torch.nn.functional.normalize(torch.randn(1, 16, 3), dim=-1)
+    p_type = torch.randn(1, 16, 6)
+    p_feat = torch.randn(1, 16, 64)
+    c_pos = torch.randn(1, 16, 3) * 10.0
+    c_norm = torch.nn.functional.normalize(torch.randn(1, 16, 3), dim=-1)
+    c_type = torch.randn(1, 16, 6)
+    c_feat = torch.randn(1, 16, 64)
+
+    with torch.no_grad():
+        out1 = head(
+            torch.randn(1, d), torch.randn(1, d),
+            p_pos, p_norm, p_type, p_feat,
+            c_pos, c_norm, c_type, c_feat,
+        )
+        out2 = head(
+            torch.randn(1, d), torch.randn(1, d),
+            p_pos, p_norm, p_type, p_feat,
+            c_pos, c_norm, c_type, c_feat,
+        )
+    diff1 = out1.pair_logits[0, 0, :] - out1.pair_logits[0, 1, :]
+    diff2 = out2.pair_logits[0, 0, :] - out2.pair_logits[0, 1, :]
+    assert float((diff1 - diff2).abs().max().item()) > 1e-3
+
+
+def test_stage0b_differential_lr_warmup_freeze_and_dual_replay() -> None:
+    """Verify differential LR param split, Stage 0A freeze warmup, unfreeze recovery & A+B replay."""
+    torch.manual_seed(11)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    aux = model.stage0_aux or Mesh2TokenStage0AuxHeads(cfg.mesh2token)
+    trainer = Stage0BContactTrainer(
+        model.mesh2token,
+        aux,
+        Stage0BConfig(
+            device="cpu",
+            lr=1e-3,
+            encoder_lr_scale=0.25,
+            freeze_encoder_epochs=1.0,
+            occ_replay_weight=0.5,
+            udf_replay_weight=1.0,
+        ),
+    )
+
+    # Every parameter in encoder + aux_heads must be accounted for in exactly one param group
+    total_params = len(list(model.mesh2token.parameters())) + len(list(aux.parameters()))
+    grouped_params = sum(len(pg["params"]) for pg in trainer.optimizer.param_groups)
+    assert grouped_params == total_params
+    names = {pg["name"]: pg["lr_scale"] for pg in trainer.optimizer.param_groups}
+    assert names == {"stage0a_backbone": 0.25, "stage0b_heads": 1.0}
+
+    # Build a tiny 2-batch loader with dual A+B geometry replay queries
+    syn = trainer.make_synthetic_stage0b_batch(batch_size=2, num_occ_queries=16, voxel_resolution=16, seed=3)
+    syn["occ_query_xyz_b"] = syn["occ_query_xyz"].clone()
+    syn["occ_targets_b"] = syn["occ_targets"].clone()
+    syn["udf_targets_b"] = syn["udf_targets"].clone()
+    loader = [syn, syn]
+
+    bb_before = model.mesh2token.point_mlp[0].weight.detach().clone()
+    head_before = model.mesh2token.anchor_pos_head.weight.detach().clone()
+
+    # Epoch 1 only (freeze_encoder_epochs=1.0): Stage 0A backbone stays bit-exact frozen while heads update
+    trainer.fit(loader, val_loader=None, epochs=1)
+    assert torch.equal(model.mesh2token.point_mlp[0].weight.detach(), bb_before)
+    assert not torch.equal(model.mesh2token.anchor_pos_head.weight.detach(), head_before)
+    # Cleanly unfrozen on exit from fit()
+    assert all(p.requires_grad for p in model.mesh2token.parameters())
+
+    # 2-epoch run with freeze_encoder_epochs=0.5: Stage 0A backbone unfreezes and updates smoothly
+    trainer.cfg.freeze_encoder_epochs = 0.5
+    trainer.fit(loader, val_loader=None, epochs=2)
+    assert not torch.equal(model.mesh2token.point_mlp[0].weight.detach(), bb_before)
+    assert all(p.requires_grad for p in model.mesh2token.parameters())
+
