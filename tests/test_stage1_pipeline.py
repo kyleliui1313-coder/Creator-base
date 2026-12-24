@@ -621,7 +621,8 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
     steps = torch.load(s1_dir / "steps_train.pt", map_location="cpu", weights_only=False)
     assert len(steps) >= 1
 
-    # 1) 4-level controlled pose diagnostic runs cleanly and reports all levels
+    # 1) 5-level controlled pose diagnostic (including L0 raw OMR pose) runs cleanly
+    assert "child_pos_mm" in steps[0] and "child_quat_xyzw" in steps[0]
     rep = diagnose_stage1_pose(
         model=model,
         vocab=vocab,
@@ -635,7 +636,13 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
         device="cpu",
     )
     assert rep["steps_evaluated"] == len(steps)
+    assert rep["steps_with_l0"] == len(steps)
+    assert rep["L0_raw_omr"] is not None
+    assert rep["L0_vs_L1_audit"]["max_l0_l1_pos_err_mm"] < 1e-2
+    assert rep["L0_vs_L1_audit"]["max_l0_l1_rot_err_deg"] < 0.1
+    assert rep["L0_vs_L1_audit"]["parallel_coaxial_count"] == 0
     for lvl in (
+        "L0_raw_omr",
         "L1_gt_all",
         "L2_gt_ports_model_pose",
         "L2b_gt_ports_model_angle_zero_delta",
@@ -646,7 +653,56 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
     ):
         assert lvl in rep and 0.0 <= rep[lvl]["pass_rate"] <= 1.0
 
-    # 2) Failed-action memory prevents retrying identical rejected actions on unchanged state
+    # 1b) Legacy steps_*.pt without child_pos_mm/child_quat_xyzw can backfill L0 via omr_dir
+    legacy_steps = [
+        {k: v for k, v in r.items() if k not in ("child_pos_mm", "child_quat_xyzw")}
+        for r in steps
+    ]
+    rep_legacy = diagnose_stage1_pose(
+        model=model,
+        vocab=vocab,
+        steps=legacy_steps,
+        part_bank=bank,
+        omr_dir=omr,
+        max_steps=4,
+        num_loops=1,
+        top_f_focus=2,
+        top_k_candidates=2,
+        top_p_pairs=2,
+        device="cpu",
+    )
+    assert rep_legacy["steps_with_l0"] == len(steps)
+    assert rep_legacy["L0_vs_L1_audit"]["max_l0_l1_pos_err_mm"] < 1e-2
+    assert rep_legacy["L0_vs_L1_audit"]["max_l0_l1_rot_err_deg"] < 0.1
+
+    # 1c) require_opposing prevents parallel coaxial (dot=+1) 180-deg flip
+    from creator_base.geometry.stage0b_anchors import ROLE_TO_ID
+    from creator_base.train.stage1 import _match_bank_contact_pair
+
+    p_ent = {
+        "port_pos_mm": torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        "port_normal": torch.tensor([[0.0, 1.0, 0.0], [0.0, -1.0, 0.0]]),
+        "port_roles": np.array([ROLE_TO_ID["tube_hole"], ROLE_TO_ID["tube_hole"]], dtype=np.int64),
+    }
+    c_ent = {
+        "port_pos_mm": torch.tensor([[0.0, 0.0, 0.0]]),
+        "port_normal": torch.tensor([[0.0, 1.0, 0.0]]),
+        "port_roles": np.array([ROLE_TO_ID["tube_hole"]], dtype=np.int64),
+    }
+    q_id = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    z0 = np.zeros(3, dtype=np.float32)
+    # Must pick opposing index 1 (normal -Y vs +Y, dot=-1) over parallel index 0 (dot=+1)!
+    m_opp = _match_bank_contact_pair(z0, q_id, p_ent, z0, q_id, c_ent, require_opposing=True)
+    assert m_opp is not None and m_opp[0] == 1 and m_opp[1] == 0
+    # Parallel-only entry must be rejected when require_opposing=True
+    p_par_only = {
+        "port_pos_mm": torch.tensor([[0.0, 0.0, 0.0]]),
+        "port_normal": torch.tensor([[0.0, 1.0, 0.0]]),
+        "port_roles": np.array([ROLE_TO_ID["tube_hole"]], dtype=np.int64),
+    }
+    assert _match_bank_contact_pair(z0, q_id, p_par_only, z0, q_id, c_ent, require_opposing=True) is None
+
+    # 2) Pose-quantized failed-action memory prevents retrying identical rejected actions on unchanged state
     engine = Creator2AssemblyEngine(model=model, vocab=vocab, device="cpu")
     seed_entry = vocab.get_by_index(0)
     _, bottom_to_c = engine._collision_body_height_and_y_offset(seed_entry)
@@ -663,7 +719,7 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
             subassembly_id="root",
         )
     ]
-    failed: set[tuple[int, int, int, int]] = set()
+    failed: set[tuple] = set()
     ir1, _ = engine.step_build(
         parts=parts, step_id=1, num_loops=1, top_k_candidates=2, top_f_focus=1, top_p_pairs=2,
         force_op="ADD", allow_fallback=False, prefer_model_pose=True, failed_actions=failed,
@@ -671,6 +727,7 @@ def test_stage1_failed_action_memory_and_pose_diagnostics(tmp_path: Path) -> Non
     if ir1 is None and failed:
         tried_before = int(engine.last_step_diagnostics["model_candidates_tried"])
         assert tried_before > 0
+        assert all(len(k) == 5 for k in failed)
         ir2, _ = engine.step_build(
             parts=parts, step_id=1, num_loops=1, top_k_candidates=2, top_f_focus=1, top_p_pairs=2,
             force_op="ADD", allow_fallback=False, prefer_model_pose=True, failed_actions=failed,

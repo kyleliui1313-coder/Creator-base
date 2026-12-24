@@ -438,6 +438,7 @@ def cmd_diagnose_stage1_pose(args: argparse.Namespace) -> None:
         vocab=vocab,
         steps=steps,
         part_bank=bank,
+        omr_dir=getattr(args, "omr_dir", None),
         max_steps=args.max_steps,
         num_loops=args.num_loops,
         top_f_focus=args.top_f,
@@ -659,6 +660,7 @@ def main() -> None:
     )
     p_d1.add_argument("--ckpt", type=str, required=True)
     p_d1.add_argument("--data-dir", type=str, required=True)
+    p_d1.add_argument("--omr-dir", type=str, default=None)
     p_d1.add_argument("--split", type=str, default="train", choices=["train", "val", "test"])
     p_d1.add_argument("--ldraw-dir", type=str, default=None)
     p_d1.add_argument("--connector-dir", type=str, default=None)

@@ -239,11 +239,13 @@ class Creator2AssemblyEngine:
             reverse=True,
         )
 
-        results: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]] = []
+        results: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int, tuple[int, int, int, int]]] = []
         for i in order:
             p_a = int(p_idx_list[i])
             c_a = int(c_idx_list[i])
             delta_i = delta_np[i]
+            cos_t = float(cs_np[i, 0])
+            sin_t = float(cs_np[i, 1])
             child_pos, child_quat, approach = contact_manifold_to_world_pose(
                 parent_pos_mm=parent_part.pos_mm,
                 parent_quat_xyzw=parent_part.quat_xyzw,
@@ -251,9 +253,16 @@ class Creator2AssemblyEngine:
                 parent_anchor_normal=p_nrm_all[p_a],
                 child_anchor_pos_mm=c_pos_all[c_a],
                 child_anchor_normal=c_nrm_all[c_a],
-                cos_theta=float(cs_np[i, 0]),
-                sin_theta=float(cs_np[i, 1]),
+                cos_theta=cos_t,
+                sin_theta=sin_t,
                 delta_mm=delta_i,
+            )
+            theta_bin = int(round(float(np.degrees(np.arctan2(sin_t, cos_t))) / 5.0)) % 72
+            pose_bin = (
+                theta_bin,
+                int(round(float(delta_i[0]) * 10.0)),
+                int(round(float(delta_i[1]) * 10.0)),
+                int(round(float(delta_i[2]) * 10.0)),
             )
             results.append(
                 (
@@ -264,6 +273,7 @@ class Creator2AssemblyEngine:
                     float(np.linalg.norm(delta_i)),
                     p_a,
                     c_a,
+                    pose_bin,
                 )
             )
         return results
@@ -277,7 +287,7 @@ class Creator2AssemblyEngine:
         child_anchors: dict[str, torch.Tensor],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         """2-stage anchor-conditioned Top-1 contact manifold prediction."""
-        pos, quat, approach, p_valid, _dnorm, _pa, _ca = self._predict_contact_poses_topk(
+        pos, quat, approach, p_valid, _dnorm, _pa, _ca, _pbin = self._predict_contact_poses_topk(
             summary_token=summary_token,
             focus_feat=focus_feat,
             parent_part=parent_part,
@@ -305,7 +315,7 @@ class Creator2AssemblyEngine:
         prefer_model_pose: bool = False,
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
-        failed_actions: set[tuple[int, int, int, int]] | None = None,
+        failed_actions: set[tuple] | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         self.last_placement_source = None
@@ -730,8 +740,8 @@ class Creator2AssemblyEngine:
                     child_anchors=child_anchors,
                     top_p_pairs=p_k,
                 )
-                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, pa_i, ca_i) in enumerate(proposals):
-                    action_key = (int(p_part_f.instance_id), int(cand_vidx), int(pa_i), int(ca_i))
+                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, pa_i, ca_i, pose_bin) in enumerate(proposals):
+                    action_key = (int(p_part_f.instance_id), int(cand_vidx), int(pa_i), int(ca_i), pose_bin)
                     if failed_actions is not None and action_key in failed_actions:
                         diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
                         continue
