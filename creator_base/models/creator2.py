@@ -106,6 +106,8 @@ class Creator2Model(nn.Module):
         child_anchors: dict[str, torch.Tensor] | None = None,
         parent_anchor_idx: torch.Tensor | None = None,
         child_anchor_idx: torch.Tensor | None = None,
+        candidate_cos_sin: torch.Tensor | None = None,
+        candidate_delta_mm: torch.Tensor | None = None,
         gradient_checkpointing: bool = False,
     ) -> Creator2StepOutput:
         B = local_e_part.shape[0]
@@ -173,6 +175,8 @@ class Creator2Model(nn.Module):
             child_anchors=child_anchors,
             parent_anchor_idx=parent_anchor_idx,
             child_anchor_idx=child_anchor_idx,
+            candidate_cos_sin=candidate_cos_sin,
+            candidate_delta_mm=candidate_delta_mm,
         )
 
         proj_uv = None

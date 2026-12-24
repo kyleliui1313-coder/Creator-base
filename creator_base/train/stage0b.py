@@ -134,9 +134,17 @@ def load_stage0a_heldout_parts(path: str | Path) -> set[str]:
 
 
 def _assembly_content_hash(insts: Sequence[Any]) -> str:
-    """Order-invariant structural fingerprint to deduplicate identical OMR assemblies."""
-    counts = Counter(inst.part_id.lower() for inst in insts)
-    payload = "|".join(f"{pid}:{cnt}" for pid, cnt in sorted(counts.items()))
+    """Order-invariant 3D placement fingerprint to deduplicate truly identical OMR assemblies."""
+    entries = sorted(
+        (
+            inst.part_id.lower(),
+            round(float(inst.translation_mm[0]), 1),
+            round(float(inst.translation_mm[1]), 1),
+            round(float(inst.translation_mm[2]), 1),
+        )
+        for inst in insts
+    )
+    payload = "|".join(f"{pid}:{x}:{y}:{z}" for pid, x, y, z in entries)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -374,53 +382,7 @@ def prepare_stage0b_dataset(
             "udf_targets": geo.udf_norm.astype(np.float32),
         }
 
-    # Phase 2b: Partition cached part families into Stage 0B train vs reserved unseen-val/test parts
-    # Any part from Stage 0A's heldout test set (or its family) is strictly banned from Stage 0B train!
-    rng = np.random.default_rng(seed)
-    s0a_test_families = {_part_family_key(p) for p in stage0a_heldout}
-    unseen_test_parts: set[str] = {
-        pid
-        for pid in parts_cache
-        if ZeroLeakageFilter._part_key(pid) in stage0a_heldout
-        or _part_family_key(pid) in s0a_test_families
-    }
-    unseen_val_parts: set[str] = set()
-
-    remaining_families = sorted(
-        {_part_family_key(pid) for pid in parts_cache if pid not in unseen_test_parts}
-    )
-    if remaining_families and (unseen_part_val_fraction > 0.0 or unseen_part_test_fraction > 0.0):
-        fam_perm = list(rng.permutation(remaining_families))
-        n_fam = len(fam_perm)
-        n_ut = int(round(n_fam * float(unseen_part_test_fraction)))
-        n_uv = int(round(n_fam * float(unseen_part_val_fraction)))
-        ut_fams = set(fam_perm[:n_ut])
-        uv_fams = set(fam_perm[n_ut : n_ut + n_uv])
-        for pid in parts_cache:
-            fk = _part_family_key(pid)
-            if fk in ut_fams:
-                unseen_test_parts.add(pid)
-            elif fk in uv_fams:
-                unseen_val_parts.add(pid)
-
-    reserved_unseen_parts = unseen_val_parts | unseen_test_parts
-
-    # Phase 3: Split OMR assemblies into disjoint train / val / test sets & route into 4-tier eval splits
-    set_ids = sorted({sid for sid, _ in allowed_assemblies})
-    perm = rng.permutation(set_ids)
-    n_total = len(set_ids)
-    n_test = int(round(n_total * float(test_fraction))) if n_total >= 5 else 0
-    n_val = int(round(n_total * float(val_fraction))) if n_total >= 3 else 0
-    if n_total >= 3 and n_val == 0 and val_fraction > 0:
-        n_val = 1
-
-    test_ids = set(perm[:n_test])
-    val_ids = set(perm[n_test : n_test + n_val])
-
-    split_pairs: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
-    train_seen_parts: set[str] = set()
-    dropped_cross_stage_train_pairs = 0
-
+    all_raw_pairs: list[dict[str, Any]] = []
     for i, (set_id, omr_path) in enumerate(allowed_assemblies):
         records = extract_omr_contact_pairs(
             assembly_path=omr_path,
@@ -433,43 +395,153 @@ def prepare_stage0b_dataset(
             max_pos_pairs=max_pairs_per_set,
             seed=seed + i,
         )
-        base_split = "test" if set_id in test_ids else ("val" if set_id in val_ids else "train")
         for rec in records:
-            pa_id, pb_id = rec.part_a_id, rec.part_b_id
-            touches_test_part = (pa_id in unseen_test_parts) or (pb_id in unseen_test_parts)
-            touches_val_part = (pa_id in unseen_val_parts) or (pb_id in unseen_val_parts)
+            all_raw_pairs.append(
+                {
+                    "set_id": rec.set_id,
+                    "part_a_id": rec.part_a_id,
+                    "part_b_id": rec.part_b_id,
+                    "contact_matrix": rec.contact_matrix.astype(np.float32),
+                    "is_positive": bool(rec.is_positive),
+                    "num_contacts": int(rec.num_contacts),
+                    "rel_pos_mm": rec.rel_pos_mm.astype(np.float32),
+                    "rel_rot": rec.rel_rot.astype(np.float32),
+                }
+            )
 
-            item = {
-                "set_id": rec.set_id,
-                "part_a_id": pa_id,
-                "part_b_id": pb_id,
-                "contact_matrix": rec.contact_matrix.astype(np.float32),
-                "is_positive": bool(rec.is_positive),
-                "num_contacts": int(rec.num_contacts),
-                "rel_pos_mm": rec.rel_pos_mm.astype(np.float32),
-                "rel_rot": rec.rel_rot.astype(np.float32),
-            }
-            if base_split == "train":
-                if touches_test_part:
-                    # Strictly ban Stage 0A test / unseen-test parts from Stage 0B train; route to test
-                    split_pairs["test"].append(item)
-                    dropped_cross_stage_train_pairs += 1
-                elif touches_val_part:
-                    split_pairs["val"].append(item)
-                    dropped_cross_stage_train_pairs += 1
-                else:
-                    split_pairs["train"].append(item)
-                    train_seen_parts.add(pa_id)
-                    train_seen_parts.add(pb_id)
-            elif base_split == "val":
-                if touches_test_part:
-                    split_pairs["test"].append(item)
-                else:
-                    split_pairs["val"].append(item)
-            else:
-                split_pairs["test"].append(item)
+    part_res = _partition_pairs_strict_disjoint(
+        all_pairs=all_raw_pairs,
+        cached_part_ids=set(parts_cache.keys()),
+        all_set_ids=sorted({sid for sid, _ in allowed_assemblies}),
+        stage0a_heldout=stage0a_heldout,
+        val_fraction=val_fraction,
+        test_fraction=test_fraction,
+        unseen_part_val_fraction=unseen_part_val_fraction,
+        unseen_part_test_fraction=unseen_part_test_fraction,
+        seed=seed,
+    )
 
-    # Tag every val/test pair with its exact generalization tier (relative to actual train_seen_parts!)
+    torch.save(parts_cache, out_root / "parts_cache.pt")
+    for split, items in part_res["split_pairs"].items():
+        torch.save(items, out_root / f"pairs_{split}.pt")
+    for tier_name, items in part_res["tier_splits"].items():
+        torch.save(items, out_root / f"pairs_{tier_name}.pt")
+
+    meta = {
+        "audit_counts": audit_counts,
+        "set_ids": part_res["set_ids"],
+        "set_overlap_audit": part_res["set_overlap_audit"],
+        "part_splits": part_res["part_splits"],
+        "skipped_reasons": skipped_reasons,
+        "num_assemblies_scanned": len(omr_files),
+        "num_assemblies_allowed": len(allowed_assemblies),
+        "num_assemblies_skipped_leakage": audit_counts["skipped_heldout_lock"],
+        "num_parts_cached": len(parts_cache),
+        "num_parts_skipped": skipped_parts,
+        "anchor_role_counts": {ANCHOR_ROLES[i]: int(role_counts[i]) for i in range(len(ANCHOR_ROLES))},
+        "pairs": part_res["pair_stats"],
+    }
+    with open(out_root / "metadata.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2, ensure_ascii=False)
+    return meta
+
+
+def _partition_pairs_strict_disjoint(
+    all_pairs: Sequence[dict[str, Any]],
+    cached_part_ids: set[str],
+    all_set_ids: Sequence[str],
+    stage0a_heldout: set[str],
+    val_fraction: float = 0.10,
+    test_fraction: float = 0.05,
+    unseen_part_val_fraction: float = 0.0,
+    unseen_part_test_fraction: float = 0.0,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Strictly set-disjoint train/val/test partitioning + within-split 4-tier stratification.
+
+    Invariants (verified by assertions):
+      1. Every `set_id` belongs to at most ONE split (`train` XOR `val` XOR `test`).
+         Pairs touching reserved unseen parts inside `train` or `val` sets are DROPPED,
+         never migrated into another split!
+      2. Zero cross-stage leakage: NO part from `stage0a_heldout` (or its family) or
+         reserved unseen-val/test families ever enters `train`.
+    """
+    rng = np.random.default_rng(seed)
+
+    # 1) Partition part families into Stage 0B train vs reserved unseen-val/test parts
+    s0a_test_families = {_part_family_key(p) for p in stage0a_heldout}
+    unseen_test_parts: set[str] = {
+        pid
+        for pid in cached_part_ids
+        if ZeroLeakageFilter._part_key(pid) in stage0a_heldout
+        or _part_family_key(pid) in s0a_test_families
+    }
+    unseen_val_parts: set[str] = set()
+
+    remaining_families = sorted(
+        {_part_family_key(pid) for pid in cached_part_ids if pid not in unseen_test_parts}
+    )
+    if remaining_families and (unseen_part_val_fraction > 0.0 or unseen_part_test_fraction > 0.0):
+        fam_perm = list(rng.permutation(remaining_families))
+        n_fam = len(fam_perm)
+        n_ut = int(round(n_fam * float(unseen_part_test_fraction)))
+        n_uv = int(round(n_fam * float(unseen_part_val_fraction)))
+        ut_fams = set(fam_perm[:n_ut])
+        uv_fams = set(fam_perm[n_ut : n_ut + n_uv])
+        for pid in cached_part_ids:
+            fk = _part_family_key(pid)
+            if fk in ut_fams:
+                unseen_test_parts.add(pid)
+            elif fk in uv_fams:
+                unseen_val_parts.add(pid)
+
+    # 2) Strictly disjoint set-level split (sets NEVER move across splits)
+    set_ids = sorted(set(all_set_ids) | {str(p["set_id"]) for p in all_pairs})
+    perm = list(rng.permutation(set_ids))
+    n_total = len(set_ids)
+    n_test = int(round(n_total * float(test_fraction))) if n_total >= 5 else 0
+    n_val = int(round(n_total * float(val_fraction))) if n_total >= 3 else 0
+    if n_total >= 3 and n_val == 0 and val_fraction > 0:
+        n_val = 1
+
+    test_ids = set(perm[:n_test])
+    val_ids = set(perm[n_test : n_test + n_val])
+    train_ids = set(set_ids) - test_ids - val_ids
+
+    split_pairs: dict[str, list[dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    train_seen_parts: set[str] = set()
+    dropped_cross_stage_train_pairs = 0
+    dropped_test_leak_val_pairs = 0
+
+    for raw in all_pairs:
+        sid = str(raw["set_id"])
+        pa_id = str(raw["part_a_id"])
+        pb_id = str(raw["part_b_id"])
+        if pa_id not in cached_part_ids or pb_id not in cached_part_ids:
+            continue
+        touches_test_part = (pa_id in unseen_test_parts) or (pb_id in unseen_test_parts)
+        touches_val_part = (pa_id in unseen_val_parts) or (pb_id in unseen_val_parts)
+
+        item = dict(raw)
+        if sid in train_ids:
+            if touches_test_part or touches_val_part:
+                # Strictly DROP from train — never migrate to val/test!
+                dropped_cross_stage_train_pairs += 1
+                continue
+            item["eval_tier"] = "train"
+            split_pairs["train"].append(item)
+            train_seen_parts.add(pa_id)
+            train_seen_parts.add(pb_id)
+        elif sid in val_ids:
+            if touches_test_part:
+                # Strictly DROP Stage 0A / unseen-test part pairs from val — never migrate to test!
+                dropped_test_leak_val_pairs += 1
+                continue
+            split_pairs["val"].append(item)
+        else:
+            split_pairs["test"].append(item)
+
+    # 3) Stratify val & test pairs into generalization tiers WITHIN their fixed set splits
     tier_splits: dict[str, list[dict[str, Any]]] = {}
     for split_name in ("val", "test"):
         tier_buckets: dict[str, list[dict[str, Any]]] = {
@@ -491,14 +563,17 @@ def prepare_stage0b_dataset(
         for tier, rows in tier_buckets.items():
             tier_splits[f"{split_name}_{tier}"] = rows
 
-    for item in split_pairs["train"]:
-        item["eval_tier"] = "train"
-
-    torch.save(parts_cache, out_root / "parts_cache.pt")
-    for split, items in split_pairs.items():
-        torch.save(items, out_root / f"pairs_{split}.pt")
-    for tier_name, items in tier_splits.items():
-        torch.save(items, out_root / f"pairs_{tier_name}.pt")
+    # 4) Explicit zero-overlap verification across actual emitted pairs
+    emitted_sets = {
+        s: {str(x["set_id"]) for x in items} for s, items in split_pairs.items()
+    }
+    set_overlap_audit = {
+        "train_val": len(emitted_sets["train"] & emitted_sets["val"]),
+        "train_test": len(emitted_sets["train"] & emitted_sets["test"]),
+        "val_test": len(emitted_sets["val"] & emitted_sets["test"]),
+    }
+    if any(v > 0 for v in set_overlap_audit.values()):
+        raise AssertionError(f"Set-split cross-leakage detected: {set_overlap_audit}")
 
     def _pair_stats(items: list[dict[str, Any]]) -> dict[str, int]:
         return {
@@ -507,13 +582,15 @@ def prepare_stage0b_dataset(
             "negative": sum(1 for x in items if not x["is_positive"]),
         }
 
-    meta = {
-        "audit_counts": audit_counts,
+    return {
+        "split_pairs": split_pairs,
+        "tier_splits": tier_splits,
         "set_ids": {
-            "train": sorted(set(set_ids) - test_ids - val_ids),
+            "train": sorted(train_ids),
             "val": sorted(val_ids),
             "test": sorted(test_ids),
         },
+        "set_overlap_audit": set_overlap_audit,
         "part_splits": {
             "train_seen_count": len(train_seen_parts),
             "unseen_val_reserved_count": len(unseen_val_parts),
@@ -522,20 +599,94 @@ def prepare_stage0b_dataset(
                 {ZeroLeakageFilter._part_key(p) for p in train_seen_parts} & stage0a_heldout
             ),
             "dropped_cross_stage_train_pairs": dropped_cross_stage_train_pairs,
+            "dropped_test_leak_val_pairs": dropped_test_leak_val_pairs,
         },
-        "skipped_reasons": skipped_reasons,
-        "num_assemblies_scanned": len(omr_files),
-        "num_assemblies_allowed": len(allowed_assemblies),
-        "num_assemblies_skipped_leakage": audit_counts["skipped_heldout_lock"],
-        "num_parts_cached": len(parts_cache),
-        "num_parts_skipped": skipped_parts,
-        "anchor_role_counts": {ANCHOR_ROLES[i]: int(role_counts[i]) for i in range(len(ANCHOR_ROLES))},
-        "pairs": {
+        "pair_stats": {
             **{split: _pair_stats(items) for split, items in split_pairs.items()},
             **{tier_name: _pair_stats(items) for tier_name, items in tier_splits.items()},
         },
     }
-    with open(out_root / "metadata.json", "w", encoding="utf-8") as f:
+
+
+def repartition_stage0b_cache(
+    data_dir: str | Path,
+    out_dir: str | Path | None = None,
+    splits_lock_path: str | Path | None = None,
+    stage0a_split_path: str | Path | None = None,
+    extra_heldout_parts: Sequence[str] = (),
+    val_fraction: float = 0.10,
+    test_fraction: float = 0.05,
+    unseen_part_val_fraction: float = 0.08,
+    unseen_part_test_fraction: float = 0.08,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Re-partition an existing `parts_cache.pt` + `pairs_*.pt` cache with strict set disjointness.
+
+    Reuses already-extracted meshes/anchors/pairs (takes seconds instead of hours) while
+    enforcing zero benchmark leakage, zero cross-stage part leakage, and zero set overlap.
+    """
+    src = Path(data_dir)
+    dst = Path(out_dir) if out_dir is not None else src
+    dst.mkdir(parents=True, exist_ok=True)
+
+    parts_cache: dict[str, dict[str, np.ndarray]] = torch.load(
+        src / "parts_cache.pt", map_location="cpu", weights_only=False
+    )
+    zl_filter = ZeroLeakageFilter.from_lock_file(splits_lock_path) if splits_lock_path else None
+    stage0a_heldout: set[str] = (
+        load_stage0a_heldout_parts(stage0a_split_path) if stage0a_split_path else set()
+    )
+    for pid in extra_heldout_parts:
+        stage0a_heldout.add(ZeroLeakageFilter._part_key(pid))
+
+    all_pairs: list[dict[str, Any]] = []
+    for split in ("train", "val", "test"):
+        p_file = src / f"pairs_{split}.pt"
+        if p_file.is_file():
+            rows = torch.load(p_file, map_location="cpu", weights_only=False)
+            for row in rows:
+                sid = ZeroLeakageFilter.set_key(str(row["set_id"]))
+                pa = str(row["part_a_id"]).lower()
+                pb = str(row["part_b_id"]).lower()
+                if zl_filter is not None:
+                    if not zl_filter.is_omr_set_allowed(sid):
+                        continue
+                    if not zl_filter.is_part_allowed(part_id=pa) or not zl_filter.is_part_allowed(part_id=pb):
+                        continue
+                row_copy = dict(row)
+                row_copy["set_id"] = sid
+                row_copy["part_a_id"] = pa
+                row_copy["part_b_id"] = pb
+                all_pairs.append(row_copy)
+
+    part_res = _partition_pairs_strict_disjoint(
+        all_pairs=all_pairs,
+        cached_part_ids=set(parts_cache.keys()),
+        all_set_ids=sorted({str(x["set_id"]) for x in all_pairs}),
+        stage0a_heldout=stage0a_heldout,
+        val_fraction=val_fraction,
+        test_fraction=test_fraction,
+        unseen_part_val_fraction=unseen_part_val_fraction,
+        unseen_part_test_fraction=unseen_part_test_fraction,
+        seed=seed,
+    )
+
+    if dst.resolve() != src.resolve():
+        torch.save(parts_cache, dst / "parts_cache.pt")
+    for split, items in part_res["split_pairs"].items():
+        torch.save(items, dst / f"pairs_{split}.pt")
+    for tier_name, items in part_res["tier_splits"].items():
+        torch.save(items, dst / f"pairs_{tier_name}.pt")
+
+    meta = {
+        "repartitioned_from": str(src),
+        "set_ids": part_res["set_ids"],
+        "set_overlap_audit": part_res["set_overlap_audit"],
+        "part_splits": part_res["part_splits"],
+        "num_parts_cached": len(parts_cache),
+        "pairs": part_res["pair_stats"],
+    }
+    with open(dst / "metadata.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
     return meta
 

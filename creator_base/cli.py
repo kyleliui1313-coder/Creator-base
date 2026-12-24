@@ -20,6 +20,7 @@ from creator_base.train.stage0b import (
     Stage0BContactTrainer,
     Stage0BDataset,
     prepare_stage0b_dataset,
+    repartition_stage0b_cache,
 )
 from creator_base.train.stages import Stage0Mesh2TokenTrainer
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab
@@ -196,6 +197,21 @@ def cmd_eval_stage0b(args: argparse.Namespace) -> None:
     print(json.dumps(results, indent=2, ensure_ascii=False))
 
 
+def cmd_repartition_stage0b(args: argparse.Namespace) -> None:
+    meta = repartition_stage0b_cache(
+        data_dir=args.data_dir,
+        out_dir=args.out_dir,
+        splits_lock_path=args.splits_lock,
+        stage0a_split_path=args.stage0a_split,
+        val_fraction=args.val_fraction,
+        test_fraction=args.test_fraction,
+        unseen_part_val_fraction=args.unseen_part_val_fraction,
+        unseen_part_test_fraction=args.unseen_part_test_fraction,
+        seed=args.seed,
+    )
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
 def cmd_eval_epart(args: argparse.Namespace) -> None:
     cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
     model = Creator2Model(cfg)
@@ -303,6 +319,20 @@ def main() -> None:
     p_ep.add_argument("--device", type=str, default="cuda")
     p_ep.add_argument("--max-parts", type=int, default=None)
 
+    p_rep = sub.add_parser(
+        "repartition-stage0b",
+        help="Re-split an existing Stage 0B cache with strict zero set overlap and zero cross-stage leakage",
+    )
+    p_rep.add_argument("--data-dir", type=str, required=True)
+    p_rep.add_argument("--out-dir", type=str, default=None)
+    p_rep.add_argument("--splits-lock", type=str, default=None)
+    p_rep.add_argument("--stage0a-split", type=str, default=None)
+    p_rep.add_argument("--val-fraction", type=float, default=0.10)
+    p_rep.add_argument("--test-fraction", type=float, default=0.05)
+    p_rep.add_argument("--unseen-part-val-fraction", type=float, default=0.08)
+    p_rep.add_argument("--unseen-part-test-fraction", type=float, default=0.08)
+    p_rep.add_argument("--seed", type=int, default=42)
+
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
     p_demo.add_argument("--out-jsonl", type=str, default=None)
@@ -320,6 +350,8 @@ def main() -> None:
         cmd_smoke_stage0b(args.steps)
     elif args.command == "prep-stage0b":
         cmd_prep_stage0b(args)
+    elif args.command == "repartition-stage0b":
+        cmd_repartition_stage0b(args)
     elif args.command == "train-stage0b":
         cmd_train_stage0b(args)
     elif args.command == "eval-stage0b":

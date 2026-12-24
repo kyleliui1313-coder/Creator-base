@@ -331,6 +331,8 @@ class Stage1MicrostructureTrainer:
                 child_anchors=_to_device(batch.get("child_anchors"), self.device),
                 parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), self.device),
                 child_anchor_idx=_to_device(batch.get("child_anchor_idx"), self.device),
+                candidate_cos_sin=_to_device(batch.get("candidate_cos_sin"), self.device),
+                candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), self.device),
                 gradient_checkpointing=self.cfg.gradient_checkpointing,
             )
 
@@ -447,6 +449,8 @@ class Stage2VisionSFTTrainer:
                 child_anchors=_to_device(batch.get("child_anchors"), self.device),
                 parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), self.device),
                 child_anchor_idx=_to_device(batch.get("child_anchor_idx"), self.device),
+                candidate_cos_sin=_to_device(batch.get("candidate_cos_sin"), self.device),
+                candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), self.device),
                 gradient_checkpointing=self.cfg.gradient_checkpointing,
             )
 

@@ -308,9 +308,52 @@ def step_batch(
         target_pair_flat_idx=torch.tensor([16 * a + b], dtype=torch.long),
         target_cos_sin=torch.from_numpy(target_cs[None]),
         target_delta_mm=torch.from_numpy(target_delta[None]),
+        candidate_cos_sin=torch.from_numpy(target_cs[None].copy()),
+        candidate_delta_mm=torch.from_numpy(target_delta[None].copy()),
         target_valid=torch.tensor([1.0], dtype=torch.float32),
     )
     return batch
+
+
+def _check_candidate_placement_invalid(
+    step: LocalStep,
+    engine,
+    p_entry,
+    c_entry,
+    a: int,
+    b: int,
+    cos_sin: np.ndarray,
+    delta_mm: np.ndarray,
+) -> bool:
+    """Synthesize world pose for (p_entry[a], c_entry[b], cos_sin, delta_mm) and verify invalidity."""
+    from creator_base.geometry.kinematics import contact_manifold_to_world_pose
+
+    parent = step.prior[step.focus]
+    pos, quat, _ = contact_manifold_to_world_pose(
+        parent_pos_mm=parent.pos_mm,
+        parent_quat_xyzw=parent.quat_xyzw,
+        parent_anchor_pos_mm=p_entry.anchor_pos_mm[a].detach().cpu().numpy(),
+        parent_anchor_normal=p_entry.anchor_normal[a].detach().cpu().numpy(),
+        child_anchor_pos_mm=c_entry.anchor_pos_mm[b].detach().cpu().numpy(),
+        child_anchor_normal=c_entry.anchor_normal[b].detach().cpu().numpy(),
+        cos_theta=float(cos_sin[0]),
+        sin_theta=float(cos_sin[1]),
+        delta_mm=delta_mm,
+    )
+    cand = AssemblyPartState(
+        instance_id=step.child.instance_id,
+        part_id=c_entry.part_id,
+        vocab_index=c_entry.vocab_index,
+        pos_mm=pos,
+        quat_xyzw=quat,
+        bbox_size_mm=c_entry.bbox_size_mm,
+        obb_center_offset_mm=c_entry.obb_center_offset_mm,
+        collision_boxes_local=c_entry.collision_boxes_local,
+        color_role=step.color_role,
+        step_placed=step.child.step_placed,
+    )
+    res = engine.verifier.check_placement(cand, step.prior)
+    return not bool(res.valid)
 
 
 def make_hard_negative_step_batch(
@@ -321,30 +364,38 @@ def make_hard_negative_step_batch(
     kind: str = "wrong_anchor",
     seed: int = 0,
     max_delta_mm: float = 2.0,
-) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
-    """Create a Stage 1 hard-negative ADD sample (`target_valid = 0.0`) from a verified positive step.
+    verify: bool = True,
+) -> dict[str, torch.Tensor | dict[str, torch.Tensor]] | None:
+    """Create a PhysicsVerifier-verified Stage 1 hard-negative ADD sample (`target_valid = 0.0`).
 
-    Supported hard-negative failure modes:
-      - `wrong_anchor`: incompatible or misaligned (parent_anchor_idx, child_anchor_idx) pair
-      - `wrong_angle`: invalid in-plane spin rotation (45 deg off)
-      - `wrong_offset`: penetrating displacement along mating normal (-1.8 mm)
-      - `wrong_part`: mismatched anchor & flipped normal penetration
+    Every hard negative explicitly passes `(candidate_cos_sin, candidate_delta_mm)` and the
+    actual candidate `(child_anchors, parent_anchor_idx, child_anchor_idx)` so `valid_head`
+    never receives identical inputs with contradictory positive/negative labels.
+
+    Returns `None` if `verify=True` and no physically invalid candidate of `kind` is found
+    (for example, rotating a symmetric 1x1 brick or having only 1 part in vocab for `wrong_part`).
     """
     batch = step_batch(step, cache, engine, max_delta_mm=max_delta_mm)
     rng = np.random.default_rng(seed)
 
+    parent = step.prior[step.focus]
+    p_entry = engine.vocab.get(parent.part_id)
+    c_entry = engine.vocab.get(step.child.part_id)
+
     pos_a = int(batch["parent_anchor_idx"][0].item())
     pos_b = int(batch["child_anchor_idx"][0].item())
-    p_types = cache[step.prior[step.focus].part_id]["anchor_type"]
+    base_cs = batch["candidate_cos_sin"][0].numpy().copy()
+    base_delta = batch["candidate_delta_mm"][0].numpy().copy()
+
+    p_types = cache[parent.part_id]["anchor_type"]
     c_types = cache[step.child.part_id]["anchor_type"]
-    p_valid = cache[step.prior[step.focus].part_id]["anchor_valid"]
+    p_valid = cache[parent.part_id]["anchor_valid"]
     c_valid = cache[step.child.part_id]["anchor_valid"]
 
     if kind == "wrong_anchor":
-        # Prefer explicitly incompatible role pair; fallback to any distinct anchor pair
-        p_map = _slots(engine.vocab.get(step.prior[step.focus].part_id), cache[step.prior[step.focus].part_id])
-        c_map = _slots(engine.vocab.get(step.child.part_id), cache[step.child.part_id])
-        incompat_pairs = [
+        p_map = _slots(p_entry, cache[parent.part_id])
+        c_map = _slots(c_entry, cache[step.child.part_id])
+        incompat = [
             (p_map[ga], c_map[gb])
             for ga in p_map
             for gb in c_map
@@ -353,26 +404,103 @@ def make_hard_negative_step_batch(
             and (int(p_types[ga]), int(c_types[gb])) in INCOMPATIBLE_ROLE_PAIRS
             and (p_map[ga] != pos_a or c_map[gb] != pos_b)
         ]
-        if incompat_pairs:
-            neg_a, neg_b = incompat_pairs[int(rng.integers(0, len(incompat_pairs)))]
-        else:
-            neg_a = (pos_a + int(rng.integers(1, 16))) % 16
-            neg_b = (pos_b + int(rng.integers(1, 16))) % 16
+        fallback = [
+            (na, nb)
+            for na in range(16)
+            for nb in range(16)
+            if (na != pos_a or nb != pos_b)
+        ]
+        rng.shuffle(incompat)
+        rng.shuffle(fallback)
+        chosen = None
+        for na, nb in (incompat + fallback)[:32]:
+            if not verify or _check_candidate_placement_invalid(
+                step, engine, p_entry, c_entry, na, nb, base_cs, base_delta
+            ):
+                chosen = (na, nb)
+                break
+        if chosen is None:
+            return None
+        neg_a, neg_b = chosen
         batch["parent_anchor_idx"] = torch.tensor([neg_a], dtype=torch.long)
         batch["child_anchor_idx"] = torch.tensor([neg_b], dtype=torch.long)
         batch["target_pair_flat_idx"] = torch.tensor([16 * neg_a + neg_b], dtype=torch.long)
+
     elif kind == "wrong_angle":
-        cs = batch["target_cos_sin"][0].numpy()
-        theta = float(np.arctan2(cs[1], cs[0])) + float(np.pi / 4.0)  # 45-deg off-grid twist
-        batch["target_cos_sin"] = torch.tensor([[np.cos(theta), np.sin(theta)]], dtype=torch.float32)
+        base_theta = float(np.arctan2(base_cs[1], base_cs[0]))
+        offsets_deg = [45.0, 90.0, 135.0, 180.0, 30.0, 60.0, -45.0, -90.0]
+        rng.shuffle(offsets_deg)
+        chosen_cs = None
+        for deg in offsets_deg:
+            th = base_theta + float(np.deg2rad(deg))
+            cand_cs = np.array([np.cos(th), np.sin(th)], dtype=np.float32)
+            if not verify or _check_candidate_placement_invalid(
+                step, engine, p_entry, c_entry, pos_a, pos_b, cand_cs, base_delta
+            ):
+                chosen_cs = cand_cs
+                break
+        if chosen_cs is None:
+            return None
+        batch["target_cos_sin"] = torch.from_numpy(chosen_cs[None].copy())
+        batch["candidate_cos_sin"] = torch.from_numpy(chosen_cs[None].copy())
+
     elif kind == "wrong_offset":
-        bad_delta = batch["target_delta_mm"].clone()
-        bad_delta[0, 2] = -min(1.8, float(max_delta_mm))  # push into parent along -normal
-        batch["target_delta_mm"] = bad_delta
+        lim = float(max_delta_mm)
+        # Try penetrating shifts along -normal first, then opposite/lateral shifts strictly distinct from base_delta
+        candidates_delta = [
+            np.array([base_delta[0], base_delta[1], -lim], dtype=np.float32),
+            np.array([base_delta[0], base_delta[1], -0.75 * lim], dtype=np.float32),
+            np.array([base_delta[0], base_delta[1], lim], dtype=np.float32),
+            np.array([lim if base_delta[0] <= 0 else -lim, base_delta[1], base_delta[2]], dtype=np.float32),
+            np.array([base_delta[0], lim if base_delta[1] <= 0 else -lim, base_delta[2]], dtype=np.float32),
+        ]
+        chosen_delta = None
+        for cand_delta in candidates_delta:
+            cand_delta = np.clip(cand_delta, -lim, lim).astype(np.float32)
+            if float(np.linalg.norm(cand_delta - base_delta)) < 0.5:
+                continue
+            if not verify or _check_candidate_placement_invalid(
+                step, engine, p_entry, c_entry, pos_a, pos_b, base_cs, cand_delta
+            ):
+                chosen_delta = cand_delta
+                break
+        if chosen_delta is None:
+            return None
+        batch["target_delta_mm"] = torch.from_numpy(chosen_delta[None].copy())
+        batch["candidate_delta_mm"] = torch.from_numpy(chosen_delta[None].copy())
+
+    elif kind == "wrong_part":
+        other_entries = [
+            engine.vocab.get_by_index(idx)
+            for idx in range(len(engine.vocab))
+            if engine.vocab.get_by_index(idx).part_id != step.child.part_id
+        ]
+        if not other_entries:
+            return None
+        rng.shuffle(other_entries)
+        chosen_part = None
+        for alt in other_entries[:16]:
+            # Test up to 4 anchor slots on the swapped part
+            cand_slots = list(range(16))
+            rng.shuffle(cand_slots)
+            for nb in cand_slots[:4]:
+                if not verify or _check_candidate_placement_invalid(
+                    step, engine, p_entry, alt, pos_a, nb, base_cs, base_delta
+                ):
+                    chosen_part = (alt, nb)
+                    break
+            if chosen_part is not None:
+                break
+        if chosen_part is None:
+            return None
+        alt_entry, alt_b = chosen_part
+        batch["child_anchors"] = engine._pack_anchors(alt_entry.vocab_index)
+        batch["target_vocab_idx"] = torch.tensor([alt_entry.vocab_index], dtype=torch.long)
+        batch["child_anchor_idx"] = torch.tensor([alt_b], dtype=torch.long)
+        batch["target_pair_flat_idx"] = torch.tensor([16 * pos_a + alt_b], dtype=torch.long)
+
     else:
-        neg_a = (pos_a + 1) % 16
-        batch["parent_anchor_idx"] = torch.tensor([neg_a], dtype=torch.long)
-        batch["target_pair_flat_idx"] = torch.tensor([16 * neg_a + pos_b], dtype=torch.long)
+        raise ValueError(f"Unknown hard-negative kind: {kind!r}")
 
     batch["target_valid"] = torch.tensor([0.0], dtype=torch.float32)
     return batch

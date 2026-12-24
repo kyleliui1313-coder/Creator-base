@@ -174,7 +174,8 @@ class ContactManifoldHead(nn.Module):
         )
         self.angle_head = nn.Linear(h // 2, 2)   # (cos_theta, sin_theta)
         self.delta_head = nn.Linear(h // 2, 3)   # micro-displacement residual in mm
-        self.valid_head = nn.Linear(h // 2, 1)   # neural physical validity logit
+        # Explicitly conditions validity scoring on candidate (cos_sin, delta_mm / max_delta)
+        self.valid_head = nn.Linear(h // 2 + 5, 1)
 
     def _pack_anchor(
         self,
@@ -202,6 +203,8 @@ class ContactManifoldHead(nn.Module):
         child_anchor_feat: torch.Tensor,
         parent_anchor_idx: torch.Tensor | None = None,
         child_anchor_idx: torch.Tensor | None = None,
+        candidate_cos_sin: torch.Tensor | None = None,
+        candidate_delta_mm: torch.Tensor | None = None,
     ) -> ContactManifoldOutput:
         p_raw = self._pack_anchor(
             parent_anchor_pos_mm, parent_anchor_normal, parent_anchor_type_logits, parent_anchor_feat
@@ -231,7 +234,20 @@ class ContactManifoldHead(nn.Module):
         raw_cs = self.angle_head(m_h)
         cos_sin = F.normalize(raw_cs, p=2, dim=-1, eps=1e-6)
         delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
-        p_valid_logit = self.valid_head(m_h).squeeze(-1)
+
+        eval_cs = (
+            F.normalize(candidate_cos_sin.to(dtype=m_h.dtype), p=2, dim=-1, eps=1e-6)
+            if candidate_cos_sin is not None
+            else cos_sin.detach()
+        )
+        eval_delta = (
+            candidate_delta_mm.to(dtype=m_h.dtype)
+            if candidate_delta_mm is not None
+            else delta_mm.detach()
+        )
+        scale_delta = max(float(self.cfg.max_delta_mm), 1e-4)
+        valid_in = torch.cat([m_h, eval_cs, eval_delta / scale_delta], dim=-1)
+        p_valid_logit = self.valid_head(valid_in).squeeze(-1)
         p_valid = torch.sigmoid(p_valid_logit)
 
         return ContactManifoldOutput(
@@ -355,6 +371,8 @@ class ActionAndCriticHeads(nn.Module):
         child_anchors: dict[str, torch.Tensor] | None = None,
         parent_anchor_idx: torch.Tensor | None = None,
         child_anchor_idx: torch.Tensor | None = None,
+        candidate_cos_sin: torch.Tensor | None = None,
+        candidate_delta_mm: torch.Tensor | None = None,
     ) -> ActionHeadsOutput:
         focus_logits, op_logits, focus_feat = self.focus_op(
             summary_token,
@@ -385,6 +403,8 @@ class ActionAndCriticHeads(nn.Module):
                 child_anchor_feat=child_anchors["feat"],
                 parent_anchor_idx=parent_anchor_idx,
                 child_anchor_idx=child_anchor_idx,
+                candidate_cos_sin=candidate_cos_sin,
+                candidate_delta_mm=candidate_delta_mm,
             )
 
         return ActionHeadsOutput(
