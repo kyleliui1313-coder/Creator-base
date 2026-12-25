@@ -1208,18 +1208,23 @@ def filter_steps_l0_physics(
     verifier: PhysicsVerifier,
     *,
     filter_failures: bool = True,
+    zero_delta_max_mm: float = 0.10,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Audit raw L0 OMR world poses against `PhysicsVerifier` and optionally filter dirty CAD overlaps.
 
     Use `filter_failures=True` for `train` (preventing imitation of permanently overlapping CAD
     subassemblies such as factory-preassembled minifigure shoulders) and `filter_failures=False`
     for `val`/`test` so benchmarks remain unfiltered while carrying `l0_physics_valid` flags.
+    Also stamps `target_zero_delta` on L0-valid steps: `1.0` iff `||target_delta_mm|| <= zero_delta_max_mm`
+    AND setting `delta_mm = 0` passes `PhysicsVerifier`.
     """
     kept: list[dict[str, Any]] = []
     checked = 0
     passed = 0
     filtered = 0
     skipped_uncheckable = 0
+    zero_delta_checked = 0
+    zero_delta_valid = 0
     reasons: Counter[str] = Counter()
 
     for rec in steps:
@@ -1271,6 +1276,69 @@ def filter_steps_l0_physics(
         checked += 1
         rec_out = dict(rec)
         rec_out["l0_physics_valid"] = bool(chk.valid)
+
+        # Physics-verified zero_delta label: require BOTH a small GT delta (<= zero_delta_max_mm,
+        # so genuine geometric offsets like hinges/tires are never collapsed to zero) AND that
+        # exact delta=0 actually passes PhysicsVerifier.
+        if (
+            chk.valid
+            and "focus_idx_in_prior" in rec
+            and "parent_port_idx" in rec
+            and "child_port_idx" in rec
+            and "target_cos_sin" in rec
+        ):
+            focus_j = int(rec["focus_idx_in_prior"])
+            pa_idx = int(rec["parent_port_idx"])
+            cb_idx = int(rec["child_port_idx"])
+            p_ent = part_bank.entries[int(rec["prior_vocab_idx"][focus_j])]
+            c_ent = part_bank.entries[int(rec["child_vocab_idx"])]
+            if (
+                0 <= focus_j < len(prior_parts)
+                and "port_pos_mm" in p_ent
+                and "port_pos_mm" in c_ent
+                and pa_idx < len(p_ent["port_pos_mm"])
+                and cb_idx < len(c_ent["port_pos_mm"])
+            ):
+                gt_delta_norm = float(
+                    np.linalg.norm(
+                        np.asarray(rec.get("target_delta_mm", [0.0, 0.0, 0.0]), dtype=np.float64)
+                    )
+                )
+                if gt_delta_norm <= float(zero_delta_max_mm):
+                    cs = np.asarray(rec["target_cos_sin"], dtype=np.float32)
+                    pw_z, qw_z, _ = contact_manifold_to_world_pose(
+                        parent_pos_mm=prior_parts[focus_j].pos_mm,
+                        parent_quat_xyzw=prior_parts[focus_j].quat_xyzw,
+                        parent_anchor_pos_mm=p_ent["port_pos_mm"][pa_idx].numpy(),
+                        parent_anchor_normal=p_ent["port_normal"][pa_idx].numpy(),
+                        child_anchor_pos_mm=c_ent["port_pos_mm"][cb_idx].numpy(),
+                        child_anchor_normal=c_ent["port_normal"][cb_idx].numpy(),
+                        cos_theta=float(cs[0]),
+                        sin_theta=float(cs[1]),
+                        delta_mm=np.zeros(3, dtype=np.float32),
+                    )
+                    cand_zero = AssemblyPartState(
+                        instance_id=len(prior_parts),
+                        part_id=cve.part_id,
+                        vocab_index=cve.vocab_index,
+                        pos_mm=pw_z,
+                        quat_xyzw=qw_z,
+                        bbox_size_mm=cve.bbox_size_mm.copy(),
+                        obb_center_offset_mm=cve.obb_center_offset_mm.copy(),
+                        collision_boxes_local=cve.collision_boxes_local,
+                        color_role=int(rec["child_color_role"]),
+                        step_placed=len(prior_parts),
+                        grounded=False,
+                    )
+                    chk_z = verifier.check_placement(cand_zero, prior_parts)
+                    is_zero_valid = bool(chk_z.valid)
+                else:
+                    is_zero_valid = False
+                zero_delta_checked += 1
+                if is_zero_valid:
+                    zero_delta_valid += 1
+                rec_out["target_zero_delta"] = 1.0 if is_zero_valid else 0.0
+
         if chk.valid:
             passed += 1
             kept.append(rec_out)
@@ -1288,6 +1356,9 @@ def filter_steps_l0_physics(
         "filtered": filtered,
         "skipped_uncheckable": skipped_uncheckable,
         "pass_rate": float(passed) / max(float(checked), 1.0),
+        "zero_delta_checked": zero_delta_checked,
+        "zero_delta_valid": zero_delta_valid,
+        "zero_delta_valid_rate": float(zero_delta_valid) / max(float(zero_delta_checked), 1.0),
         "failure_reasons": dict(sorted(reasons.items())),
     }
     return kept, audit
@@ -1602,6 +1673,12 @@ class Stage1SequenceDataset(Dataset):
         p_entry = self.part_bank.entries[parent_vidx]
         c_entry = self.part_bank.entries[cand_vidx]
 
+        tgt_delta_np = np.asarray(rec["target_delta_mm"], dtype=np.float32)
+        if "target_zero_delta" in rec:
+            tgt_zero_delta = float(rec["target_zero_delta"])
+        else:
+            tgt_zero_delta = 1.0 if float(np.linalg.norm(tgt_delta_np)) <= 0.005 else 0.0
+
         return {
             "macro_e_part": ctx.macro_e_part[0],
             "macro_meta": ctx.macro_meta[0],
@@ -1627,9 +1704,8 @@ class Stage1SequenceDataset(Dataset):
             "parent_anchor_idx": torch.tensor(pa_idx, dtype=torch.long),
             "child_anchor_idx": torch.tensor(cb_idx, dtype=torch.long),
             "target_cos_sin": torch.from_numpy(np.asarray(rec["target_cos_sin"], dtype=np.float32)),
-            "target_delta_mm": torch.from_numpy(
-                np.asarray(rec["target_delta_mm"], dtype=np.float32)
-            ),
+            "target_delta_mm": torch.from_numpy(tgt_delta_np),
+            "target_zero_delta": torch.tensor(tgt_zero_delta, dtype=torch.float32),
             "candidate_cos_sin": torch.from_numpy(cand_cs),
             "candidate_delta_mm": torch.from_numpy(cand_delta),
             "target_valid": torch.tensor(target_valid, dtype=torch.float32),
@@ -1725,6 +1801,7 @@ def collate_stage1_batch(
         "target_color_role",
         "target_cos_sin",
         "target_delta_mm",
+        "target_zero_delta",
         "candidate_cos_sin",
         "candidate_delta_mm",
         "target_valid",
@@ -1805,6 +1882,7 @@ def evaluate_stage1_loader(
             t_pair = _to_device(batch.get("target_pair_flat_idx"), dev)
             t_cs = _to_device(batch.get("target_cos_sin"), dev)
             t_delta = _to_device(batch.get("target_delta_mm"), dev)
+            t_zero_delta = _to_device(batch.get("target_zero_delta"), dev)
             t_valid = _to_device(batch.get("target_valid"), dev)
             pa_mask = _to_device(batch.get("parent_anchor_mask"), dev)
             ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
@@ -1818,6 +1896,7 @@ def evaluate_stage1_loader(
                 target_pair_flat_idx=t_pair,
                 target_cos_sin=t_cs,
                 target_delta_mm=t_delta,
+                target_zero_delta=t_zero_delta,
                 target_valid=t_valid,
                 target_mtp_ops=_to_device(batch.get("target_mtp_ops"), dev),
                 target_mtp_colors=_to_device(batch.get("target_mtp_colors"), dev),
@@ -1873,10 +1952,18 @@ def evaluate_stage1_loader(
                     d_err = torch.norm(act.contact.delta_mm[is_pos].float() - t_delta[is_pos].float(), dim=-1)
                     delta_errs_mm.extend(d_err.cpu().tolist())
                     if act.contact.zero_delta_logit is not None:
-                        t_zero = torch.norm(t_delta[is_pos].float(), dim=-1) <= 0.05
-                        p_zero = act.contact.zero_delta_logit[is_pos] > 0.0
-                        zero_delta_hits += float((p_zero == t_zero).sum().item())
-                        zero_delta_total += pos_n
+                        if t_zero_delta is not None:
+                            z_pos_mask = is_pos & (t_zero_delta >= -0.5)
+                            if bool(z_pos_mask.any()):
+                                t_zero = t_zero_delta[z_pos_mask] > 0.5
+                                p_zero = act.contact.zero_delta_logit[z_pos_mask] > 0.0
+                                zero_delta_hits += float((p_zero == t_zero).sum().item())
+                                zero_delta_total += float(z_pos_mask.sum().item())
+                        else:
+                            t_zero = torch.norm(t_delta[is_pos].float(), dim=-1) <= 0.005
+                            p_zero = act.contact.zero_delta_logit[is_pos] > 0.0
+                            zero_delta_hits += float((p_zero == t_zero).sum().item())
+                            zero_delta_total += pos_n
 
             if act.contact is not None and t_valid is not None:
                 has_v = t_valid >= -0.5
