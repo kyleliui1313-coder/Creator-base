@@ -347,6 +347,78 @@ class Creator2AssemblyEngine:
         bias_t = torch.from_numpy(bias_np).to(device=device) if bias_np is not None else None
         return bias_t, occ_mask, compat_mask
 
+    def _verify_compatible_contact(
+        self,
+        cand_part: AssemblyPartState,
+        child_entry: VocabPartEntry,
+        parts: list[AssemblyPartState],
+        support_indices: list[int],
+        *,
+        parent_part_ref: AssemblyPartState | None = None,
+        parent_port_idx: int | None = None,
+        child_port_idx: int | None = None,
+        max_center_dist_mm: float = 0.35,
+        min_axis_cos: float = 0.985,
+    ) -> bool:
+        """Verify that a physically valid placement forms a spatially aligned compatible mechanical connection.
+
+        Returns False for any non-seed placement with no physical supporting parts (`support_indices` empty,
+        e.g. dropped 200 mm away on the ground plane). When Pilot ports are present on the child and at least
+        one physical supporting part, requires at least one Pilot-compatible port pair whose world centers
+        align within `max_center_dist_mm` and whose normals satisfy opposing (`stud<->receiver`) or coaxial
+        (`bore<->pin/axle`) alignment (`min_axis_cos`) — with no unaligned shortcut bypass.
+        """
+        if len(parts) > 0 and len(support_indices) == 0:
+            return False
+
+        c_pos_t, c_nrm_t, _, _ = child_entry.active_anchors()
+        n_c = int(c_pos_t.shape[0])
+        if len(child_entry.ports) != n_c or n_c == 0:
+            return True
+
+        sup_entries: list[tuple[AssemblyPartState, VocabPartEntry]] = []
+        for s_idx in support_indices:
+            if 0 <= int(s_idx) < len(parts):
+                sp = parts[int(s_idx)]
+                se = self.vocab.get_by_index(sp.vocab_index)
+                n_s = int(se.active_anchors()[0].shape[0])
+                if len(se.ports) == n_s and n_s > 0:
+                    sup_entries.append((sp, se))
+        if not sup_entries:
+            return True
+
+        # Unified geometric alignment + Pilot compatibility verification across all supporting parts
+        R_c = quat_to_rotmat_np(cand_part.quat_xyzw).astype(np.float64)
+        p_c = np.asarray(cand_part.pos_mm, dtype=np.float64)
+        c_pos_w = (c_pos_t.detach().cpu().numpy().astype(np.float64) @ R_c.T) + p_c[None, :]
+        c_nrm_w = c_nrm_t.detach().cpu().numpy().astype(np.float64) @ R_c.T
+        c_nrm_w /= np.maximum(np.linalg.norm(c_nrm_w, axis=1, keepdims=True), 1e-8)
+
+        for sp, se in sup_entries:
+            s_pos_t, s_nrm_t, _, _ = se.active_anchors()
+            R_s = quat_to_rotmat_np(sp.quat_xyzw).astype(np.float64)
+            p_s = np.asarray(sp.pos_mm, dtype=np.float64)
+            s_pos_w = (s_pos_t.detach().cpu().numpy().astype(np.float64) @ R_s.T) + p_s[None, :]
+            s_nrm_w = s_nrm_t.detach().cpu().numpy().astype(np.float64) @ R_s.T
+            s_nrm_w /= np.maximum(np.linalg.norm(s_nrm_w, axis=1, keepdims=True), 1e-8)
+
+            dists = np.linalg.norm(s_pos_w[:, None, :] - c_pos_w[None, :, :], axis=-1)
+            close_s, close_c = np.nonzero(dists <= float(max_center_dist_mm))
+            for is_, ic_ in zip(close_s.tolist(), close_c.tolist()):
+                pa = se.ports[is_]
+                cb = child_entry.ports[ic_]
+                if not self._pilot_ports_compatible(pa, cb):
+                    continue
+                dot_n = float(np.dot(s_nrm_w[is_], c_nrm_w[ic_]))
+                ra, rb = int(pa.get("role", 0)), int(cb.get("role", 0))
+                if ra in (1, 2) and rb in (1, 2):
+                    if dot_n <= -float(min_axis_cos):
+                        return True
+                else:
+                    if abs(dot_n) >= float(min_axis_cos):
+                        return True
+        return False
+
     def _predict_contact_poses_topk_detailed(
         self,
         summary_token: torch.Tensor,
@@ -587,6 +659,7 @@ class Creator2AssemblyEngine:
         adaptive_max_focus: int = 6,
         adaptive_max_vocab: int = 8,
         adaptive_max_pairs: int = 16,
+        require_compatible_contact: bool = False,
         enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
@@ -604,6 +677,7 @@ class Creator2AssemblyEngine:
             "reject_penetration_delta_gt_0p1mm": 0,
             "reject_floating": 0,
             "reject_below_ground": 0,
+            "reject_incompatible_contact": 0,
             "model_delta_mm_samples": [],
             "accepted_search_tier": None,
             "accepted_focus_rank": None,
@@ -1089,9 +1163,15 @@ class Creator2AssemblyEngine:
                 )
                 check = self.verifier.check_placement(cand_part, parts)
                 if check.valid:
-                    return _commit_valid(
-                        child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
-                        check, f_rank=0, v_rank=v_rank, p_rank=None,
+                    if (not require_compatible_contact) or self._verify_compatible_contact(
+                        cand_part, child_entry, parts, check.support_indices
+                    ):
+                        return _commit_valid(
+                            child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
+                            check, f_rank=0, v_rank=v_rank, p_rank=None,
+                        )
+                    diag["reject_incompatible_contact"] = (
+                        int(diag["reject_incompatible_contact"]) + 1
                     )
 
         # Pass 1: 100% pure-model tiered decoding (Tier 0 base -> Tier 1 Pair expand -> Tier 2 Focus/Vocab expand)
@@ -1191,15 +1271,30 @@ class Creator2AssemblyEngine:
                         )
                         check = self.verifier.check_placement(cand_part, parts)
                         if check.valid:
-                            return _commit_valid(
-                                child_entry, c_idx_f, c_hex_f, "model_contact",
-                                pos_try, quat_try, app_try, check,
-                                f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
-                                search_tier=tier_id,
+                            if (not require_compatible_contact) or self._verify_compatible_contact(
+                                cand_part,
+                                child_entry,
+                                parts,
+                                check.support_indices,
                                 parent_part_ref=p_part_f,
                                 parent_port_idx=pa_i,
                                 child_port_idx=ca_i,
+                            ):
+                                return _commit_valid(
+                                    child_entry, c_idx_f, c_hex_f, "model_contact",
+                                    pos_try, quat_try, app_try, check,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                    search_tier=tier_id,
+                                    parent_part_ref=p_part_f,
+                                    parent_port_idx=pa_i,
+                                    child_port_idx=ca_i,
+                                )
+                            diag["reject_incompatible_contact"] = (
+                                int(diag["reject_incompatible_contact"]) + 1
                             )
+                            if failed_actions is not None:
+                                failed_actions.add(action_key)
+                            continue
                         if enable_compliance_settling and check.reason.startswith("penetration"):
                             settled = self.settle_contact_pose(
                                 parent_part=p_part_f,
@@ -1220,17 +1315,43 @@ class Creator2AssemblyEngine:
                             )
                             if settled is not None:
                                 pos_s, quat_s, app_s, chk_s, shift_deg = settled
-                                diag["settled_accepts"] = int(diag["settled_accepts"]) + 1
-                                diag["settled_angle_shift_deg"] = float(shift_deg)
-                                return _commit_valid(
-                                    child_entry, c_idx_f, c_hex_f, "model_contact_settled",
-                                    pos_s, quat_s, app_s, chk_s,
-                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
-                                    search_tier=tier_id,
+                                cand_settled = self._make_part_state(
+                                    entry=child_entry,
+                                    instance_id=step_id,
+                                    pos_mm=pos_s,
+                                    quat_xyzw=quat_s,
+                                    color_role=c_idx_f,
+                                    color_hex=c_hex_f,
+                                    step_placed=step_id,
+                                    grounded=False,
+                                    subassembly_id=subassembly_id,
+                                )
+                                if (not require_compatible_contact) or self._verify_compatible_contact(
+                                    cand_settled,
+                                    child_entry,
+                                    parts,
+                                    chk_s.support_indices,
                                     parent_part_ref=p_part_f,
                                     parent_port_idx=pa_i,
                                     child_port_idx=ca_i,
+                                ):
+                                    diag["settled_accepts"] = int(diag["settled_accepts"]) + 1
+                                    diag["settled_angle_shift_deg"] = float(shift_deg)
+                                    return _commit_valid(
+                                        child_entry, c_idx_f, c_hex_f, "model_contact_settled",
+                                        pos_s, quat_s, app_s, chk_s,
+                                        f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                        search_tier=tier_id,
+                                        parent_part_ref=p_part_f,
+                                        parent_port_idx=pa_i,
+                                        child_port_idx=ca_i,
+                                    )
+                                diag["reject_incompatible_contact"] = (
+                                    int(diag["reject_incompatible_contact"]) + 1
                                 )
+                                if failed_actions is not None:
+                                    failed_actions.add(action_key)
+                                continue
                         if failed_actions is not None:
                             failed_actions.add(action_key)
                         if check.reason.startswith("below_ground_plane"):
@@ -1271,10 +1392,16 @@ class Creator2AssemblyEngine:
                         )
                         check = self.verifier.check_placement(cand_part, parts)
                         if check.valid:
-                            return _commit_valid(
-                                child_entry, c_idx_f, c_hex_f, src_name,
-                                pos_try, quat_try, app_try, check,
-                                f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                            if (not require_compatible_contact) or self._verify_compatible_contact(
+                                cand_part, child_entry, parts, check.support_indices
+                            ):
+                                return _commit_valid(
+                                    child_entry, c_idx_f, c_hex_f, src_name,
+                                    pos_try, quat_try, app_try, check,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                                )
+                            diag["reject_incompatible_contact"] = (
+                                int(diag["reject_incompatible_contact"]) + 1
                             )
 
         return None, critic
@@ -1416,13 +1543,15 @@ class Creator2AssemblyEngine:
         adaptive_max_focus: int = 6,
         adaptive_max_vocab: int = 8,
         adaptive_max_pairs: int = 16,
+        require_compatible_contact: bool = True,
         enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
     ) -> AssemblySessionResult:
         """Run System 1 fast assembly -> System 2 slow refinement (R=3..4) closed loop.
 
         Synchronizes explicit occupied-port tracking, failed-action memory, compatibility
-        pre-scoring, and tiered pure-model adaptive search with `evaluate_stage1_rollout`.
+        pre-scoring, strict compatible mechanical contact gating, and tiered pure-model
+        adaptive search with `evaluate_stage1_rollout`.
         """
         cached_pyramid = (
             self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
@@ -1458,6 +1587,7 @@ class Creator2AssemblyEngine:
                 adaptive_max_focus=adaptive_max_focus,
                 adaptive_max_vocab=adaptive_max_vocab,
                 adaptive_max_pairs=adaptive_max_pairs,
+                require_compatible_contact=require_compatible_contact,
                 enable_compliance_settling=enable_compliance_settling,
                 settling_max_angle_deg=settling_max_angle_deg,
             )

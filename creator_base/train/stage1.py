@@ -1596,7 +1596,14 @@ class Stage1SequenceDataset(Dataset):
         n_p = len(p_entry["port_pos_mm"])
         n_c = len(c_entry["port_pos_mm"])
 
-        kinds = ["wrong_anchor", "wrong_angle", "wrong_offset", "wrong_part"]
+        kinds = [
+            "occupied_port",
+            "occupied_port",
+            "wrong_anchor",
+            "wrong_angle",
+            "wrong_offset",
+            "wrong_part",
+        ]
         kind = str(kinds[int(rng.integers(0, len(kinds)))])
 
         # Normal-axis shifts (penetrating -Z or floating +Z) and lateral shifts
@@ -1607,16 +1614,82 @@ class Stage1SequenceDataset(Dataset):
             np.array([-self.max_delta_mm, 0.0, 0.0], dtype=np.float32),
         ]
 
-        if kind == "wrong_anchor" and (n_p > 1 or n_c > 1):
+        if kind == "occupied_port" and n_p > 1 and len(prior_parts) > 1:
+            # Find parent ports already occupied/blocked by another existing prior part in the scene,
+            # then confirm placing the child there fails PhysicsVerifier (zero false-negative labels).
+            R_p = quat_to_rotmat_np(parent_state.quat_xyzw).astype(np.float64)
+            p_world = (
+                p_entry["port_pos_mm"].detach().cpu().numpy().astype(np.float64) @ R_p.T
+                + np.asarray(parent_state.pos_mm, dtype=np.float64)[None, :]
+            )
+            p_roles = p_entry["port_roles"]
+            c_role_pos = int(c_entry["port_roles"][pos_b])
+            p_pilots = p_entry.get("pilot_ports") or []
+            c_pilots = c_entry.get("pilot_ports") or []
+            has_pilots = len(p_pilots) == n_p and len(c_pilots) == n_c
+
+            # Collect world port centers of other prior parts that lie within 1.5 mm of parent's ports
+            occ_cands: list[int] = []
+            other_pts_list: list[np.ndarray] = []
+            for j, op in enumerate(prior_parts):
+                if j == focus_j:
+                    continue
+                if float(np.linalg.norm(op.pos_mm - parent_state.pos_mm)) > (
+                    float(np.linalg.norm(op.bbox_size_mm) + np.linalg.norm(parent_state.bbox_size_mm))
+                ):
+                    continue
+                o_ent = self.part_bank.entries[int(rec["prior_vocab_idx"][j])]
+                if "port_pos_mm" not in o_ent or len(o_ent["port_pos_mm"]) == 0:
+                    continue
+                R_o = quat_to_rotmat_np(op.quat_xyzw).astype(np.float64)
+                o_w = (
+                    o_ent["port_pos_mm"].detach().cpu().numpy().astype(np.float64) @ R_o.T
+                    + np.asarray(op.pos_mm, dtype=np.float64)[None, :]
+                )
+                other_pts_list.append(o_w)
+            if other_pts_list:
+                other_pts = np.concatenate(other_pts_list, axis=0)
+                min_d = np.linalg.norm(p_world[:, None, :] - other_pts[None, :, :], axis=-1).min(axis=1)
+                for ia in np.flatnonzero(min_d <= 1.0).tolist():
+                    if ia == pos_a:
+                        continue
+                    if has_pilots:
+                        if not Creator2AssemblyEngine._pilot_ports_compatible(
+                            p_pilots[ia], c_pilots[pos_b]
+                        ):
+                            continue
+                    elif (int(p_roles[ia]), c_role_pos) in INCOMPATIBLE_ROLE_PAIRS:
+                        continue
+                    occ_cands.append(int(ia))
+            if occ_cands:
+                for ia in rng.permutation(occ_cands)[:6].tolist():
+                    if self._verify_candidate_invalid(
+                        parent_state, prior_parts, parent_vidx, child_vidx, int(ia), pos_b, base_cs, base_delta, base_chk
+                    ):
+                        return child_vidx, int(ia), pos_b, base_cs, base_delta, 0.0
+
+        if kind in ("wrong_anchor", "occupied_port") and (n_p > 1 or n_c > 1):
             p_roles = p_entry["port_roles"]
             c_roles = c_entry["port_roles"]
-            incompat = [
-                (ia, ib)
-                for ia in range(n_p)
-                for ib in range(n_c)
-                if (int(p_roles[ia]), int(c_roles[ib])) in INCOMPATIBLE_ROLE_PAIRS
-                and (ia != pos_a or ib != pos_b)
-            ]
+            p_pilots = p_entry.get("pilot_ports") or []
+            c_pilots = c_entry.get("pilot_ports") or []
+            has_pilots = len(p_pilots) == n_p and len(c_pilots) == n_c
+            incompat: list[tuple[int, int]] = []
+            if has_pilots:
+                for ia in range(n_p):
+                    for ib in range(n_c):
+                        if (ia != pos_a or ib != pos_b) and not Creator2AssemblyEngine._pilot_ports_compatible(
+                            p_pilots[ia], c_pilots[ib]
+                        ):
+                            incompat.append((ia, ib))
+            else:
+                incompat = [
+                    (ia, ib)
+                    for ia in range(n_p)
+                    for ib in range(n_c)
+                    if (int(p_roles[ia]), int(c_roles[ib])) in INCOMPATIBLE_ROLE_PAIRS
+                    and (ia != pos_a or ib != pos_b)
+                ]
             if incompat:
                 na, nb = incompat[int(rng.integers(0, len(incompat)))]
                 return child_vidx, na, nb, base_cs, base_delta, 0.0
@@ -2171,6 +2244,7 @@ def evaluate_stage1_rollout(
     adaptive_max_focus: int = 6,
     adaptive_max_vocab: int = 8,
     adaptive_max_pairs: int = 16,
+    require_compatible_contact: bool = True,
     enable_compliance_settling: bool = True,
     settling_max_angle_deg: float = 5.0,
     device: str = "cpu",
@@ -2181,8 +2255,8 @@ def evaluate_stage1_rollout(
     When `allow_fallback=False` (strict mode), ONLY placements predicted by the Stage 1 model
     (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x Top-P port pairs,
     with optional soft occupancy/compatibility deprioritization, tiered pure-model expansion,
-    and optional bounded <=5 deg local compliance settling) and verified by `PhysicsVerifier`
-    are accepted.
+    strict compatible mechanical contact gating, and optional bounded <=5 deg compliance settling)
+    and verified by `PhysicsVerifier` are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -2218,6 +2292,7 @@ def evaluate_stage1_rollout(
     rej_pen_delta_gt = 0
     rej_float = 0
     rej_ground = 0
+    rej_incompat_contact = 0
     delta_samples: list[float] = []
     acc_focus_ranks: list[float] = []
     acc_vocab_ranks: list[float] = []
@@ -2271,6 +2346,7 @@ def evaluate_stage1_rollout(
                 adaptive_max_focus=adaptive_max_focus,
                 adaptive_max_vocab=adaptive_max_vocab,
                 adaptive_max_pairs=adaptive_max_pairs,
+                require_compatible_contact=require_compatible_contact,
                 enable_compliance_settling=enable_compliance_settling,
                 settling_max_angle_deg=settling_max_angle_deg,
             )
@@ -2282,6 +2358,7 @@ def evaluate_stage1_rollout(
             rej_pen_delta_gt += int(diag.get("reject_penetration_delta_gt_0p1mm", 0))
             rej_float += int(diag.get("reject_floating", 0))
             rej_ground += int(diag.get("reject_below_ground", 0))
+            rej_incompat_contact += int(diag.get("reject_incompatible_contact", 0))
             d_list = diag.get("model_delta_mm_samples", [])
             if isinstance(d_list, list):
                 delta_samples.extend(float(x) for x in d_list)
@@ -2348,6 +2425,7 @@ def evaluate_stage1_rollout(
         "enable_compliance_settling": 1.0 if enable_compliance_settling else 0.0,
         "settling_max_angle_deg": float(settling_max_angle_deg),
         "adaptive_search": 1.0 if adaptive_search else 0.0,
+        "require_compatible_contact": 1.0 if require_compatible_contact else 0.0,
         "occupied_port_penalty": float(occupied_port_penalty),
         "incompatible_pair_penalty": float(incompatible_pair_penalty),
         "top_f_focus": float(top_f_focus),
@@ -2386,6 +2464,7 @@ def evaluate_stage1_rollout(
         "reject_penetration_delta_gt_0p1mm_count": float(rej_pen_delta_gt),
         "reject_floating_count": float(rej_float),
         "reject_below_ground_count": float(rej_ground),
+        "reject_incompatible_contact_count": float(rej_incompat_contact),
         "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
         "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
         "mean_accepted_pair_rank": float(np.mean(acc_pair_ranks)) if acc_pair_ranks else -1.0,

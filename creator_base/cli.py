@@ -382,6 +382,7 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
         adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
         adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
+        require_compatible_contact=bool(getattr(args, "require_compatible_contact", True)),
         enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
         settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
@@ -404,6 +405,7 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
         adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
         adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
+        require_compatible_contact=bool(getattr(args, "require_compatible_contact", True)),
         enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
         settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
@@ -681,6 +683,12 @@ def main() -> None:
     p_r1.add_argument("--adaptive-max-f", type=int, default=6)
     p_r1.add_argument("--adaptive-max-k", type=int, default=8)
     p_r1.add_argument("--adaptive-max-p", type=int, default=16)
+    p_r1.add_argument(
+        "--require-compatible-contact",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Require at least one compatible mechanical port connection on a physical supporting part (default: True)",
+    )
     p_r1.add_argument("--max-consecutive-stalls", type=int, default=3)
     p_r1.add_argument(
         "--compliance-settling",
