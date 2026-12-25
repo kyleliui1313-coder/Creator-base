@@ -71,6 +71,81 @@ def _shaft_ends(mesh, ray):
     return ends
 
 
+def fit_oblique_bore(mesh, ray, port):
+    """Recover an inclined cylindrical wall near an unresolved projected aperture.
+
+    A regular tessellated cylinder has parallel edges connecting its two rings.
+    Require a full ring, air along the axis, and two independent inner-wall sections.
+    Return None on ambiguous or incomplete geometry.
+    """
+    center = np.asarray(port["point"], dtype=float)
+    sign = -1 if port.get("axial_flipped") else 1
+    normal = sign * np.asarray(port["normal"], dtype=float)
+    edges = mesh.vertices[mesh.edges_unique]
+    vectors = edges[:, 1] - edges[:, 0]
+    axial = vectors @ normal
+    outer = edges[np.arange(len(edges)), (axial > 0).astype(int)]
+    delta = outer - center
+    depth = delta @ normal
+    lateral = np.linalg.norm(delta - depth[:, None] * normal, axis=1)
+    keep = (
+        (np.abs(axial) >= 0.3)
+        & (np.abs(axial) >= 0.94 * np.linalg.norm(vectors, axis=1))
+        & (np.abs(depth) < 3)
+        & (lateral < 4)
+    )
+    vectors = vectors[keep] * np.sign(axial[keep, None])
+    outer = outer[keep]
+    keys, counts = np.unique(np.round(vectors, 3), axis=0, return_counts=True)
+    candidates = []
+    for key in keys[counts >= 12]:
+        same = np.linalg.norm(vectors - key, axis=1) < 0.001
+        points = np.unique(np.round(outer[same], 5), axis=0)
+        if len(points) < 12:
+            continue
+        shaft = vectors[same].mean(axis=0)
+        length = np.linalg.norm(shaft)
+        n = shaft / length
+        if n @ normal > 0.99999 or np.ptp(points @ n) > 0.01:
+            continue
+        t = np.asarray(port["tangent"], dtype=float)
+        t = t - n * (t @ n)
+        if np.linalg.norm(t) < 1e-8:
+            continue
+        t /= np.linalg.norm(t)
+        basis = np.column_stack((t, np.cross(n, t)))
+        mid = points.mean(axis=0)
+        xy = (points - mid) @ basis
+        design = np.column_stack((2 * xy, np.ones(len(points))))
+        shift = np.linalg.lstsq(design, (xy**2).sum(axis=1), rcond=None)[0][:2]
+        xy -= shift
+        radii = np.linalg.norm(xy, axis=1)
+        angles = np.sort(np.arctan2(xy[:, 1], xy[:, 0]))
+        if np.ptp(radii) > 0.015 or np.diff(np.r_[angles, angles[0] + 2 * np.pi]).max() > 0.6:
+            continue
+        mouth = mid + basis @ shift
+        if np.linalg.norm(mouth - center) > 2 or np.linalg.norm(np.cross(mouth - center, normal)) > 0.5:
+            continue
+        start = mouth + 0.2 * n
+        _, _, hits = ray.intersects_id(start[None], -n[None], multiple_hits=False, return_locations=True)
+        if len(hits) and np.linalg.norm(hits[0] - start) <= length + 0.201:
+            continue
+        sections = np.stack([section(ray, mouth - fraction * shaft, n, t) for fraction in (0.25, 0.75)])
+        if not np.isfinite(sections).all() or np.max(np.abs(sections - radii.mean())) > 0.08:
+            continue
+        candidates.append(
+            {
+                "point": mouth.astype(np.float32),
+                "normal": (sign * n).astype(np.float32),
+                "tangent": t.astype(np.float32),
+                "kind": "round_bore",
+                "section_width": float(2 * np.median(sections)),
+                "source": "cylinder",
+            }
+        )
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def refine(vertices, faces, rows):
     mesh = trimesh.Trimesh(vertices, faces, process=False)
     ray = RayMeshIntersector(mesh)
@@ -104,6 +179,8 @@ def refine(vertices, faces, rows):
             fit = _profile(section(ray, center - 1.25*n, n, t))
             if fit is None:
                 r["kind"] = "unknown_bore"
+                if r["role"] == 3:
+                    r.update(fit_oblique_bore(mesh, ray, r) or {})
             else:
                 shape, width, angle = fit
                 r["kind"] = shape + "_bore"

@@ -575,6 +575,7 @@ def export_creator2_onnx_bundle(
 
 def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path) -> ExportedONNXBundle:
     """Apply dynamic INT8 weight quantization to all exported ONNX artifacts."""
+    from onnx import TensorProto
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     out_dir = Path(output_dir)
@@ -582,7 +583,12 @@ def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path
 
     def _q(src: Path) -> Path:
         dst = out_dir / src.name.replace(".onnx", "_int8.onnx")
-        quantize_dynamic(str(src), str(dst), weight_type=QuantType.QUInt8)
+        # ORT can lose the intermediate type when splitting FP32 Gemm into
+        # MatMul + Add. Keep inferred types and supply the bundle's float default.
+        quantize_dynamic(
+            str(src), str(dst), weight_type=QuantType.QUInt8,
+            extra_options={"DefaultTensorType": TensorProto.FLOAT},
+        )
         return dst
 
     return ExportedONNXBundle(
