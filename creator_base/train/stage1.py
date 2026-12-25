@@ -980,6 +980,7 @@ def prepare_stage1_dataset(
     ldraw_dir: str | Path | None = None,
     connector: Any | None = None,
     allow_unassigned_sets: bool = False,
+    filter_l0_physics: bool = False,
     device: str = "cpu",
     max_sets: int | None = None,
     max_steps_per_set: int = 128,
@@ -1145,10 +1146,32 @@ def prepare_stage1_dataset(
         "leaked_stage0b_val_or_test_into_train": leaked_from_s0b_eval,
     }
 
+    l0_physics_audit: dict[str, Any] | None = None
+    l0_vocab: DynamicPartVocab | None = None
+    l0_verifier: PhysicsVerifier | None = None
+    if filter_l0_physics:
+        l0_vocab = part_bank.to_dynamic_vocab(
+            encoder, device=device, ldraw_dir=ldraw_dir, connector=connector
+        )
+        l0_verifier = PhysicsVerifier()
+        if connector is not None:
+            l0_verifier.bind_connector_vocab(l0_vocab)
+        l0_physics_audit = {}
+
     step_counts: dict[str, int] = {}
     normal_alignment = {}
     for split_name, sids in split_sets.items():
         steps = [rec for sid in sids for rec in set_to_records[sid]]
+        if filter_l0_physics and l0_vocab is not None and l0_verifier is not None:
+            steps, sp_audit = filter_steps_l0_physics(
+                steps,
+                part_bank,
+                l0_vocab,
+                l0_verifier,
+                filter_failures=(split_name == "train"),
+            )
+            assert l0_physics_audit is not None
+            l0_physics_audit[split_name] = sp_audit
         normal_alignment[split_name] = _normal_alignment_audit(steps)
         torch.save(steps, out_root / f"steps_{split_name}.pt")
         step_counts[split_name] = len(steps)
@@ -1163,6 +1186,7 @@ def prepare_stage1_dataset(
         "normal_alignment_audit": normal_alignment,
         "set_overlap_audit": overlap_audit,
         "stage0b_inheritance_audit": inheritance_audit,
+        "l0_physics_audit": l0_physics_audit,
         "set_ids": split_sets,
         "set_splits": split_sets,
         "audit_counts": {
@@ -1175,6 +1199,98 @@ def prepare_stage1_dataset(
     with open(out_root / "stage1_meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2, ensure_ascii=False)
     return meta
+
+
+def filter_steps_l0_physics(
+    steps: Sequence[dict[str, Any]],
+    part_bank: Stage1PartBank,
+    vocab: DynamicPartVocab,
+    verifier: PhysicsVerifier,
+    *,
+    filter_failures: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Audit raw L0 OMR world poses against `PhysicsVerifier` and optionally filter dirty CAD overlaps.
+
+    Use `filter_failures=True` for `train` (preventing imitation of permanently overlapping CAD
+    subassemblies such as factory-preassembled minifigure shoulders) and `filter_failures=False`
+    for `val`/`test` so benchmarks remain unfiltered while carrying `l0_physics_valid` flags.
+    """
+    kept: list[dict[str, Any]] = []
+    checked = 0
+    passed = 0
+    filtered = 0
+    skipped_uncheckable = 0
+    reasons: Counter[str] = Counter()
+
+    for rec in steps:
+        if "child_pos_mm" not in rec or "child_quat_xyzw" not in rec:
+            skipped_uncheckable += 1
+            kept.append(rec)
+            continue
+        vidxs = rec["prior_vocab_idx"]
+        prior_pids = [part_bank.part_ids[int(v)] for v in vidxs]
+        child_pid = part_bank.part_ids[int(rec["child_vocab_idx"])]
+        if child_pid not in vocab or any(pid not in vocab for pid in prior_pids):
+            skipped_uncheckable += 1
+            kept.append(rec)
+            continue
+
+        prior_parts: list[AssemblyPartState] = []
+        for i, pid in enumerate(prior_pids):
+            ve = vocab.get(pid)
+            prior_parts.append(
+                AssemblyPartState(
+                    instance_id=i,
+                    part_id=ve.part_id,
+                    vocab_index=ve.vocab_index,
+                    pos_mm=np.asarray(rec["prior_pos_mm"][i], dtype=np.float32),
+                    quat_xyzw=np.asarray(rec["prior_quat_xyzw"][i], dtype=np.float32),
+                    bbox_size_mm=ve.bbox_size_mm.copy(),
+                    obb_center_offset_mm=ve.obb_center_offset_mm.copy(),
+                    collision_boxes_local=ve.collision_boxes_local,
+                    color_role=int(rec["prior_color_role"][i]),
+                    step_placed=int(rec["prior_step"][i]),
+                    grounded=(i == 0),
+                )
+            )
+        cve = vocab.get(child_pid)
+        cand = AssemblyPartState(
+            instance_id=len(prior_parts),
+            part_id=cve.part_id,
+            vocab_index=cve.vocab_index,
+            pos_mm=np.asarray(rec["child_pos_mm"], dtype=np.float32),
+            quat_xyzw=np.asarray(rec["child_quat_xyzw"], dtype=np.float32),
+            bbox_size_mm=cve.bbox_size_mm.copy(),
+            obb_center_offset_mm=cve.obb_center_offset_mm.copy(),
+            collision_boxes_local=cve.collision_boxes_local,
+            color_role=int(rec["child_color_role"]),
+            step_placed=len(prior_parts),
+            grounded=False,
+        )
+        chk = verifier.check_placement(cand, prior_parts)
+        checked += 1
+        rec_out = dict(rec)
+        rec_out["l0_physics_valid"] = bool(chk.valid)
+        if chk.valid:
+            passed += 1
+            kept.append(rec_out)
+        else:
+            r_key = str(chk.reason).split("(")[0].strip() or "invalid"
+            reasons[r_key] += 1
+            if filter_failures and chk.colliding_indices:
+                filtered += 1
+            else:
+                kept.append(rec_out)
+
+    audit = {
+        "checked": checked,
+        "passed": passed,
+        "filtered": filtered,
+        "skipped_uncheckable": skipped_uncheckable,
+        "pass_rate": float(passed) / max(float(checked), 1.0),
+        "failure_reasons": dict(sorted(reasons.items())),
+    }
+    return kept, audit
 
 
 class Stage1SequenceDataset(Dataset):
@@ -1645,6 +1761,10 @@ def evaluate_stage1_loader(
     color_hits = 0.0
     pair_top1 = 0.0
     pair_top5 = 0.0
+    angle_mode_hits = 0.0
+    angle_mode_total = 0.0
+    zero_delta_hits = 0.0
+    zero_delta_total = 0.0
     angle_errs_deg: list[float] = []
     delta_errs_mm: list[float] = []
 
@@ -1742,9 +1862,21 @@ def evaluate_stage1_loader(
                     t_cs_n = F.normalize(t_cs[is_pos].float(), p=2, dim=-1, eps=1e-6)
                     cos = (act.contact.cos_sin[is_pos].float() * t_cs_n).sum(dim=-1).clamp(-1.0, 1.0)
                     angle_errs_deg.extend(torch.rad2deg(torch.acos(cos)).cpu().tolist())
+                    if act.contact.angle_mode_logits is not None:
+                        card_cs = t_cs_n.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+                        b_dot, b_card = torch.matmul(t_cs_n, card_cs.transpose(0, 1)).max(dim=-1)
+                        t_mode = torch.where(b_dot >= 0.99939, b_card, torch.full_like(b_card, 4))
+                        pred_mode = act.contact.angle_mode_logits[is_pos].argmax(dim=-1)
+                        angle_mode_hits += float((pred_mode == t_mode).sum().item())
+                        angle_mode_total += pos_n
                 if act.contact is not None and t_delta is not None:
                     d_err = torch.norm(act.contact.delta_mm[is_pos].float() - t_delta[is_pos].float(), dim=-1)
                     delta_errs_mm.extend(d_err.cpu().tolist())
+                    if act.contact.zero_delta_logit is not None:
+                        t_zero = torch.norm(t_delta[is_pos].float(), dim=-1) <= 0.05
+                        p_zero = act.contact.zero_delta_logit[is_pos] > 0.0
+                        zero_delta_hits += float((p_zero == t_zero).sum().item())
+                        zero_delta_total += pos_n
 
             if act.contact is not None and t_valid is not None:
                 has_v = t_valid >= -0.5
@@ -1768,6 +1900,10 @@ def evaluate_stage1_loader(
         summary[f"{prefix}_color_acc"] = color_hits / pos_total
         summary[f"{prefix}_pair_top1"] = pair_top1 / pos_total
         summary[f"{prefix}_pair_top5"] = pair_top5 / pos_total
+    if angle_mode_total > 0.0:
+        summary[f"{prefix}_angle_mode_acc"] = angle_mode_hits / angle_mode_total
+    if zero_delta_total > 0.0:
+        summary[f"{prefix}_zero_delta_acc"] = zero_delta_hits / zero_delta_total
     if angle_errs_deg:
         summary[f"{prefix}_angle_deg"] = float(np.mean(angle_errs_deg))
     if delta_errs_mm:
@@ -1871,14 +2007,17 @@ def evaluate_stage1_rollout(
     top_p_pairs: int = 4,
     max_consecutive_stalls: int = 3,
     allow_fallback: bool = False,
+    enable_compliance_settling: bool = True,
+    settling_max_angle_deg: float = 5.0,
     device: str = "cpu",
     export_dir: str | Path | None = None,
 ) -> dict[str, float]:
     """Zero-cheat pose-free autonomous closed-loop rollout evaluation (no GT poses or hints).
 
-    When `allow_fallback=False` (strict mode), ONLY placements directly predicted by the
-    Stage 1 model (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x
-    Top-P port pairs) and verified by the 0.05 mm `PhysicsVerifier` are accepted.
+    When `allow_fallback=False` (strict mode), ONLY placements predicted by the Stage 1 model
+    (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x Top-P port pairs,
+    plus optional bounded <=5 deg local compliance settling on the model's chosen port pair)
+    and verified by `PhysicsVerifier` are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -1893,8 +2032,10 @@ def evaluate_stage1_rollout(
         raise ValueError("DynamicPartVocab must contain at least one registered part.")
 
     ep_parts_placed: list[float] = []
+    settling_max_angle_deg = min(5.0, max(0.0, float(settling_max_angle_deg)))
     ep_steps_succeeded: list[float] = []
     ep_model_direct: list[float] = []
+    ep_model_settled: list[float] = []
     ep_fallback: list[float] = []
     ep_connected: list[float] = []
     ep_unique_parts: list[float] = []
@@ -1932,11 +2073,12 @@ def evaluate_stage1_rollout(
 
         steps_ok = 0
         direct_ok = 0
+        settled_ok = 0
         fallback_ok = 0
         consec_stalls = 0
         first_stall_step = float(num_steps + 1)
         last_critic = (0.0, 0.0, 0.0)
-        episode_failed: set[tuple[int, int, int, int]] = set()
+        episode_failed: set[tuple] = set()
 
         for step_id in range(1, int(num_steps) + 1):
             ir, last_critic = engine.step_build(
@@ -1950,6 +2092,8 @@ def evaluate_stage1_rollout(
                 allow_fallback=allow_fallback,
                 prefer_model_pose=True,
                 failed_actions=episode_failed,
+                enable_compliance_settling=enable_compliance_settling,
+                settling_max_angle_deg=settling_max_angle_deg,
             )
             diag = engine.last_step_diagnostics
             total_tried += int(diag.get("model_candidates_tried", 0))
@@ -1971,8 +2115,11 @@ def evaluate_stage1_rollout(
             consec_stalls = 0
             episode_failed.clear()
             steps_ok += 1
-            if engine.last_placement_source == "model_contact":
-                direct_ok += 1
+            if engine.last_placement_source in ("model_contact", "model_contact_settled"):
+                if engine.last_placement_source == "model_contact":
+                    direct_ok += 1
+                else:
+                    settled_ok += 1
                 if diag.get("accepted_focus_rank") is not None:
                     acc_focus_ranks.append(float(diag["accepted_focus_rank"]))
                 if diag.get("accepted_vocab_rank") is not None:
@@ -1989,6 +2136,7 @@ def evaluate_stage1_rollout(
         ep_parts_placed.append(float(len(parts)))
         ep_steps_succeeded.append(float(steps_ok))
         ep_model_direct.append(float(direct_ok) / max(float(num_steps), 1.0))
+        ep_model_settled.append(float(settled_ok) / max(float(num_steps), 1.0))
         ep_fallback.append(float(fallback_ok) / max(float(num_steps), 1.0))
         ep_connected.append(1.0 if asm_metrics.single_connected else 0.0)
         ep_unique_parts.append(float(len({p.part_id for p in parts})))
@@ -2001,11 +2149,15 @@ def evaluate_stage1_rollout(
 
     n_with_mesh = sum(1 for i in range(n_vocab) if vocab.get_by_index(i).mesh is not None)
     port_counts = [int(vocab.get_by_index(i).active_anchors()[0].shape[0]) for i in range(n_vocab)]
+    mean_direct = float(np.mean(ep_model_direct))
+    mean_settled = float(np.mean(ep_model_settled))
 
     return {
         "episodes": float(max(1, int(num_episodes))),
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
+        "enable_compliance_settling": 1.0 if enable_compliance_settling else 0.0,
+        "settling_max_angle_deg": float(settling_max_angle_deg),
         "top_f_focus": float(top_f_focus),
         "top_k_candidates": float(top_k_candidates),
         "top_p_pairs": float(top_p_pairs),
@@ -2015,8 +2167,12 @@ def evaluate_stage1_rollout(
         "mean_ports_per_part": float(np.mean(port_counts)) if port_counts else 0.0,
         "mean_parts_placed": float(np.mean(ep_parts_placed)),
         "mean_steps_succeeded": float(np.mean(ep_steps_succeeded)),
+        "full_episode_success_rate": float(np.mean(np.asarray(ep_steps_succeeded) == num_steps)),
+        "completed_episodes": int(sum(x == num_steps for x in ep_steps_succeeded)),
         "completion_rate": float(np.mean(ep_steps_succeeded)) / max(float(num_steps), 1.0),
-        "model_direct_accept_rate": float(np.mean(ep_model_direct)),
+        "model_direct_accept_rate": mean_direct,
+        "model_settled_accept_rate": mean_settled,
+        "model_total_accept_rate": mean_direct + mean_settled,
         "fallback_rate": float(np.mean(ep_fallback)),
         "single_connected_rate": float(np.mean(ep_connected)),
         "mean_unique_parts": float(np.mean(ep_unique_parts)),
