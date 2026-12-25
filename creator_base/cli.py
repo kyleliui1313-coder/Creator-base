@@ -376,6 +376,12 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         top_p_pairs=args.top_p,
         max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=False,
+        occupied_port_penalty=float(getattr(args, "occupied_port_penalty", 8.0)),
+        incompatible_pair_penalty=float(getattr(args, "incompatible_pair_penalty", 12.0)),
+        adaptive_search=bool(getattr(args, "adaptive_search", True)),
+        adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
+        adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
+        adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
         enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
         settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
@@ -392,6 +398,12 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         top_p_pairs=args.top_p,
         max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=True,
+        occupied_port_penalty=float(getattr(args, "occupied_port_penalty", 8.0)),
+        incompatible_pair_penalty=float(getattr(args, "incompatible_pair_penalty", 12.0)),
+        adaptive_search=bool(getattr(args, "adaptive_search", True)),
+        adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
+        adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
+        adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
         enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
         settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
@@ -658,6 +670,17 @@ def main() -> None:
     p_r1.add_argument("--top-k", type=int, default=4)
     p_r1.add_argument("--top-f", type=int, default=3)
     p_r1.add_argument("--top-p", type=int, default=4)
+    p_r1.add_argument("--occupied-port-penalty", type=float, default=8.0)
+    p_r1.add_argument("--incompatible-pair-penalty", type=float, default=12.0)
+    p_r1.add_argument(
+        "--adaptive-search",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Adaptively expand pure-model search (Pair first, then Focus/Vocab) when base tier stalls (default: True)",
+    )
+    p_r1.add_argument("--adaptive-max-f", type=int, default=6)
+    p_r1.add_argument("--adaptive-max-k", type=int, default=8)
+    p_r1.add_argument("--adaptive-max-p", type=int, default=16)
     p_r1.add_argument("--max-consecutive-stalls", type=int, default=3)
     p_r1.add_argument(
         "--compliance-settling",

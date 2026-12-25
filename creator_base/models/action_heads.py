@@ -340,8 +340,12 @@ class ContactManifoldHead(nn.Module):
         child_anchor_type_logits: torch.Tensor,
         child_anchor_feat: torch.Tensor,
         top_p: int = 4,
+        pair_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute `pair_logits` once (B=1) and decode Top-P `(p_a, c_a)` poses in a single batch.
+
+        Optional `pair_bias` `[Np, Nc]` applies soft occupancy/compatibility deprioritization
+        to `pair_logits` before Top-P selection without altering model weights or hard-deleting ports.
 
         Returns `(p_idx, c_idx, pair_scores, cos_sin, delta_mm, p_valid)` with leading dim `P`.
         """
@@ -363,8 +367,13 @@ class ContactManifoldHead(nn.Module):
         pair_logits = torch.matmul(p_emb, c_emb.transpose(-2, -1)) / math.sqrt(
             self.cfg.contact_hidden_dim
         )
-        n_c = int(pair_logits.shape[2])
-        flat = pair_logits[0].flatten()
+        rank_logits = pair_logits[0]
+        if pair_bias is not None:
+            rank_logits = rank_logits + pair_bias.to(
+                device=rank_logits.device, dtype=rank_logits.dtype
+            )
+        n_c = int(rank_logits.shape[1])
+        flat = rank_logits.flatten()
         k = max(1, min(int(top_p), int(flat.numel())))
         scores, flat_idx = torch.topk(flat, k=k)
         p_idx = torch.div(flat_idx, n_c, rounding_mode="floor")
