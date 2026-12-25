@@ -1,4 +1,5 @@
-"""Narrow phase for opposed stud and receiving surfaces, in millimetres."""
+"""Mesh narrow phase for rigid LDraw parts. Distances are in millimetres."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -7,6 +8,8 @@ import trimesh
 from trimesh.ray.ray_pyembree import RayMeshIntersector
 
 from creator_base.geometry.kinematics import quat_to_rotmat_np
+
+from .solid import solid_gap
 
 
 def _surface(vertices, faces, xy, side):
@@ -19,8 +22,9 @@ def _surface(vertices, faces, xy, side):
     dirs[:, 2] = -side
     height = np.full(len(xy), np.nan)
     for i in range(0, len(xy), 32768):
-        _, idx, hits = ray.intersects_id(starts[i:i+32768], dirs[i:i+32768],
-                                         multiple_hits=False, return_locations=True)
+        _, idx, hits = ray.intersects_id(
+            starts[i : i + 32768], dirs[i : i + 32768], multiple_hits=False, return_locations=True
+        )
         height[i + idx] = hits[:, 2]
     return height
 
@@ -44,7 +48,7 @@ def _mesh_gap(base, child, rotation, offset, site, tolerance):
     dims = np.ceil((hi - lo) / step)
     if np.prod(dims) > 500000:
         return None
-    x, y = [l + (np.arange(int(k)) + .5) * (h - l) / k for l, h, k in zip(lo, hi, dims)]
+    x, y = [l + (np.arange(int(k)) + 0.5) * (h - l) / k for l, h, k in zip(lo, hi, dims)]
     xy = np.stack(np.meshgrid(x, y), axis=-1).reshape(-1, 2)
     top = _surface(a, base.mesh.faces, xy, 1)
     bottom = _surface(b, child.mesh.faces, xy, -1)
@@ -55,47 +59,280 @@ def _mesh_gap(base, child, rotation, offset, site, tolerance):
     return float(gaps[finite].min())
 
 
-@torch.no_grad()
-def mating_gap(vocab, first, second, tolerance):
-    """Return signed gap for a compatible paired mesh, or defer to the OBB test."""
+def _press_fit_band(depths, start, end, exterior, interior, inner, center, axis, dirs, tolerance, report):
+    """Certify a slotted shell and return a mask for only the loaded ribs."""
+    gaps = interior - exterior
+    valid = np.isfinite(gaps)
+    loaded = gaps < -tolerance
+    rows = loaded.any(axis=1)
+    counts = valid.sum(axis=1)
+    # Weight the two ends of a split sleeve by physical length, not by the
+    # number of extra samples at mesh transitions. A slot can end mid-sleeve.
+    weights = np.diff(np.r_[start, (depths[1:] + depths[:-1]) / 2, end])
+    outer_hits = np.isfinite(exterior)
+    coverage = np.average(outer_hits[rows].mean(axis=1), weights=weights[rows])
+    fraction = (loaded[rows].sum(axis=1) / counts[rows]).max()
+    median = np.nanmedian(gaps[counts > 0], axis=1).min()
+    # A solid rod's first outward hit is the exterior itself. Require two
+    # distinct surfaces on every loaded ray and around most of each section.
+    wall = (inner > tolerance) & (inner < exterior - tolerance)
+    hollow = (wall[rows].sum(axis=1) / outer_hits[rows].sum(axis=1)).min()
+    report.update(
+        press_fit_coverage=float(coverage),
+        press_fit_max_fraction=float(fraction),
+        press_fit_min_median_mm=float(median),
+        press_fit_min_hollow_fraction=float(hollow),
+    )
+    if hollow < 0.9 or not wall[loaded].all():
+        report["press_fit_gate"] = "no_hollow_wall"
+        return None
+    if coverage >= 0.95 or not (~outer_hits[rows] & ~np.isfinite(inner[rows])).any():
+        report["press_fit_gate"] = "no_relief_slot"
+        return None
+    if fraction > 0.25 or median < -tolerance:
+        report["press_fit_gate"] = "broad_interference"
+        return None
+
+    def rib_contacts(points, pitch):
+        rel = points - center
+        z = rel @ axis
+        plane = rel - z[:, None] * axis
+        r = np.linalg.norm(plane, axis=1)
+        # Neighbouring angular samples bracket the voxel centre. Bound the
+        # mask in all three coordinates, including the rib's taper and ends.
+        theta = np.arctan2(plane @ np.cross(axis, dirs[0]), plane @ dirs[0])
+        direction = np.sign(np.cross(dirs[0], dirs[1]) @ axis)
+        k = np.floor(direction * theta * len(dirs) / (2 * np.pi)).astype(int)
+        half_diag = np.sqrt(3) * pitch / 2
+        mask = np.zeros(len(r), dtype=bool)
+        lower = np.searchsorted(depths, z - half_diag - 0.025)
+        upper = np.searchsorted(depths, z + half_diag + 0.025, side="right")
+        for step in range(int((upper - lower).max())):
+            h = np.minimum(lower + step, len(depths) - 1)
+            for col in (k % len(dirs), (k + 1) % len(dirs)):
+                mask |= (
+                    (np.abs(z - depths[h]) <= half_diag + 0.025)
+                    & rows[h]
+                    & wall[h, col]
+                    & (gaps[h, col] < -1e-4)
+                    & (r >= interior[h, col] - half_diag)
+                    & (r <= exterior[h, col] + half_diag)
+                )
+        return mask
+
+    return rib_contacts
+
+
+def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
+    """Sample actual sections in the shaft frame. Check the entire solid separately."""
+    from .sections import ANGLE
+
+    center = np.asarray(site["point"], float)
+    axis = np.asarray(site["normal"], float)
+    axis = axis / np.linalg.norm(axis)
+    tangent = np.eye(3)[np.argmin(np.abs(axis))]
+    tangent -= axis * (axis @ tangent)
+    tangent /= np.linalg.norm(tangent)
+    dirs = np.cos(ANGLE[:, None]) * tangent + np.sin(ANGLE[:, None]) * np.cross(axis, tangent)
+    va = shaft.mesh.vertices - shaft.centroid_mm - center
+    vb = (bore.mesh.vertices - bore.centroid_mm) @ rotation.T + offset - center
+    if (va.mean(0) @ axis) < 0:
+        axis = -axis
+    za, zb = va @ axis, vb @ axis
+    start, end = max(za.min(), zb.min()), min(za.max(), zb.max())
+    if end <= start or end - start > 256:
+        return None
+    # Include midpoints of short features, without sampling exactly on cap triangles.
+    levels = np.unique(np.round(np.concatenate((za, zb, [start, end])), 4))
+    levels = levels[(levels >= start - 0.0001) & (levels <= end + 0.0001)]
+    extra = (levels[:-1] + levels[1:]) * 0.5
+    depths = np.unique(np.r_[np.arange(start + 0.025, end, 0.05), extra])
+    if len(depths) > 8192:
+        return None
+
+    def radii(vertices, faces, inward):
+        ray = RayMeshIntersector(trimesh.Trimesh(vertices, faces, process=False))
+        out = np.full((len(depths), len(dirs)), np.nan)
+        for i in range(0, len(depths), 128):
+            origins = np.repeat(depths[i : i + 128, None] * axis, len(dirs), axis=0)
+            directions = np.tile(dirs, (len(origins) // len(dirs), 1))
+            starts = origins + 5.0 * directions if inward else origins
+            _, hit, xyz = ray.intersects_id(
+                starts, -directions if inward else directions, multiple_hits=False, return_locations=True
+            )
+            if len(hit):
+                radius = np.sum((xyz - origins[hit]) * directions[hit], axis=1)
+                out[i : i + 128].flat[hit] = np.where(radius > 0, radius, np.nan)
+        return out
+
+    exterior = radii(va, shaft.mesh.faces, True)
+    interior = radii(vb, bore.mesh.faces, False)
+    gaps = interior - exterior
+    if not np.isfinite(gaps).any():
+        return None
+    radial = float(np.nanmin(gaps))
+    report["axial_radial_gap_mm"] = radial
+    # Near a counterbore shoulder report the axial separation between facing
+    # radial steps. A missing step is not evidence of end-face clearance.
+    step_a = np.diff(exterior, axis=0)
+    step_b = np.diff(interior, axis=0)
+    shoulders = (np.abs(step_a) > tolerance) & (np.abs(step_b) > tolerance) & (step_a * step_b > 0)
+    if shoulders.any():
+        idx = np.nonzero(shoulders.any(axis=1))[0]
+        report["axial_shoulder_bracket_mm"] = float(np.min(np.diff(depths)[idx]))
+        # Locate both sharp shoulders on the actual triangle planes, not
+        # the sampled depths. Only report uniquely resolved transitions.
+        offsets = []
+        for j in idx:
+            lower, upper = depths[j : j + 2]
+            planes = [np.unique(np.round(z[(z >= lower) & (z <= upper)], 4)) for z in (za, zb)]
+            if len(planes[0]) == len(planes[1]) == 1:
+                direction = np.sign(step_a[j, shoulders[j]][0])
+                offsets.append(float(direction * (planes[0][0] - planes[1][0])))
+        if offsets:
+            report["axial_end_gap_mm"] = min(offsets)
+    end_gap = report.get("axial_end_gap_mm")
+    if radial < -tolerance:
+        report["press_fit_gate"] = "outside_radial_range"
+        if site.get("kind") == "pin" and -0.12 <= radial < -0.05:
+            if end_gap is not None and end_gap < -tolerance:
+                report["press_fit_gate"] = "end_pressure"
+            else:
+                band = _press_fit_band(
+                    depths,
+                    start,
+                    end,
+                    exterior,
+                    interior,
+                    radii(va, shaft.mesh.faces, False),
+                    center,
+                    axis,
+                    dirs,
+                    tolerance,
+                    report,
+                )
+                if band is not None:
+                    outside = solid_gap(shaft, bore, rotation, offset, tolerance, rib_contacts=band)
+                    report["axial_outside_gap_mm"] = outside
+                    if outside is not None and outside >= -tolerance:
+                        report.update(regime="compliant_press_fit", press_fit_gate="passed")
+                        return 0.0
+                    report["press_fit_gate"] = (
+                        "outside_unresolved" if outside is None else "outside_penetration"
+                    )
+    # The full test also covers material outside the radial probes, including flanges.
+    whole = solid_gap(shaft, bore, rotation, offset, tolerance)
+    report["axial_whole_gap_mm"] = whole
+    if whole is None:
+        return radial if radial < -tolerance else None
+    end_gap = report.get("axial_end_gap_mm")
+    return min(radial, whole, end_gap if end_gap is not None else np.inf)
+
+
+def _evaluate(vocab, first, second, tolerance, info):
+    from .sections import shaft_compatible
+
+    if vocab is None or vocab.connector is None:
+        return None
+    studs, shafts = [], []
     for origin, moving in ((first, second), (second, first)):
         if not (0 <= origin.vocab_index < len(vocab) and 0 <= moving.vocab_index < len(vocab)):
             return None
-        base = vocab.get_by_index(origin.vocab_index)
-        child = vocab.get_by_index(moving.vocab_index)
-        if (base.part_id != origin.part_id or child.part_id != moving.part_id
-                or base.mesh is None or child.mesh is None or base.is_folded or child.is_folded):
+        base, child = (vocab.get_by_index(x.vocab_index) for x in (origin, moving))
+        if (
+            base.part_id != origin.part_id
+            or child.part_id != moving.part_id
+            or base.mesh is None
+            or child.mesh is None
+            or base.is_folded
+            or child.is_folded
+        ):
             return None
         a = quat_to_rotmat_np(origin.quat_xyzw).astype(float)
         rotation = a.T @ quat_to_rotmat_np(moving.quat_xyzw)
         offset = a.T @ (moving.pos_mm - origin.pos_mm)
-        sockets = [r for r in child.ports if r["role"] == 2]
-        for site in base.ports:
-            if site["role"] != 1:
+        for male, female, candidates in [((1,), 2, studs), ((4, 5), 3, shafts)]:
+            targets = [p for p in child.ports if p["role"] == female]
+            if not targets:
                 continue
-            for socket in sockets:
-                delta = site["point"] - rotation @ socket["point"] - offset
-                if (np.linalg.norm(delta) > .1 or
-                        site["normal"] @ rotation @ socket["normal"] > -.999):
+            positions = np.stack([p["point"] for p in targets]) @ rotation.T + offset
+            for port in base.ports:
+                if port["role"] not in male:
                     continue
-                widths = torch.tensor([site["width"], socket["width"]], dtype=torch.float32)
-                if not torch.isfinite(widths).all() or vocab.connector.metric(*widths).item() < 0:
-                    continue
-                score = vocab.connector.model.affinity(site["feature"], socket["feature"])
-                if score.item() > 0:
-                    return _mesh_gap(base, child, rotation, offset, site, tolerance)
-    return None
+                distances = np.linalg.norm(positions - port["point"], axis=1)
+                indices = np.flatnonzero(distances <= (0.35 if female == 2 else 0.5))
+                if not len(indices):
+                    indices = [np.argmin(distances)]
+                for i in indices:
+                    target = targets[i]
+                    dot = float(port["normal"] @ rotation @ target["normal"])
+                    candidates.append(
+                        (float(distances[i]), dot, base, child, rotation, offset, port, target)
+                    )
+    studs.sort(key=lambda c: c[0])
+    shafts.sort(key=lambda c: c[0])
+    if shafts:
+        dist, dot, *_, site, hole = shafts[0]
+        info.update(
+            closest_axial_dist_mm=dist,
+            closest_axial_angle_deg=float(np.degrees(np.arccos(min(abs(dot), 1.0)))),
+            closest_axial_roles=[int(site["role"]), int(hole["role"])],
+        )
+    if studs:
+        dist, dot, *_, site, socket = studs[0]
+        widths = torch.tensor([site["width"], socket["width"]], dtype=torch.float32)
+        info.update(
+            closest_stud_socket_dist_mm=dist,
+            closest_stud_socket_angle_deg=float(np.degrees(np.arccos(np.clip(-dot, -1.0, 1.0)))),
+            closest_stud_socket_width_metric=(
+                float(vocab.connector.metric(*widths).item()) if torch.isfinite(widths).all() else None
+            ),
+            closest_stud_socket_affinity=float(
+                vocab.connector.model.affinity(site["feature"], socket["feature"]).item()
+            ),
+        )
+    if not all(hasattr(x.mesh, "vertices") and hasattr(x.mesh, "faces") for x in (base, child)):
+        return None
+    info["has_axial_fine_check"] = True
+    info["stud_gate"] = "distance" if studs else "missing"
+    info["axial_gate"] = "distance" if shafts else "missing"
+    for dist, dot, shaft, bore, rot, off, site, hole in shafts:
+        if dist > 0.5:
+            break
+        if abs(dot) < 0.996:
+            info["axial_gate"] = "axis_angle"
+            continue
+        if not site.get("kind") or not hole.get("kind") or not shaft_compatible(site, hole):
+            info["axial_gate"] = "incompatible_profile"
+            continue
+        info.update(axial_gate="matched", mating_gap_triggered=True, method="axial")
+        return _axial_mesh_gap(shaft, bore, rot, off, site, tolerance, info)
+    if info["axial_gate"] == "incompatible_profile":
+        info["method"] = "incompatible_profile"
+        return None
+    for dist, dot, stud, receiver, rot, off, site, socket in studs:
+        if dist > 0.35:
+            break
+        if dot > -0.996:
+            info["stud_gate"] = "normal_angle"
+            continue
+        info["stud_gate"] = "matched"
+        gap = _mesh_gap(stud, receiver, rot, off, site, tolerance)
+        if gap is not None:
+            info.update(mating_gap_triggered=True, method="stud", selected_dist_mm=dist)
+            return gap
+    info.update(mating_gap_triggered=True, method="solid")
+    return solid_gap(base, child, rotation, offset, tolerance)
 
 
 @torch.no_grad()
-def inspect_mating_gap(vocab, first, second, tolerance) -> dict:
-    """Read-only forensic breakdown explaining whether/why `mating_gap` triggered for `(first, second)`."""
+def inspect_mating_gap(vocab, first, second, tolerance):
+    """Run the same geometric decision as mating_gap, preserving its diagnostic evidence."""
     info = {
         "has_stud_socket_fine_check": True,
         "has_axial_fine_check": False,
         "mating_gap_triggered": False,
-        "mesh_clearance_mm": None,
-        "skip_reason": "unknown",
+        "method": "missing_mesh_or_connector",
         "closest_stud_socket_dist_mm": None,
         "closest_stud_socket_angle_deg": None,
         "closest_stud_socket_width_metric": None,
@@ -103,106 +340,25 @@ def inspect_mating_gap(vocab, first, second, tolerance) -> dict:
         "closest_axial_dist_mm": None,
         "closest_axial_angle_deg": None,
         "closest_axial_roles": None,
+        "axial_end_gap_mm": None,
+        "axial_radial_gap_mm": None,
+        "axial_whole_gap_mm": None,
+        "axial_shoulder_bracket_mm": None,
     }
-    if vocab is None or vocab.connector is None:
-        info["skip_reason"] = "missing_mesh_or_connector"
-        return info
-
-    best_ss = None  # (dist, angle_deg, width_metric, affinity, site, base, child, R, t)
-    best_ax = None  # (dist, angle_deg, [r_a, r_b])
-    any_missing_mesh = False
-
-    for origin, moving in ((first, second), (second, first)):
-        if not (0 <= origin.vocab_index < len(vocab) and 0 <= moving.vocab_index < len(vocab)):
-            any_missing_mesh = True
-            continue
-        base = vocab.get_by_index(origin.vocab_index)
-        child = vocab.get_by_index(moving.vocab_index)
-        if (base.part_id != origin.part_id or child.part_id != moving.part_id
-                or base.mesh is None or child.mesh is None or base.is_folded or child.is_folded):
-            any_missing_mesh = True
-            continue
-        a = quat_to_rotmat_np(origin.quat_xyzw).astype(float)
-        rotation = a.T @ quat_to_rotmat_np(moving.quat_xyzw)
-        offset = a.T @ (moving.pos_mm - origin.pos_mm)
-
-        # 1) Track closest stud (1) <-> socket (2) pair and test exact mating_gap gates
-        sockets = [r for r in child.ports if r["role"] == 2]
-        for site in base.ports:
-            if site["role"] != 1:
-                continue
-            for socket in sockets:
-                delta = site["point"] - rotation @ socket["point"] - offset
-                dist = float(np.linalg.norm(delta))
-                ndot = float(np.clip(site["normal"] @ rotation @ socket["normal"], -1.0, 1.0))
-                ang_deg = float(np.degrees(np.arccos(np.clip(-ndot, -1.0, 1.0))))
-                widths = torch.tensor([site["width"], socket["width"]], dtype=torch.float32)
-                w_metric = (
-                    float(vocab.connector.metric(*widths).item())
-                    if torch.isfinite(widths).all()
-                    else float("-inf")
-                )
-                aff = float(vocab.connector.model.affinity(site["feature"], socket["feature"]).item())
-                if best_ss is None or dist < best_ss[0]:
-                    best_ss = (dist, ang_deg, w_metric, aff, site, base, child, rotation, offset)
-                if dist <= 0.1 and ndot <= -0.999 and w_metric >= 0.0 and aff > 0.0:
-                    info["mating_gap_triggered"] = True
-                    clearance = _mesh_gap(base, child, rotation, offset, site, tolerance)
-                    info["mesh_clearance_mm"] = clearance
-                    info["closest_stud_socket_dist_mm"] = round(dist, 4)
-                    info["closest_stud_socket_angle_deg"] = round(ang_deg, 3)
-                    info["closest_stud_socket_width_metric"] = round(w_metric, 4)
-                    info["closest_stud_socket_affinity"] = round(aff, 4)
-                    if clearance is None:
-                        info["skip_reason"] = "mesh_gap_returned_none"
-                    elif clearance < -float(tolerance):
-                        info["skip_reason"] = "mesh_gap_negative_penetration"
-                    else:
-                        info["skip_reason"] = "mesh_gap_passed"
-                    return info
-
-        # 2) Track closest axial pin/axle (4/5) <-> hole (3) pair
-        holes = [r for r in child.ports if r["role"] == 3]
-        for site in base.ports:
-            if site["role"] not in (4, 5):
-                continue
-            for hole in holes:
-                delta = site["point"] - rotation @ hole["point"] - offset
-                dist = float(np.linalg.norm(delta))
-                ndot = float(np.clip(abs(float(site["normal"] @ rotation @ hole["normal"])), 0.0, 1.0))
-                ang_deg = float(np.degrees(np.arccos(ndot)))
-                if best_ax is None or dist < best_ax[0]:
-                    best_ax = (dist, ang_deg, [int(site["role"]), int(hole["role"])])
-
-    if best_ax is not None:
-        info["closest_axial_dist_mm"] = round(best_ax[0], 4)
-        info["closest_axial_angle_deg"] = round(best_ax[1], 3)
-        info["closest_axial_roles"] = best_ax[2]
-
-    if best_ss is not None:
-        dist, ang_deg, w_metric, aff, *_ = best_ss
-        info["closest_stud_socket_dist_mm"] = round(dist, 4)
-        info["closest_stud_socket_angle_deg"] = round(ang_deg, 3)
-        info["closest_stud_socket_width_metric"] = round(w_metric, 4) if np.isfinite(w_metric) else None
-        info["closest_stud_socket_affinity"] = round(aff, 4)
-        if dist > 0.1:
-            info["skip_reason"] = (
-                "no_stud_socket_pair_axial_only"
-                if best_ax is not None and best_ax[0] <= 2.5 and dist > 2.5
-                else "dist_gt_0p1mm"
-            )
-        elif np.cos(np.radians(ang_deg)) < 0.999:
-            info["skip_reason"] = "normal_dot_gt_neg0p999"
-        elif not np.isfinite(w_metric) or w_metric < 0.0:
-            info["skip_reason"] = "width_metric_neg"
-        elif aff <= 0.0:
-            info["skip_reason"] = "affinity_non_positive"
-        else:
-            info["skip_reason"] = "mesh_gap_returned_none"
-    elif best_ax is not None and best_ax[0] <= 2.5:
-        info["skip_reason"] = "no_stud_socket_pair_axial_only"
-    elif any_missing_mesh:
-        info["skip_reason"] = "missing_mesh_or_connector"
-    else:
-        info["skip_reason"] = "no_stud_socket_pair"
+    gap = _evaluate(vocab, first, second, tolerance, info)
+    if gap is not None and not np.isfinite(gap):
+        gap = None
+    info["mesh_clearance_mm"] = gap
+    info.setdefault("regime", "rigid" if gap is not None and gap >= -tolerance else "illegal_penetration")
+    reason = info["method"]
+    if gap is not None:
+        reason += "_penetration" if gap < -tolerance else "_passed"
+    elif info["mating_gap_triggered"]:
+        reason += "_unresolved"
+    info["skip_reason"] = reason
     return info
+
+
+def mating_gap(vocab, first, second, tolerance):
+    """Return a signed clearance or None to retain the conservative OBB decision."""
+    return inspect_mating_gap(vocab, first, second, tolerance)["mesh_clearance_mm"]

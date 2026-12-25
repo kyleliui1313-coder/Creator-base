@@ -233,6 +233,8 @@ def test_stage1_prep_frozen_mesh2token_training_and_rollout(tmp_path: Path) -> N
     assert meta["num_parts_in_bank"] == 3
     assert meta["max_ports_per_part"] > 16  # 3001.dat unbounded LDraw ports exceed 16!
     assert meta["step_counts"]["train"] >= 3
+    for split, n in meta["step_counts"].items():
+        assert meta["normal_alignment_audit"][split]["count"] == n
 
     # 3) Variable-length padded batching + Stage 1 training with frozen Mesh2Token
     train_ds = Stage1SequenceDataset(s1_dir, split="train", max_local_parts=8, hard_neg_prob=0.5)
@@ -906,8 +908,8 @@ def test_l0_collision_forensics_reports_collider_and_skip_reason(tmp_path: Path)
     assert col["has_axial_fine_check"] is False
 
 
-def test_inspect_mating_gap_forensics_with_connector() -> None:
-    """inspect_mating_gap distinguishes axial-only skip vs stud-socket dist_gt_0p1mm gate failure."""
+def test_inspect_mating_gap_forensics_with_connector(monkeypatch) -> None:
+    """Invalid profiles stay blocked. A failed nearest stud must not hide another candidate."""
     import pytest
 
     pytest.importorskip("trimesh.ray.ray_pyembree")
@@ -925,58 +927,127 @@ def test_inspect_mating_gap_forensics_with_connector() -> None:
         def metric(self, a, b):
             return torch.tensor(1.0)
 
-    class _FakeMesh:
-        pass
+    from creator_base.geometry.mesh_io import make_box_mesh
 
     model = Creator2Model(Creator2Config()).eval()
-    v_mock = DynamicPartVocab(encoder=model.mesh2token, device="cpu", connector=_FakeConnector())
+    v_mock = DynamicPartVocab(
+        encoder=model.mesh2token, device="cpu", connector=_FakeConnector()
+    )
     e_zeros = torch.zeros(model.cfg.mesh2token.d_vocab)
     a0 = torch.zeros(1, 3)
     f0 = torch.zeros(1, model.cfg.mesh2token.anchor_feat_dim)
     l0 = torch.zeros(1, 6)
     v_mock._entries.append(
         VocabPartEntry(
-            part_id="pin.dat", vocab_index=0, e_part=e_zeros,
-            anchor_pos_mm=a0, anchor_normal=a0, anchor_type_logits=l0, anchor_feat=f0,
-            bbox_size_mm=np.ones(3, dtype=np.float32), mesh=_FakeMesh(),
-            ports=[dict(role=4, point=np.zeros(3), normal=np.array([1., 0., 0.]), width=4.8, feature=torch.ones(4))],
+            part_id="pin.dat",
+            vocab_index=0,
+            e_part=e_zeros,
+            anchor_pos_mm=a0,
+            anchor_normal=a0,
+            anchor_type_logits=l0,
+            anchor_feat=f0,
+            bbox_size_mm=np.ones(3, dtype=np.float32),
+            mesh=make_box_mesh((1, 1, 1)),
+            ports=[
+                dict(
+                    role=4,
+                    point=np.zeros(3),
+                    normal=np.array([1.0, 0.0, 0.0]),
+                    width=4.8,
+                    feature=torch.ones(4),
+                )
+            ],
         )
     )
     v_mock._entries.append(
         VocabPartEntry(
-            part_id="beam.dat", vocab_index=1, e_part=e_zeros,
-            anchor_pos_mm=a0, anchor_normal=a0, anchor_type_logits=l0, anchor_feat=f0,
-            bbox_size_mm=np.ones(3, dtype=np.float32), mesh=_FakeMesh(),
-            ports=[dict(role=3, point=np.zeros(3), normal=np.array([-1., 0., 0.]), width=4.8, feature=torch.ones(4))],
+            part_id="beam.dat",
+            vocab_index=1,
+            e_part=e_zeros,
+            anchor_pos_mm=a0,
+            anchor_normal=a0,
+            anchor_type_logits=l0,
+            anchor_feat=f0,
+            bbox_size_mm=np.ones(3, dtype=np.float32),
+            mesh=make_box_mesh((1, 1, 1)),
+            ports=[
+                dict(
+                    role=3,
+                    point=np.zeros(3),
+                    normal=np.array([-1.0, 0.0, 0.0]),
+                    width=4.8,
+                    feature=torch.ones(4),
+                )
+            ],
         )
     )
     st_a = AssemblyPartState(
-        instance_id=0, part_id="pin.dat", vocab_index=0,
-        pos_mm=np.zeros(3, dtype=np.float32), quat_xyzw=np.array([0., 0., 0., 1.], dtype=np.float32),
+        instance_id=0,
+        part_id="pin.dat",
+        vocab_index=0,
+        pos_mm=np.zeros(3, dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
         bbox_size_mm=np.ones(3, dtype=np.float32),
     )
     st_b = AssemblyPartState(
-        instance_id=1, part_id="beam.dat", vocab_index=1,
-        pos_mm=np.zeros(3, dtype=np.float32), quat_xyzw=np.array([0., 0., 0., 1.], dtype=np.float32),
+        instance_id=1,
+        part_id="beam.dat",
+        vocab_index=1,
+        pos_mm=np.zeros(3, dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
         bbox_size_mm=np.ones(3, dtype=np.float32),
     )
     fg_ax = inspect_mating_gap(v_mock, st_a, st_b, 0.05)
-    assert fg_ax["skip_reason"] == "no_stud_socket_pair_axial_only"
-    assert fg_ax["has_axial_fine_check"] is False
+    assert fg_ax["skip_reason"] == "incompatible_profile"
+    assert fg_ax["has_axial_fine_check"] is True
     assert fg_ax["closest_axial_dist_mm"] == 0.0
     assert fg_ax["closest_axial_angle_deg"] == 0.0
 
-    # Stud-socket pair offset by 0.25 mm (> 0.1 mm gate) reports dist_gt_0p1mm
+    # The old 0.1 mm gate would never have examined either pair.
     v_mock._entries[0].ports = [
-        dict(role=1, point=np.zeros(3), normal=np.array([0., 1., 0.]), width=4.8, feature=torch.ones(4))
+        dict(
+            role=1,
+            point=np.zeros(3),
+            normal=np.array([0.0, 1.0, 0.0]),
+            width=4.8,
+            feature=torch.ones(4),
+        )
     ]
     v_mock._entries[1].ports = [
-        dict(role=2, point=np.array([0.25, 0., 0.]), normal=np.array([0., -1., 0.]), width=4.8, feature=torch.ones(4))
+        dict(
+            role=2,
+            point=np.array([0.25, 0.0, 0.0]),
+            normal=np.array([0.0, -1.0, 0.0]),
+            width=4.8,
+            feature=torch.ones(4),
+        )
     ]
+    attempts = []
+
+    def fake_gap(base, child, rotation, offset, site, tolerance):
+        attempts.append(site["point"][0])
+        return None if len(attempts) == 1 else -0.1
+
+    monkeypatch.setattr("creator_base.connectors.contact._mesh_gap", fake_gap)
+    ports = v_mock._entries[0].ports
+    ports.insert(0, dict(ports[0], point=np.array([-0.06, 0.0, 0.0])))
     fg_ss = inspect_mating_gap(v_mock, st_a, st_b, 0.05)
-    assert fg_ss["skip_reason"] == "dist_gt_0p1mm"
+    assert attempts == [0.0, -0.06]
+    assert fg_ss["skip_reason"] == "stud_penetration"
+    assert fg_ss["selected_dist_mm"] == pytest.approx(0.31)
     assert fg_ss["closest_stud_socket_dist_mm"] == 0.25
     assert fg_ss["closest_stud_socket_angle_deg"] == 0.0
 
 
+def test_normal_alignment_audit_handles_empty_and_parallel_axes():
+    import pytest
 
+    from creator_base.train.stage1 import _normal_alignment_audit
+
+    assert _normal_alignment_audit([])["max_deg"] is None
+    rows = [{"world_normal_dot": dot} for dot in (-1.0000001, -0.99, 0, 1)]
+    result = _normal_alignment_audit(rows)
+    assert result["count"] == 4 and result["max_deg"] == 180
+    assert result["over_5_deg"] == 3 and result["over_90_deg"] == 1
+    with pytest.raises(ValueError):
+        _normal_alignment_audit([{"world_normal_dot": np.nan}])
