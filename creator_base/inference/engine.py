@@ -360,15 +360,17 @@ class Creator2AssemblyEngine:
         max_center_dist_mm: float = 0.35,
         min_axis_cos: float = 0.985,
     ) -> bool:
-        """Verify that a physically valid placement actually forms a compatible mechanical port connection.
+        """Verify that a physically valid placement forms a spatially aligned compatible mechanical connection.
 
-        Returns True if:
-          1. Pilot ports are unavailable on child or all supporting parts (cannot falsify), OR
-          2. The model's chosen `(parent_port, child_port)` is Pilot-compatible AND `parent_part_ref`
-             physically supports `cand_part`, OR
-          3. At the final 3D pose, at least one geometrically aligned compatible port pair exists
-             between `cand_part` and one of its physical supporting parts in `support_indices`.
+        Returns False for any non-seed placement with no physical supporting parts (`support_indices` empty,
+        e.g. dropped 200 mm away on the ground plane). When Pilot ports are present on the child and at least
+        one physical supporting part, requires at least one Pilot-compatible port pair whose world centers
+        align within `max_center_dist_mm` and whose normals satisfy opposing (`stud<->receiver`) or coaxial
+        (`bore<->pin/axle`) alignment (`min_axis_cos`) — with no unaligned shortcut bypass.
         """
+        if len(parts) > 0 and len(support_indices) == 0:
+            return False
+
         c_pos_t, c_nrm_t, _, _ = child_entry.active_anchors()
         n_c = int(c_pos_t.shape[0])
         if len(child_entry.ports) != n_c or n_c == 0:
@@ -385,18 +387,7 @@ class Creator2AssemblyEngine:
         if not sup_entries:
             return True
 
-        # Fast path: selected parent physically supports child AND selected port pair is compatible
-        if parent_part_ref is not None and parent_port_idx is not None and child_port_idx is not None:
-            for sp, se in sup_entries:
-                if sp.instance_id == parent_part_ref.instance_id:
-                    if 0 <= int(parent_port_idx) < len(se.ports) and 0 <= int(child_port_idx) < n_c:
-                        if self._pilot_ports_compatible(
-                            se.ports[int(parent_port_idx)], child_entry.ports[int(child_port_idx)]
-                        ):
-                            return True
-                    break
-
-        # Secondary geometry check: any aligned compatible port pair on any real supporting part
+        # Unified geometric alignment + Pilot compatibility verification across all supporting parts
         R_c = quat_to_rotmat_np(cand_part.quat_xyzw).astype(np.float64)
         p_c = np.asarray(cand_part.pos_mm, dtype=np.float64)
         c_pos_w = (c_pos_t.detach().cpu().numpy().astype(np.float64) @ R_c.T) + p_c[None, :]
@@ -1172,9 +1163,15 @@ class Creator2AssemblyEngine:
                 )
                 check = self.verifier.check_placement(cand_part, parts)
                 if check.valid:
-                    return _commit_valid(
-                        child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
-                        check, f_rank=0, v_rank=v_rank, p_rank=None,
+                    if (not require_compatible_contact) or self._verify_compatible_contact(
+                        cand_part, child_entry, parts, check.support_indices
+                    ):
+                        return _commit_valid(
+                            child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
+                            check, f_rank=0, v_rank=v_rank, p_rank=None,
+                        )
+                    diag["reject_incompatible_contact"] = (
+                        int(diag["reject_incompatible_contact"]) + 1
                     )
 
         # Pass 1: 100% pure-model tiered decoding (Tier 0 base -> Tier 1 Pair expand -> Tier 2 Focus/Vocab expand)
@@ -1395,10 +1392,16 @@ class Creator2AssemblyEngine:
                         )
                         check = self.verifier.check_placement(cand_part, parts)
                         if check.valid:
-                            return _commit_valid(
-                                child_entry, c_idx_f, c_hex_f, src_name,
-                                pos_try, quat_try, app_try, check,
-                                f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                            if (not require_compatible_contact) or self._verify_compatible_contact(
+                                cand_part, child_entry, parts, check.support_indices
+                            ):
+                                return _commit_valid(
+                                    child_entry, c_idx_f, c_hex_f, src_name,
+                                    pos_try, quat_try, app_try, check,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                                )
+                            diag["reject_incompatible_contact"] = (
+                                int(diag["reject_incompatible_contact"]) + 1
                             )
 
         return None, critic

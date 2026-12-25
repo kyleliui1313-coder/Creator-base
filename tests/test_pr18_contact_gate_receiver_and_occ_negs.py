@@ -89,32 +89,74 @@ def test_strict_compatible_contact_gate_rejects_invalid_port_locks() -> None:
     )
 
     # 1) Incompatible roles: cross_bore (3) -> pin (4) (exact case from 6069 step 20!)
+    #    Must be rejected BOTH in strict pure-model mode AND when allow_fallback=True (P1)!
     e0.ports = [
         {"role": 3, "kind": "cross_bore", "section_width": 4.8},
         {"role": 4, "kind": "pin", "width": 4.8},
     ]
-    parts_bad = [seed]
-    ir_bad, _ = engine.step_build(
-        parts=parts_bad,
-        step_id=1,
-        top_k_candidates=1,
-        top_f_focus=1,
-        top_p_pairs=4,
-        force_op="ADD",
-        allow_fallback=False,
-        prefer_model_pose=True,
-        incompatible_pair_penalty=0.0,
-        require_compatible_contact=True,
-        enable_compliance_settling=False,
-    )
-    assert ir_bad is None
-    assert engine.last_step_diagnostics["reject_incompatible_contact"] >= 1
+    for allow_fb in (False, True):
+        parts_bad = [seed]
+        ir_bad, _ = engine.step_build(
+            parts=parts_bad,
+            step_id=1,
+            top_k_candidates=1,
+            top_f_focus=1,
+            top_p_pairs=4,
+            force_op="ADD",
+            allow_fallback=allow_fb,
+            prefer_model_pose=True,
+            incompatible_pair_penalty=0.0,
+            require_compatible_contact=True,
+            enable_compliance_settling=False,
+        )
+        assert ir_bad is None, f"Incompatible cross_bore->pin bypassed gate with allow_fallback={allow_fb}"
+        assert engine.last_step_diagnostics["reject_incompatible_contact"] >= 1
 
     # 2) Same pose with genuinely compatible roles: stud (1) -> receiver (2) -> ACCEPTED!
     e0.ports = [
         {"role": 1, "kind": "stud", "width": 4.8},
         {"role": 2, "kind": "receiver", "width": 4.8},
     ]
+    # 2a) P0 loophole A: disconnected part placed 200 mm away on ground plane (support_indices=[]) -> REJECTED!
+    cand_far = engine._make_part_state(
+        entry=e0,
+        instance_id=1,
+        pos_mm=np.array([200.0, base_y, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        color_role=0,
+        color_hex="#e85d19",
+        step_placed=1,
+        grounded=True,
+        subassembly_id="root",
+    )
+    assert engine._verify_compatible_contact(cand_far, e0, [seed], []) is False
+
+    # 2b) P0 loophole B: compatible roles (stud->receiver) AND parent in support_indices,
+    #     but child shifted 2.0 mm laterally so selected ports are NOT aligned -> REJECTED!
+    cand_misaligned = engine._make_part_state(
+        entry=e0,
+        instance_id=1,
+        pos_mm=np.array([2.0, base_y + 9.6, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        color_role=0,
+        color_hex="#e85d19",
+        step_placed=1,
+        grounded=False,
+        subassembly_id="root",
+    )
+    assert (
+        engine._verify_compatible_contact(
+            cand_misaligned,
+            e0,
+            [seed],
+            [0],
+            parent_part_ref=seed,
+            parent_port_idx=0,
+            child_port_idx=1,
+        )
+        is False
+    )
+
     parts_ok = [seed]
     ir_ok, _ = engine.step_build(
         parts=parts_ok,
