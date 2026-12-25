@@ -423,7 +423,9 @@ def assembly_decision_loss(
     target_color_role: torch.Tensor | None = None,
     target_pair_flat_idx: torch.Tensor | None = None,
     target_cos_sin: torch.Tensor | None = None,
+    target_angle_mode: torch.Tensor | None = None,
     target_delta_mm: torch.Tensor | None = None,
+    target_zero_delta: torch.Tensor | None = None,
     target_valid: torch.Tensor | None = None,
     target_critic: torch.Tensor | None = None,
     target_mtp_ops: torch.Tensor | None = None,
@@ -527,30 +529,50 @@ def assembly_decision_loss(
                 total = total + loss_ang
                 terms["angle_cos"] = float(loss_ang.detach().item())
                 if c.angle_mode_logits is not None:
-                    card_cs = t_cs.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
-                    dots = torch.matmul(t_cs, card_cs.transpose(0, 1))  # [B, 4]
-                    best_dot, best_card = dots.max(dim=-1)
-                    # Within 2.0 deg of a 90-deg cardinal (cos(2 deg) = 0.99939) -> cardinal class 0..3; else 4=free
-                    t_mode = torch.where(best_dot >= 0.99939, best_card, torch.full_like(best_card, 4))
+                    if target_angle_mode is not None:
+                        t_mode = target_angle_mode.long()
+                    else:
+                        card_cs = t_cs.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+                        dots = torch.matmul(t_cs, card_cs.transpose(0, 1))  # [B, 4]
+                        best_dot, best_card = dots.max(dim=-1)
+                        # Within 2.0 deg of a 90-deg cardinal (cos(2 deg) = 0.99939) -> cardinal class 0..3; else 4=free
+                        t_mode = torch.where(best_dot >= 0.99939, best_card, torch.full_like(best_card, 4))
                     per_mode = F.cross_entropy(c.angle_mode_logits, t_mode, reduction="none")
                     loss_mode = _masked_mean(per_mode, pos_contact_mask)
                     total = total + 0.5 * loss_mode
                     terms["angle_mode_ce"] = float(loss_mode.detach().item())
             if target_delta_mm is not None:
                 pred_delta_cont = c.raw_delta_mm if c.raw_delta_mm is not None else c.delta_mm
-                per_delta = F.smooth_l1_loss(pred_delta_cont, target_delta_mm, reduction="none").mean(dim=-1)
-                loss_delta = _masked_mean(per_delta, pos_contact_mask)
-                total = total + 0.5 * loss_delta
+                if target_zero_delta is not None:
+                    z_known = target_zero_delta >= -0.5
+                    t_zero = torch.where(
+                        z_known,
+                        target_zero_delta.to(dtype=pred_delta_cont.dtype).clamp(0.0, 1.0),
+                        (torch.norm(target_delta_mm.float(), dim=-1) <= 0.005).to(
+                            dtype=pred_delta_cont.dtype
+                        ),
+                    )
+                    z_sup_mask = pos_contact_mask & z_known
+                else:
+                    t_zero = (torch.norm(target_delta_mm.float(), dim=-1) <= 0.005).to(
+                        dtype=pred_delta_cont.dtype
+                    )
+                    z_sup_mask = pos_contact_mask
+                # beta=0.05 prevents 20x quadratic gradient attenuation inside the sub-0.1 mm contact zone;
+                # emphasize samples where zero-delta fails physics (t_zero < 0.5).
+                per_delta = F.smooth_l1_loss(
+                    pred_delta_cont, target_delta_mm, beta=0.05, reduction="none"
+                ).mean(dim=-1)
+                delta_w = torch.where(t_zero < 0.5, 2.0, 1.0)
+                loss_delta = _masked_mean(per_delta * delta_w, pos_contact_mask)
+                total = total + 2.0 * loss_delta
                 terms["delta_l1"] = float(loss_delta.detach().item())
-                if c.zero_delta_logit is not None:
-                    t_zero = (torch.norm(target_delta_mm.float(), dim=-1) <= 0.05).to(
-                        dtype=c.zero_delta_logit.dtype
-                    )
+                if c.zero_delta_logit is not None and z_sup_mask.any():
                     per_z = F.binary_cross_entropy_with_logits(
-                        c.zero_delta_logit, t_zero, reduction="none"
+                        c.zero_delta_logit, t_zero.to(dtype=c.zero_delta_logit.dtype), reduction="none"
                     )
-                    loss_z = _masked_mean(per_z, pos_contact_mask)
-                    total = total + 0.3 * loss_z
+                    loss_z = _masked_mean(per_z, z_sup_mask)
+                    total = total + 0.5 * loss_z
                     terms["zero_delta_bce"] = float(loss_z.detach().item())
         if target_valid is not None:
             valid_sup_mask = needs_contact_mask & (target_valid >= -0.5)

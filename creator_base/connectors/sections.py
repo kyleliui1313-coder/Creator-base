@@ -146,6 +146,305 @@ def fit_oblique_bore(mesh, ray, port):
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _ortho_basis(normal, tangent):
+    """Return right-handed orthonormal `(u, v, n)` frame in float64."""
+    n = np.asarray(normal, dtype=np.float64)
+    n_norm = float(np.linalg.norm(n))
+    if n_norm < 1e-12:
+        return None
+    n = n / n_norm
+    u = np.asarray(tangent, dtype=np.float64)
+    u = u - n * float(u @ n)
+    u_norm = float(np.linalg.norm(u))
+    if u_norm < 1e-8:
+        u = np.eye(3, dtype=np.float64)[int(np.argmin(np.abs(n)))]
+        u = u - n * float(u @ n)
+        u_norm = float(np.linalg.norm(u))
+    u = u / u_norm
+    v = np.cross(n, u)
+    return u, v, n
+
+
+def _snap_plane_along_normal(ray, center, n, u, v, radii_list, *, max_shift: float = 0.15) -> float:
+    """Snap axial coordinate along `n` onto an unambiguous flat mating plane within `max_shift`."""
+    ring_angles = np.arange(24, dtype=np.float64) * (2.0 * np.pi / 24.0)
+    ca, sa = np.cos(ring_angles)[:, None], np.sin(ring_angles)[:, None]
+    unit_dirs = ca * u[None, :] + sa * v[None, :]
+    starts_all = [
+        center[None, :] + float(rad) * unit_dirs + 0.5 * n[None, :]
+        for rad in radii_list
+        if np.isfinite(rad) and float(rad) > 0.2
+    ]
+    if not starts_all:
+        return 0.0
+    starts = np.concatenate(starts_all, axis=0)
+    dirs = np.broadcast_to(-n[None, :], starts.shape).copy()
+    _, idx, xyz = ray.intersects_id(starts, dirs, multiple_hits=False, return_locations=True)
+    if len(idx) < 8:
+        return 0.0
+    z = (xyz - center[None, :]) @ n
+    near = z[np.abs(z) <= float(max_shift)]
+    if len(near) < 8:
+        return 0.0
+    z0 = float(np.median(near))
+    inliers = near[np.abs(near - z0) <= 0.005]
+    if len(inliers) < 8:
+        return 0.0
+    return float(np.median(inliers))
+
+
+def _fit_circle_shift(xy: np.ndarray, *, max_shift: float = 0.25, max_std: float = 0.035):
+    """Least-squares 2D circle center shift `(dx, dy)` and mean radius, or `(None, None)` if noisy."""
+    if len(xy) < 64:
+        return None, None
+    design = np.column_stack((2.0 * xy, np.ones(len(xy), dtype=np.float64)))
+    sol = np.linalg.lstsq(design, (xy**2).sum(axis=1), rcond=None)[0]
+    shift = sol[:2]
+    if not np.isfinite(shift).all() or float(np.linalg.norm(shift)) > float(max_shift):
+        return None, None
+    radii = np.linalg.norm(xy - shift[None, :], axis=1)
+    if float(np.std(radii)) >= float(max_std):
+        return None, None
+    return shift, float(np.mean(radii))
+
+
+def _refine_stud_point(ray, center, normal, tangent, width: float) -> np.ndarray:
+    """Refine a stud (`role=1`) port point onto the exact cylinder axis and base deck plane."""
+    frame = _ortho_basis(normal, tangent)
+    if frame is None:
+        return np.asarray(center, dtype=np.float32)
+    u, v, n = frame
+    c0 = np.asarray(center, dtype=np.float64)
+    r_nom = 0.5 * float(width) if np.isfinite(width) and 1.5 <= float(width) <= 6.5 else 2.4
+    r_start = min(max(r_nom + 1.0, 3.0), 4.0)
+
+    probe = c0 + 0.8 * n
+    dirs = np.cos(ANGLE)[:, None] * u[None, :] + np.sin(ANGLE)[:, None] * v[None, :]
+    starts = probe[None, :] + r_start * dirs
+    _, idx, xyz = ray.intersects_id(starts, -dirs, multiple_hits=False, return_locations=True)
+    c_lat = c0
+    r_fit_mean = r_nom
+    if len(idx) >= 72:
+        r_signed = np.sum((xyz - probe[None, :]) * dirs[idx], axis=1)
+        ok = (r_signed > 0.5) & (r_signed < r_start - 0.1)
+        if int(ok.sum()) >= 72:
+            r_ok = r_signed[ok]
+            ang_ok = ANGLE[idx[ok]]
+            med = float(np.median(r_ok))
+            inlier = np.abs(r_ok - med) <= 0.35
+            if int(inlier.sum()) >= 72:
+                xy = np.stack([np.cos(ang_ok[inlier]), np.sin(ang_ok[inlier])], axis=1) * r_ok[inlier, None]
+                shift, r_mean = _fit_circle_shift(xy, max_shift=0.25, max_std=0.035)
+                if shift is not None and r_mean is not None and 1.2 <= r_mean <= 3.4:
+                    c_lat = c0 + shift[0] * u + shift[1] * v
+                    r_fit_mean = r_mean
+
+    dz = _snap_plane_along_normal(ray, c_lat, n, u, v, [r_fit_mean + 0.45], max_shift=0.15)
+    return (c_lat + dz * n).astype(np.float32)
+
+
+def _extract_radial_minima(radii: np.ndarray, r_nom: float, *, tol: float = 0.35, min_sep_bins: int = 11):
+    """Extract circular local minima `(theta, r_min)` near `r_nom` with 3-point quadratic refinement."""
+    n = len(radii)
+    d_theta = 2.0 * np.pi / float(n)
+    raw: list[tuple[float, float]] = []
+    for i in range(n):
+        r0 = float(radii[(i - 1) % n])
+        r1 = float(radii[i])
+        r2 = float(radii[(i + 1) % n])
+        if not (np.isfinite(r0) and np.isfinite(r1) and np.isfinite(r2)):
+            continue
+        if abs(r1 - r_nom) > tol:
+            continue
+        if r1 <= r0 and r1 <= r2 and (r1 < r0 or r1 < r2):
+            denom = r0 - 2.0 * r1 + r2
+            if denom > 1e-9:
+                delta_bin = float(np.clip(0.5 * (r0 - r2) / denom, -0.5, 0.5))
+                r_min = r1 - 0.25 * (r0 - r2) * delta_bin
+            else:
+                delta_bin = 0.0
+                r_min = r1
+            theta = (float(ANGLE[i]) + delta_bin * d_theta) % (2.0 * np.pi)
+            raw.append((theta, float(r_min)))
+    if not raw:
+        return []
+    # Angular non-minimum suppression so one curved tube contributes a single contact tangent.
+    min_sep_rad = float(min_sep_bins) * d_theta
+    kept: list[tuple[float, float]] = []
+    for theta, r_min in sorted(raw, key=lambda x: x[1]):
+        too_close = False
+        for kt, _ in kept:
+            diff = abs(theta - kt)
+            diff = min(diff, 2.0 * np.pi - diff)
+            if diff < min_sep_rad:
+                too_close = True
+                break
+        if not too_close:
+            kept.append((theta, r_min))
+    return kept
+
+
+def _fit_receiver_inscribed_circle(
+    ray, c0: np.ndarray, n: np.ndarray, u: np.ndarray, v: np.ndarray, r_nom: float, radii: np.ndarray
+) -> np.ndarray | None:
+    """Solve inscribed circle tangent to >=3 one-sided walls/tubes (e.g. 2x2 / 2x4 brick underside)."""
+    minima = _extract_radial_minima(radii, r_nom, tol=0.35, min_sep_bins=11)
+    if len(minima) < 3:
+        return None
+    thetas = np.array([m[0] for m in minima], dtype=np.float64)
+    r_vec = np.array([m[1] for m in minima], dtype=np.float64)
+    A = np.stack([np.cos(thetas), np.sin(thetas), np.ones_like(thetas)], axis=1)
+    svals = np.linalg.svd(A, compute_uv=False)
+    if svals[-1] <= 1e-6 or float(svals[0] / svals[-1]) >= 12.0:
+        return None
+    sol = np.linalg.lstsq(A, r_vec, rcond=None)[0]
+    shift = sol[:2]
+    r_fit = float(sol[2])
+    if (
+        not np.isfinite(sol).all()
+        or float(np.linalg.norm(shift)) > 0.25
+        or abs(r_fit - r_nom) > 0.15
+    ):
+        return None
+    if len(minima) >= 4 and float(np.max(np.abs(A @ sol - r_vec))) >= 0.035:
+        return None
+
+    # 2nd-pass ray verification at the shifted center ensures no spurious 3-point fit.
+    c_cand = c0 + shift[0] * u + shift[1] * v
+    radii_new = section(ray, c_cand - 0.8 * n, n, u)
+    finite_new = radii_new[np.isfinite(radii_new)]
+    if len(finite_new) < 3 or float(np.min(finite_new)) < r_fit - 0.04:
+        return None
+    minima_new = _extract_radial_minima(radii_new, r_fit, tol=0.20, min_sep_bins=11)
+    if len(minima_new) < 3:
+        return None
+    matched_errs = []
+    for th in thetas:
+        best_err = None
+        for th_n, r_n in minima_new:
+            ang_d = abs(th - th_n)
+            ang_d = min(ang_d, 2.0 * np.pi - ang_d)
+            if ang_d < 0.20:
+                err = abs(r_n - r_fit)
+                if best_err is None or err < best_err:
+                    best_err = err
+        if best_err is None:
+            return None
+        matched_errs.append(best_err)
+    if max(matched_errs) > 0.025:
+        return None
+    return c_cand
+
+
+def _refine_receiver_point(ray, center, normal, tangent, width: float, radii: np.ndarray) -> np.ndarray:
+    """Refine a receiver (`role=2`) port point via opposing walls, 3-tangent circle, and bottom-rim snap."""
+    frame = _ortho_basis(normal, tangent)
+    if frame is None:
+        return np.asarray(center, dtype=np.float32)
+    u, v, n = frame
+    c0 = np.asarray(center, dtype=np.float64)
+    c_lat = c0
+    solved_rank = 0
+
+    if np.isfinite(width) and 2.0 <= float(width) <= 7.0:
+        half = len(ANGLE) // 2
+        ra, rb = radii[:half], radii[half:]
+        span = ra + rb
+        diff = ra - rb
+        valid = (
+            np.isfinite(ra)
+            & np.isfinite(rb)
+            & (np.abs(span - float(width)) <= 0.30)
+            & (np.abs(diff) <= 0.50)
+        )
+        if int(valid.sum()) >= 4:
+            ang = ANGLE[:half][valid]
+            D = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+            b = 0.5 * diff[valid]
+            # SVD projection centers both constrained axes (2D socket) or the single
+            # constrained axis only (1xN open-slot receiver) without drifting along open axes.
+            U, S, Vt = np.linalg.svd(D, full_matrices=False)
+            keep_s = S >= 0.5
+            if keep_s.any():
+                shift = (Vt[keep_s].T * (1.0 / S[keep_s])) @ (U[:, keep_s].T @ b)
+                resid = float(np.median(np.abs(D @ shift - b)))
+                if np.isfinite(shift).all() and float(np.linalg.norm(shift)) <= 0.25 and resid < 0.035:
+                    c_lat = c0 + shift[0] * u + shift[1] * v
+                    solved_rank = int(keep_s.sum())
+
+        # 2x2 / 2x4 brick & plate receivers sit between outer wall(s) and bottom tube(s)
+        # with no 180-deg opposing walls; solve the inscribed circle tangent to >=3 walls/tubes.
+        if solved_rank == 0:
+            c_circ = _fit_receiver_inscribed_circle(ray, c0, n, u, v, 0.5 * float(width), radii)
+            if c_circ is not None:
+                c_lat = c_circ
+
+    r_nom = 0.5 * float(width) if np.isfinite(width) and 2.0 <= float(width) <= 7.0 else 2.4
+    dz = _snap_plane_along_normal(ray, c_lat, n, u, v, [r_nom + 0.40, r_nom + 0.80], max_shift=0.15)
+    return (c_lat + dz * n).astype(np.float32)
+
+
+def _refine_bore_point(
+    ray, center, normal, tangent, shape: str, width: float, radii: np.ndarray
+) -> tuple[np.ndarray, tuple[str, float, float] | None]:
+    """Refine a straight through-bore (`role=3`) port point onto the exact bore centerline & mouth plane."""
+    frame = _ortho_basis(normal, tangent)
+    if frame is None:
+        return np.asarray(center, dtype=np.float32), None
+    u, v, n = frame
+    c0 = np.asarray(center, dtype=np.float64)
+    c_lat = c0
+
+    if shape == "round":
+        valid = np.isfinite(radii)
+        if int(valid.sum()) >= 96:
+            r_ok = radii[valid]
+            ang_ok = ANGLE[valid]
+            med = float(np.median(r_ok))
+            inlier = np.abs(r_ok - med) <= 0.35
+            if int(inlier.sum()) >= 96:
+                xy = np.stack([np.cos(ang_ok[inlier]), np.sin(ang_ok[inlier])], axis=1) * r_ok[inlier, None]
+                shift, _ = _fit_circle_shift(xy, max_shift=0.25, max_std=0.04)
+                if shift is not None:
+                    c_lat = c0 + shift[0] * u + shift[1] * v
+    elif shape == "cross":
+        cur = c0.copy()
+        cur_r = radii
+        half = len(ANGLE) // 2
+        for _ in range(2):
+            ra, rb = cur_r[:half], cur_r[half:]
+            valid = np.isfinite(ra) & np.isfinite(rb) & (np.abs(ra - rb) <= 0.60)
+            if int(valid.sum()) < 32:
+                break
+            ang = ANGLE[:half][valid]
+            D = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+            b = 0.5 * (ra[valid] - rb[valid])
+            step = np.linalg.lstsq(D, b, rcond=None)[0]
+            cand = cur + step[0] * u + step[1] * v
+            if not np.isfinite(cand).all() or float(np.linalg.norm(cand - c0)) > 0.25:
+                break
+            cur = cand
+            cur_r = section(ray, cur - 1.25 * n, n, u)
+        if float(np.linalg.norm(cur - c0)) <= 0.25:
+            ra2, rb2 = cur_r[:half], cur_r[half:]
+            v2 = np.isfinite(ra2) & np.isfinite(rb2)
+            if int(v2.sum()) >= 48 and float(np.median(np.abs(ra2[v2] - rb2[v2]))) < 0.04:
+                c_lat = cur
+
+    r_nom = 0.5 * float(width) if np.isfinite(width) and 1.5 <= float(width) <= 7.0 else 2.4
+    dz = _snap_plane_along_normal(
+        ray, c_lat, n, u, v, [r_nom + 0.50, r_nom + 0.90, r_nom + 1.15], max_shift=0.15
+    )
+    refined = (c_lat + dz * n).astype(np.float32)
+
+    refit = None
+    if float(np.linalg.norm(refined.astype(np.float64) - c0)) > 1e-4:
+        cand_fit = _profile(section(ray, refined.astype(np.float64) - 1.25 * n, n, u))
+        if cand_fit is not None and cand_fit[0] == shape:
+            refit = cand_fit
+    return refined, refit
+
+
 def refine(vertices, faces, rows):
     mesh = trimesh.Trimesh(vertices, faces, process=False)
     ray = RayMeshIntersector(mesh)
@@ -159,6 +458,7 @@ def refine(vertices, faces, rows):
         if r["role"] == 1:
             if not np.isfinite(r["width"]):
                 continue
+            r["point"] = _refine_stud_point(ray, center, n, t, float(r["width"]))
             r["kind"] = "stud"
         elif r["role"] == 2:
             if not np.isfinite(r["width"]):
@@ -171,18 +471,25 @@ def refine(vertices, faces, rows):
                 fit = np.linalg.lstsq(design, radii**2, rcond=None)[0]
                 if np.std(np.linalg.norm(xy - fit[:2], axis=1)) < .035:
                     continue
+            r["point"] = _refine_receiver_point(ray, center, n, t, float(r["width"]), radii)
             r["kind"] = "receiver"
         else:
             # A visible aperture alone is insufficient evidence for a through bore.
             if ray.intersects_any((center + .35*n)[None], -n[None])[0]:
                 continue
-            fit = _profile(section(ray, center - 1.25*n, n, t))
+            bore_radii = section(ray, center - 1.25*n, n, t)
+            fit = _profile(bore_radii)
             if fit is None:
                 r["kind"] = "unknown_bore"
                 if r["role"] == 3:
                     r.update(fit_oblique_bore(mesh, ray, r) or {})
             else:
                 shape, width, angle = fit
+                if r["role"] == 3:
+                    new_pt, refit = _refine_bore_point(ray, center, n, t, shape, width, bore_radii)
+                    r["point"] = new_pt
+                    if refit is not None:
+                        shape, width, angle = refit
                 r["kind"] = shape + "_bore"
                 r["section_width"] = width
                 r["tangent"] = t*np.cos(angle) + np.cross(n,t)*np.sin(angle)

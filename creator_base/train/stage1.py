@@ -1201,6 +1201,25 @@ def prepare_stage1_dataset(
     return meta
 
 
+_CARDINAL_COS_SIN_NP = np.array(
+    [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]], dtype=np.float32
+)
+_CARDINAL_COS_TOL = 0.99939  # cos(2.0 deg), exact match to ContactManifoldHead & losses.py
+
+
+def _cardinal_snap_for_target(cs: np.ndarray) -> tuple[int, np.ndarray] | None:
+    """Return `(cardinal_idx, cardinal_cs)` if `cs` falls in `angle_mode_ce`'s 2-deg bucket."""
+    v = np.asarray(cs, dtype=np.float64)
+    n = float(np.linalg.norm(v))
+    if n <= 1e-8:
+        return None
+    dots = _CARDINAL_COS_SIN_NP.astype(np.float64) @ (v / n)
+    best_idx = int(np.argmax(dots))
+    if float(dots[best_idx]) >= _CARDINAL_COS_TOL:
+        return best_idx, _CARDINAL_COS_SIN_NP[best_idx].copy()
+    return None
+
+
 def filter_steps_l0_physics(
     steps: Sequence[dict[str, Any]],
     part_bank: Stage1PartBank,
@@ -1208,18 +1227,30 @@ def filter_steps_l0_physics(
     verifier: PhysicsVerifier,
     *,
     filter_failures: bool = True,
+    zero_delta_max_mm: float = 0.10,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Audit raw L0 OMR world poses against `PhysicsVerifier` and optionally filter dirty CAD overlaps.
 
     Use `filter_failures=True` for `train` (preventing imitation of permanently overlapping CAD
     subassemblies such as factory-preassembled minifigure shoulders) and `filter_failures=False`
     for `val`/`test` so benchmarks remain unfiltered while carrying `l0_physics_valid` flags.
+    Jointly stamps physically consistent `(target_angle_mode, target_zero_delta)` on L0-valid steps:
+      1. Cardinal angle + delta=0 valid (and GT angle + delta=0 valid, ||gt_delta|| <= zero_delta_max_mm)
+         -> `(cardinal_idx, 1.0)`
+      2. Cardinal angle + gt_delta valid (but delta=0 invalid or ||gt_delta|| > zero_delta_max_mm)
+         -> `(cardinal_idx, 0.0)`
+      3. Cardinal angle + gt_delta still invalid -> force free angle `(4, 0.0)` so training targets
+         never instruct a physically illegal pose combination.
     """
     kept: list[dict[str, Any]] = []
     checked = 0
     passed = 0
     filtered = 0
     skipped_uncheckable = 0
+    zero_delta_checked = 0
+    zero_delta_valid = 0
+    zero_delta_cardinal_rejected = 0
+    angle_mode_forced_free = 0
     reasons: Counter[str] = Counter()
 
     for rec in steps:
@@ -1271,6 +1302,98 @@ def filter_steps_l0_physics(
         checked += 1
         rec_out = dict(rec)
         rec_out["l0_physics_valid"] = bool(chk.valid)
+
+        # Joint physics verification for (target_angle_mode, target_zero_delta) so the supervised
+        # target combination itself is always physically feasible under PhysicsVerifier.
+        if (
+            chk.valid
+            and "focus_idx_in_prior" in rec
+            and "parent_port_idx" in rec
+            and "child_port_idx" in rec
+            and "target_cos_sin" in rec
+        ):
+            focus_j = int(rec["focus_idx_in_prior"])
+            pa_idx = int(rec["parent_port_idx"])
+            cb_idx = int(rec["child_port_idx"])
+            p_ent = part_bank.entries[int(rec["prior_vocab_idx"][focus_j])]
+            c_ent = part_bank.entries[int(rec["child_vocab_idx"])]
+            if (
+                0 <= focus_j < len(prior_parts)
+                and "port_pos_mm" in p_ent
+                and "port_pos_mm" in c_ent
+                and pa_idx < len(p_ent["port_pos_mm"])
+                and cb_idx < len(c_ent["port_pos_mm"])
+            ):
+                gt_delta_vec = np.asarray(rec.get("target_delta_mm", [0.0, 0.0, 0.0]), dtype=np.float32)
+                gt_delta_norm = float(np.linalg.norm(gt_delta_vec.astype(np.float64)))
+                pa_pos_np = p_ent["port_pos_mm"][pa_idx].detach().cpu().numpy()
+                pa_nrm_np = p_ent["port_normal"][pa_idx].detach().cpu().numpy()
+                ca_pos_np = c_ent["port_pos_mm"][cb_idx].detach().cpu().numpy()
+                ca_nrm_np = c_ent["port_normal"][cb_idx].detach().cpu().numpy()
+                zero_vec = np.zeros(3, dtype=np.float32)
+
+                def _pose_passes(cs_vec: np.ndarray, d_vec: np.ndarray) -> bool:
+                    pw_z, qw_z, _ = contact_manifold_to_world_pose(
+                        parent_pos_mm=prior_parts[focus_j].pos_mm,
+                        parent_quat_xyzw=prior_parts[focus_j].quat_xyzw,
+                        parent_anchor_pos_mm=pa_pos_np,
+                        parent_anchor_normal=pa_nrm_np,
+                        child_anchor_pos_mm=ca_pos_np,
+                        child_anchor_normal=ca_nrm_np,
+                        cos_theta=float(cs_vec[0]),
+                        sin_theta=float(cs_vec[1]),
+                        delta_mm=d_vec,
+                    )
+                    cand_try = AssemblyPartState(
+                        instance_id=len(prior_parts),
+                        part_id=cve.part_id,
+                        vocab_index=cve.vocab_index,
+                        pos_mm=pw_z,
+                        quat_xyzw=qw_z,
+                        bbox_size_mm=cve.bbox_size_mm.copy(),
+                        obb_center_offset_mm=cve.obb_center_offset_mm.copy(),
+                        collision_boxes_local=cve.collision_boxes_local,
+                        color_role=int(rec["child_color_role"]),
+                        step_placed=len(prior_parts),
+                        grounded=False,
+                    )
+                    return bool(verifier.check_placement(cand_try, prior_parts).valid)
+
+                cs_gt = np.asarray(rec["target_cos_sin"], dtype=np.float32)
+                card_info = _cardinal_snap_for_target(cs_gt)
+                small_delta = gt_delta_norm <= float(zero_delta_max_mm)
+
+                if card_info is None:
+                    # Genuinely free angle (> 2 deg from any 90-deg cardinal)
+                    tgt_angle_mode = 4
+                    is_zero_valid = bool(small_delta and _pose_passes(cs_gt, zero_vec))
+                else:
+                    card_idx, cs_card = card_info
+                    gt_zero_ok = bool(small_delta and _pose_passes(cs_gt, zero_vec))
+                    card_zero_ok = bool(gt_zero_ok and _pose_passes(cs_card, zero_vec))
+                    if card_zero_ok:
+                        # (1) Discrete cardinal + zero delta valid
+                        tgt_angle_mode = card_idx
+                        is_zero_valid = True
+                    else:
+                        if gt_zero_ok:
+                            zero_delta_cardinal_rejected += 1
+                        if _pose_passes(cs_card, gt_delta_vec):
+                            # (2) Discrete cardinal + real delta valid -> keep cardinal, disallow zeroing
+                            tgt_angle_mode = card_idx
+                            is_zero_valid = False
+                        else:
+                            # (3) Discrete cardinal + real delta still invalid -> force free angle & keep delta
+                            tgt_angle_mode = 4
+                            is_zero_valid = False
+                            angle_mode_forced_free += 1
+
+                zero_delta_checked += 1
+                if is_zero_valid:
+                    zero_delta_valid += 1
+                rec_out["target_angle_mode"] = int(tgt_angle_mode)
+                rec_out["target_zero_delta"] = 1.0 if is_zero_valid else 0.0
+
         if chk.valid:
             passed += 1
             kept.append(rec_out)
@@ -1288,6 +1411,11 @@ def filter_steps_l0_physics(
         "filtered": filtered,
         "skipped_uncheckable": skipped_uncheckable,
         "pass_rate": float(passed) / max(float(checked), 1.0),
+        "zero_delta_checked": zero_delta_checked,
+        "zero_delta_valid": zero_delta_valid,
+        "zero_delta_valid_rate": float(zero_delta_valid) / max(float(zero_delta_checked), 1.0),
+        "zero_delta_cardinal_rejected": zero_delta_cardinal_rejected,
+        "angle_mode_forced_free": angle_mode_forced_free,
         "failure_reasons": dict(sorted(reasons.items())),
     }
     return kept, audit
@@ -1602,6 +1730,19 @@ class Stage1SequenceDataset(Dataset):
         p_entry = self.part_bank.entries[parent_vidx]
         c_entry = self.part_bank.entries[cand_vidx]
 
+        tgt_cs_np = np.asarray(rec["target_cos_sin"], dtype=np.float32)
+        if "target_angle_mode" in rec:
+            tgt_angle_mode = int(rec["target_angle_mode"])
+        else:
+            c_info = _cardinal_snap_for_target(tgt_cs_np)
+            tgt_angle_mode = int(c_info[0]) if c_info is not None else 4
+
+        tgt_delta_np = np.asarray(rec["target_delta_mm"], dtype=np.float32)
+        if "target_zero_delta" in rec:
+            tgt_zero_delta = float(rec["target_zero_delta"])
+        else:
+            tgt_zero_delta = 1.0 if float(np.linalg.norm(tgt_delta_np)) <= 0.005 else 0.0
+
         return {
             "macro_e_part": ctx.macro_e_part[0],
             "macro_meta": ctx.macro_meta[0],
@@ -1626,10 +1767,10 @@ class Stage1SequenceDataset(Dataset):
             "child_feat": c_entry["port_feat"],
             "parent_anchor_idx": torch.tensor(pa_idx, dtype=torch.long),
             "child_anchor_idx": torch.tensor(cb_idx, dtype=torch.long),
-            "target_cos_sin": torch.from_numpy(np.asarray(rec["target_cos_sin"], dtype=np.float32)),
-            "target_delta_mm": torch.from_numpy(
-                np.asarray(rec["target_delta_mm"], dtype=np.float32)
-            ),
+            "target_cos_sin": torch.from_numpy(tgt_cs_np),
+            "target_angle_mode": torch.tensor(tgt_angle_mode, dtype=torch.long),
+            "target_delta_mm": torch.from_numpy(tgt_delta_np),
+            "target_zero_delta": torch.tensor(tgt_zero_delta, dtype=torch.float32),
             "candidate_cos_sin": torch.from_numpy(cand_cs),
             "candidate_delta_mm": torch.from_numpy(cand_delta),
             "target_valid": torch.tensor(target_valid, dtype=torch.float32),
@@ -1724,7 +1865,9 @@ def collate_stage1_batch(
         "target_vocab_idx",
         "target_color_role",
         "target_cos_sin",
+        "target_angle_mode",
         "target_delta_mm",
+        "target_zero_delta",
         "candidate_cos_sin",
         "candidate_delta_mm",
         "target_valid",
@@ -1804,7 +1947,9 @@ def evaluate_stage1_loader(
             t_color = _to_device(batch.get("target_color_role"), dev)
             t_pair = _to_device(batch.get("target_pair_flat_idx"), dev)
             t_cs = _to_device(batch.get("target_cos_sin"), dev)
+            t_angle_mode = _to_device(batch.get("target_angle_mode"), dev)
             t_delta = _to_device(batch.get("target_delta_mm"), dev)
+            t_zero_delta = _to_device(batch.get("target_zero_delta"), dev)
             t_valid = _to_device(batch.get("target_valid"), dev)
             pa_mask = _to_device(batch.get("parent_anchor_mask"), dev)
             ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
@@ -1817,7 +1962,9 @@ def evaluate_stage1_loader(
                 target_color_role=t_color,
                 target_pair_flat_idx=t_pair,
                 target_cos_sin=t_cs,
+                target_angle_mode=t_angle_mode,
                 target_delta_mm=t_delta,
+                target_zero_delta=t_zero_delta,
                 target_valid=t_valid,
                 target_mtp_ops=_to_device(batch.get("target_mtp_ops"), dev),
                 target_mtp_colors=_to_device(batch.get("target_mtp_colors"), dev),
@@ -1863,9 +2010,12 @@ def evaluate_stage1_loader(
                     cos = (act.contact.cos_sin[is_pos].float() * t_cs_n).sum(dim=-1).clamp(-1.0, 1.0)
                     angle_errs_deg.extend(torch.rad2deg(torch.acos(cos)).cpu().tolist())
                     if act.contact.angle_mode_logits is not None:
-                        card_cs = t_cs_n.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
-                        b_dot, b_card = torch.matmul(t_cs_n, card_cs.transpose(0, 1)).max(dim=-1)
-                        t_mode = torch.where(b_dot >= 0.99939, b_card, torch.full_like(b_card, 4))
+                        if t_angle_mode is not None:
+                            t_mode = t_angle_mode[is_pos].long()
+                        else:
+                            card_cs = t_cs_n.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+                            b_dot, b_card = torch.matmul(t_cs_n, card_cs.transpose(0, 1)).max(dim=-1)
+                            t_mode = torch.where(b_dot >= 0.99939, b_card, torch.full_like(b_card, 4))
                         pred_mode = act.contact.angle_mode_logits[is_pos].argmax(dim=-1)
                         angle_mode_hits += float((pred_mode == t_mode).sum().item())
                         angle_mode_total += pos_n
@@ -1873,10 +2023,18 @@ def evaluate_stage1_loader(
                     d_err = torch.norm(act.contact.delta_mm[is_pos].float() - t_delta[is_pos].float(), dim=-1)
                     delta_errs_mm.extend(d_err.cpu().tolist())
                     if act.contact.zero_delta_logit is not None:
-                        t_zero = torch.norm(t_delta[is_pos].float(), dim=-1) <= 0.05
-                        p_zero = act.contact.zero_delta_logit[is_pos] > 0.0
-                        zero_delta_hits += float((p_zero == t_zero).sum().item())
-                        zero_delta_total += pos_n
+                        if t_zero_delta is not None:
+                            z_pos_mask = is_pos & (t_zero_delta >= -0.5)
+                            if bool(z_pos_mask.any()):
+                                t_zero = t_zero_delta[z_pos_mask] > 0.5
+                                p_zero = act.contact.zero_delta_logit[z_pos_mask] > 0.0
+                                zero_delta_hits += float((p_zero == t_zero).sum().item())
+                                zero_delta_total += float(z_pos_mask.sum().item())
+                        else:
+                            t_zero = torch.norm(t_delta[is_pos].float(), dim=-1) <= 0.005
+                            p_zero = act.contact.zero_delta_logit[is_pos] > 0.0
+                            zero_delta_hits += float((p_zero == t_zero).sum().item())
+                            zero_delta_total += pos_n
 
             if act.contact is not None and t_valid is not None:
                 has_v = t_valid >= -0.5
