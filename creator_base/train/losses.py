@@ -423,6 +423,7 @@ def assembly_decision_loss(
     target_color_role: torch.Tensor | None = None,
     target_pair_flat_idx: torch.Tensor | None = None,
     target_cos_sin: torch.Tensor | None = None,
+    target_angle_mode: torch.Tensor | None = None,
     target_delta_mm: torch.Tensor | None = None,
     target_zero_delta: torch.Tensor | None = None,
     target_valid: torch.Tensor | None = None,
@@ -528,11 +529,14 @@ def assembly_decision_loss(
                 total = total + loss_ang
                 terms["angle_cos"] = float(loss_ang.detach().item())
                 if c.angle_mode_logits is not None:
-                    card_cs = t_cs.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
-                    dots = torch.matmul(t_cs, card_cs.transpose(0, 1))  # [B, 4]
-                    best_dot, best_card = dots.max(dim=-1)
-                    # Within 2.0 deg of a 90-deg cardinal (cos(2 deg) = 0.99939) -> cardinal class 0..3; else 4=free
-                    t_mode = torch.where(best_dot >= 0.99939, best_card, torch.full_like(best_card, 4))
+                    if target_angle_mode is not None:
+                        t_mode = target_angle_mode.long()
+                    else:
+                        card_cs = t_cs.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+                        dots = torch.matmul(t_cs, card_cs.transpose(0, 1))  # [B, 4]
+                        best_dot, best_card = dots.max(dim=-1)
+                        # Within 2.0 deg of a 90-deg cardinal (cos(2 deg) = 0.99939) -> cardinal class 0..3; else 4=free
+                        t_mode = torch.where(best_dot >= 0.99939, best_card, torch.full_like(best_card, 4))
                     per_mode = F.cross_entropy(c.angle_mode_logits, t_mode, reduction="none")
                     loss_mode = _masked_mean(per_mode, pos_contact_mask)
                     total = total + 0.5 * loss_mode

@@ -306,15 +306,20 @@ def test_physics_verified_zero_delta_labels_and_sharp_delta_gradient() -> None:
         filter_failures=True,
     )
     assert len(kept) == 4
-    assert kept[0]["target_zero_delta"] == 1.0
-    assert kept[1]["target_zero_delta"] == 0.0
-    assert kept[2]["target_zero_delta"] == 0.0
-    assert kept[3]["target_zero_delta"] == 0.0
+    # (1) Cardinal + delta=0 valid -> cardinal=0, zero_delta=1.0
+    assert kept[0]["target_angle_mode"] == 0 and kept[0]["target_zero_delta"] == 1.0
+    # (2) Cardinal + delta=0 invalid, cardinal + gt_delta valid -> cardinal=0, zero_delta=0.0
+    assert kept[1]["target_angle_mode"] == 0 and kept[1]["target_zero_delta"] == 0.0
+    # (2b) Large genuine offset (>0.10 mm) with cardinal + gt_delta valid -> cardinal=0, zero_delta=0.0
+    assert kept[2]["target_angle_mode"] == 0 and kept[2]["target_zero_delta"] == 0.0
+    # (3) Cardinal + gt_delta still collides -> forced free angle=4, zero_delta=0.0 (zero target conflict!)
+    assert kept[3]["target_angle_mode"] == 4 and kept[3]["target_zero_delta"] == 0.0
     assert audit["zero_delta_checked"] == 4
     assert audit["zero_delta_valid"] == 1
     assert audit["zero_delta_cardinal_rejected"] == 1
+    assert audit["angle_mode_forced_free"] == 1
 
-    # Verify assembly_decision_loss respects target_zero_delta and produces crisp sub-0.1 mm delta gradient
+    # Verify assembly_decision_loss respects explicit target_angle_mode & target_zero_delta
     cfg = ActionHeadsConfig()
     head = ContactManifoldHead(cfg).train()
     B = 2
@@ -346,18 +351,33 @@ def test_physics_verified_zero_delta_labels_and_sharp_delta_gradient() -> None:
         ),
         contact=out_tr,
     )
-    bd = assembly_decision_loss(
+    # Sample 1 has target_cos_sin within 2 deg of 0 deg, yet target_angle_mode=4 (forced free)
+    # must override the 2-deg heuristic!
+    bd_free = assembly_decision_loss(
         actions=actions,
         target_focus_idx=torch.zeros(B, dtype=torch.long),
         target_op=torch.zeros(B, dtype=torch.long),
         target_pair_flat_idx=torch.zeros(B, dtype=torch.long),
-        target_cos_sin=torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=torch.float32),
+        target_cos_sin=torch.tensor([[1.0, 0.0], [0.99966, 0.02618]], dtype=torch.float32),
+        target_angle_mode=torch.tensor([0, 4], dtype=torch.long),
         target_delta_mm=torch.tensor([[0.0, 0.0, 0.0], [0.04, 0.0, 0.0]], dtype=torch.float32),
         target_zero_delta=torch.tensor([1.0, 0.0], dtype=torch.float32),
         target_valid=torch.tensor([1.0, 1.0], dtype=torch.float32),
     )
-    assert "delta_l1" in bd.terms and "zero_delta_bce" in bd.terms
-    bd.total.backward()
+    bd_heuristic = assembly_decision_loss(
+        actions=actions,
+        target_focus_idx=torch.zeros(B, dtype=torch.long),
+        target_op=torch.zeros(B, dtype=torch.long),
+        target_pair_flat_idx=torch.zeros(B, dtype=torch.long),
+        target_cos_sin=torch.tensor([[1.0, 0.0], [0.99966, 0.02618]], dtype=torch.float32),
+        target_angle_mode=None,
+        target_delta_mm=torch.tensor([[0.0, 0.0, 0.0], [0.04, 0.0, 0.0]], dtype=torch.float32),
+        target_zero_delta=torch.tensor([1.0, 0.0], dtype=torch.float32),
+        target_valid=torch.tensor([1.0, 1.0], dtype=torch.float32),
+    )
+    assert abs(bd_free.terms["angle_mode_ce"] - bd_heuristic.terms["angle_mode_ce"]) > 0.1
+    assert "delta_l1" in bd_free.terms and "zero_delta_bce" in bd_free.terms
+    bd_free.total.backward()
     assert head.delta_head.weight.grad is not None
     assert float(head.delta_head.weight.grad.abs().sum()) > 1e-3
     assert head.zero_delta_head.weight.grad is not None
