@@ -241,14 +241,78 @@ def test_physics_verified_zero_delta_labels_and_sharp_delta_gradient() -> None:
     step_large_offset = dict(step_flush_ok)
     step_large_offset["target_delta_mm"] = np.array([0.50, 0.0, 0.0], dtype=np.float32)
 
-    kept, audit = filter_steps_l0_physics(
-        [step_flush_ok, step_needs_delta, step_large_offset], bank, vocab, verifier, filter_failures=True
+    # Regression for 3935-1/6927-1: GT angle (1.5 deg off cardinal, inside 2.0-deg cardinal bucket)
+    # clears a neighboring blocker brick at delta=0, while the snapped exact cardinal angle collides!
+    from creator_base.geometry.kinematics import contact_manifold_to_world_pose
+
+    theta_gt = np.deg2rad(1.5)
+    cs_gt_tilt = np.array([np.cos(theta_gt), np.sin(theta_gt)], dtype=np.float32)
+    # Place child on parent via exact ports at +1.5 deg with delta=0
+    pw_tilt, qw_tilt, _ = contact_manifold_to_world_pose(
+        parent_pos_mm=np.array([0.0, base_y, 0.0], dtype=np.float32),
+        parent_quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        parent_anchor_pos_mm=bank.entries[0]["port_pos_mm"][0].numpy(),
+        parent_anchor_normal=bank.entries[0]["port_normal"][0].numpy(),
+        child_anchor_pos_mm=bank.entries[0]["port_pos_mm"][1].numpy(),
+        child_anchor_normal=bank.entries[0]["port_normal"][1].numpy(),
+        cos_theta=float(cs_gt_tilt[0]),
+        sin_theta=float(cs_gt_tilt[1]),
+        delta_mm=np.zeros(3, dtype=np.float32),
     )
-    assert len(kept) == 3
+    from creator_base.geometry.kinematics import quat_to_rotmat_np
+
+    hx, hz = float(hi_b[0]), float(hi_b[2])
+    R_tilt = quat_to_rotmat_np(qw_tilt)
+    corners_local = np.array(
+        [[sx * hx, 0.0, sz * hz] for sx in (-1.0, 1.0) for sz in (-1.0, 1.0)], dtype=np.float64
+    )
+    corners_tilt = (corners_local @ R_tilt.T) + pw_tilt
+    # Find which Z-half (+Z or -Z) of the +X face retracts INWARD under R_tilt relative to +hx
+    pos_x_pos_z = float(corners_tilt[3, 0])  # (+hx, +hz)
+    pos_x_neg_z = float(corners_tilt[2, 0])  # (+hx, -hz)
+    retracted_x = min(pos_x_pos_z, pos_x_neg_z)
+    sign_z = 1.0 if pos_x_pos_z < pos_x_neg_z else -1.0
+    # Place blocker brick so its -X face sits at midpoint between retracted_x and +hx
+    # (at 0-deg cardinal, child's +X face at +hx penetrates blocker by >0.05 mm; at +1.5 deg,
+    # the corner overlapping blocker's Z range sits at retracted_x < blocker_min_x -> clears cleanly!)
+    blocker_min_x = 0.5 * (retracted_x + hx)
+    assert hx - blocker_min_x > 0.08
+    blocker_pos = np.array(
+        [blocker_min_x + hx, base_y + 9.6, sign_z * (2.0 * hz - 0.5)], dtype=np.float32
+    )
+    step_cardinal_collide = {
+        "set_id": "s_card",
+        "prior_vocab_idx": np.array([0, 0], dtype=np.int64),
+        "prior_pos_mm": np.array([[0.0, base_y, 0.0], blocker_pos], dtype=np.float32),
+        "prior_quat_xyzw": np.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float32),
+        "prior_color_role": np.array([0, 0], dtype=np.int64),
+        "prior_step": np.array([0, 1], dtype=np.int64),
+        "focus_idx_in_prior": 0,
+        "parent_port_idx": 0,
+        "child_port_idx": 1,
+        "target_cos_sin": cs_gt_tilt,
+        "target_delta_mm": np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        "child_vocab_idx": 0,
+        "child_pos_mm": pw_tilt,
+        "child_quat_xyzw": qw_tilt,
+        "child_color_role": 0,
+    }
+
+    kept, audit = filter_steps_l0_physics(
+        [step_flush_ok, step_needs_delta, step_large_offset, step_cardinal_collide],
+        bank,
+        vocab,
+        verifier,
+        filter_failures=True,
+    )
+    assert len(kept) == 4
     assert kept[0]["target_zero_delta"] == 1.0
     assert kept[1]["target_zero_delta"] == 0.0
     assert kept[2]["target_zero_delta"] == 0.0
-    assert audit["zero_delta_checked"] == 3 and audit["zero_delta_valid"] == 1
+    assert kept[3]["target_zero_delta"] == 0.0
+    assert audit["zero_delta_checked"] == 4
+    assert audit["zero_delta_valid"] == 1
+    assert audit["zero_delta_cardinal_rejected"] == 1
 
     # Verify assembly_decision_loss respects target_zero_delta and produces crisp sub-0.1 mm delta gradient
     cfg = ActionHeadsConfig()

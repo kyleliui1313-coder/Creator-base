@@ -1201,6 +1201,25 @@ def prepare_stage1_dataset(
     return meta
 
 
+_CARDINAL_COS_SIN_NP = np.array(
+    [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]], dtype=np.float32
+)
+_CARDINAL_COS_TOL = 0.99939  # cos(2.0 deg), exact match to ContactManifoldHead & losses.py
+
+
+def _cardinal_snap_for_target(cs: np.ndarray) -> np.ndarray | None:
+    """Return the exact discrete cardinal `(cos, sin)` if `cs` falls in `angle_mode_ce`'s 2-deg bucket."""
+    v = np.asarray(cs, dtype=np.float64)
+    n = float(np.linalg.norm(v))
+    if n <= 1e-8:
+        return None
+    dots = _CARDINAL_COS_SIN_NP.astype(np.float64) @ (v / n)
+    best_idx = int(np.argmax(dots))
+    if float(dots[best_idx]) >= _CARDINAL_COS_TOL:
+        return _CARDINAL_COS_SIN_NP[best_idx].copy()
+    return None
+
+
 def filter_steps_l0_physics(
     steps: Sequence[dict[str, Any]],
     part_bank: Stage1PartBank,
@@ -1216,7 +1235,8 @@ def filter_steps_l0_physics(
     subassemblies such as factory-preassembled minifigure shoulders) and `filter_failures=False`
     for `val`/`test` so benchmarks remain unfiltered while carrying `l0_physics_valid` flags.
     Also stamps `target_zero_delta` on L0-valid steps: `1.0` iff `||target_delta_mm|| <= zero_delta_max_mm`
-    AND setting `delta_mm = 0` passes `PhysicsVerifier`.
+    AND setting `delta_mm = 0` passes `PhysicsVerifier` under BOTH the raw GT `target_cos_sin`
+    and (when within the 2.0-deg discrete cardinal bucket) the exact snapped cardinal `(cos, sin)`.
     """
     kept: list[dict[str, Any]] = []
     checked = 0
@@ -1225,6 +1245,7 @@ def filter_steps_l0_physics(
     skipped_uncheckable = 0
     zero_delta_checked = 0
     zero_delta_valid = 0
+    zero_delta_cardinal_rejected = 0
     reasons: Counter[str] = Counter()
 
     for rec in steps:
@@ -1277,9 +1298,10 @@ def filter_steps_l0_physics(
         rec_out = dict(rec)
         rec_out["l0_physics_valid"] = bool(chk.valid)
 
-        # Physics-verified zero_delta label: require BOTH a small GT delta (<= zero_delta_max_mm,
-        # so genuine geometric offsets like hinges/tires are never collapsed to zero) AND that
-        # exact delta=0 actually passes PhysicsVerifier.
+        # Physics-verified zero_delta label: require (1) small GT delta (<= zero_delta_max_mm),
+        # (2) delta=0 passes PhysicsVerifier at raw GT target_cos_sin, AND (3) when target_cos_sin
+        # maps to a discrete cardinal angle in angle_mode_ce, delta=0 ALSO passes at that exact
+        # cardinal angle so inference-time cardinal snapping never turns a flush label into collision.
         if (
             chk.valid
             and "focus_idx_in_prior" in rec
@@ -1305,33 +1327,52 @@ def filter_steps_l0_physics(
                     )
                 )
                 if gt_delta_norm <= float(zero_delta_max_mm):
-                    cs = np.asarray(rec["target_cos_sin"], dtype=np.float32)
-                    pw_z, qw_z, _ = contact_manifold_to_world_pose(
-                        parent_pos_mm=prior_parts[focus_j].pos_mm,
-                        parent_quat_xyzw=prior_parts[focus_j].quat_xyzw,
-                        parent_anchor_pos_mm=p_ent["port_pos_mm"][pa_idx].numpy(),
-                        parent_anchor_normal=p_ent["port_normal"][pa_idx].numpy(),
-                        child_anchor_pos_mm=c_ent["port_pos_mm"][cb_idx].numpy(),
-                        child_anchor_normal=c_ent["port_normal"][cb_idx].numpy(),
-                        cos_theta=float(cs[0]),
-                        sin_theta=float(cs[1]),
-                        delta_mm=np.zeros(3, dtype=np.float32),
-                    )
-                    cand_zero = AssemblyPartState(
-                        instance_id=len(prior_parts),
-                        part_id=cve.part_id,
-                        vocab_index=cve.vocab_index,
-                        pos_mm=pw_z,
-                        quat_xyzw=qw_z,
-                        bbox_size_mm=cve.bbox_size_mm.copy(),
-                        obb_center_offset_mm=cve.obb_center_offset_mm.copy(),
-                        collision_boxes_local=cve.collision_boxes_local,
-                        color_role=int(rec["child_color_role"]),
-                        step_placed=len(prior_parts),
-                        grounded=False,
-                    )
-                    chk_z = verifier.check_placement(cand_zero, prior_parts)
-                    is_zero_valid = bool(chk_z.valid)
+                    pa_pos_np = p_ent["port_pos_mm"][pa_idx].detach().cpu().numpy()
+                    pa_nrm_np = p_ent["port_normal"][pa_idx].detach().cpu().numpy()
+                    ca_pos_np = c_ent["port_pos_mm"][cb_idx].detach().cpu().numpy()
+                    ca_nrm_np = c_ent["port_normal"][cb_idx].detach().cpu().numpy()
+                    zero_vec = np.zeros(3, dtype=np.float32)
+
+                    def _zero_delta_passes_for_cs(cs_vec: np.ndarray) -> bool:
+                        pw_z, qw_z, _ = contact_manifold_to_world_pose(
+                            parent_pos_mm=prior_parts[focus_j].pos_mm,
+                            parent_quat_xyzw=prior_parts[focus_j].quat_xyzw,
+                            parent_anchor_pos_mm=pa_pos_np,
+                            parent_anchor_normal=pa_nrm_np,
+                            child_anchor_pos_mm=ca_pos_np,
+                            child_anchor_normal=ca_nrm_np,
+                            cos_theta=float(cs_vec[0]),
+                            sin_theta=float(cs_vec[1]),
+                            delta_mm=zero_vec,
+                        )
+                        cand_zero = AssemblyPartState(
+                            instance_id=len(prior_parts),
+                            part_id=cve.part_id,
+                            vocab_index=cve.vocab_index,
+                            pos_mm=pw_z,
+                            quat_xyzw=qw_z,
+                            bbox_size_mm=cve.bbox_size_mm.copy(),
+                            obb_center_offset_mm=cve.obb_center_offset_mm.copy(),
+                            collision_boxes_local=cve.collision_boxes_local,
+                            color_role=int(rec["child_color_role"]),
+                            step_placed=len(prior_parts),
+                            grounded=False,
+                        )
+                        return bool(verifier.check_placement(cand_zero, prior_parts).valid)
+
+                    cs_gt = np.asarray(rec["target_cos_sin"], dtype=np.float32)
+                    gt_ok = _zero_delta_passes_for_cs(cs_gt)
+                    if gt_ok:
+                        cs_card = _cardinal_snap_for_target(cs_gt)
+                        if cs_card is not None:
+                            card_ok = _zero_delta_passes_for_cs(cs_card)
+                            if not card_ok:
+                                zero_delta_cardinal_rejected += 1
+                            is_zero_valid = card_ok
+                        else:
+                            is_zero_valid = True
+                    else:
+                        is_zero_valid = False
                 else:
                     is_zero_valid = False
                 zero_delta_checked += 1
@@ -1359,6 +1400,7 @@ def filter_steps_l0_physics(
         "zero_delta_checked": zero_delta_checked,
         "zero_delta_valid": zero_delta_valid,
         "zero_delta_valid_rate": float(zero_delta_valid) / max(float(zero_delta_checked), 1.0),
+        "zero_delta_cardinal_rejected": zero_delta_cardinal_rejected,
         "failure_reasons": dict(sorted(reasons.items())),
     }
     return kept, audit
