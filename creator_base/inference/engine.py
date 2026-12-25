@@ -611,6 +611,9 @@ class Creator2AssemblyEngine:
             "accepted_pair_rank": None,
             "accepted_parent_port_idx": None,
             "accepted_child_port_idx": None,
+            "accepted_parent_is_support": None,
+            "accepted_pair_compatible": None,
+            "occupied_marked_this_step": False,
         }
         if len(self.vocab) == 0:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
@@ -961,17 +964,54 @@ class Creator2AssemblyEngine:
                 grounded=check.grounded,
                 subassembly_id=subassembly_id,
             )
+            parent_is_support = (
+                parent_part_ref is not None
+                and any(
+                    0 <= int(i) < len(parts) and parts[int(i)].instance_id == parent_part_ref.instance_id
+                    for i in check.support_indices
+                )
+            )
+            p_ent_ref = (
+                self.vocab.get_by_index(parent_part_ref.vocab_index)
+                if parent_part_ref is not None
+                else None
+            )
+            pair_is_compatible = False
+            if p_ent_ref is not None and parent_port_idx is not None and child_port_idx is not None:
+                n_p_ref = int(p_ent_ref.active_anchors()[0].shape[0])
+                n_c_ref = int(child_entry.active_anchors()[0].shape[0])
+                if (
+                    len(p_ent_ref.ports) == n_p_ref
+                    and len(child_entry.ports) == n_c_ref
+                    and 0 <= int(parent_port_idx) < n_p_ref
+                    and 0 <= int(child_port_idx) < n_c_ref
+                ):
+                    pair_is_compatible = self._pilot_ports_compatible(
+                        p_ent_ref.ports[int(parent_port_idx)],
+                        child_entry.ports[int(child_port_idx)],
+                    )
+                else:
+                    pair_is_compatible = True
+
             parts.append(cand_part)
+            marked_occ = False
+            if (
+                occupied_ports is not None
+                and parent_is_support
+                and pair_is_compatible
+                and p_ent_ref is not None
+                and parent_part_ref is not None
+                and parent_port_idx is not None
+                and child_port_idx is not None
+            ):
+                self._mark_port_occupied(
+                    occupied_ports, parent_part_ref.instance_id, p_ent_ref, parent_port_idx
+                )
+                self._mark_port_occupied(
+                    occupied_ports, cand_part.instance_id, child_entry, child_port_idx
+                )
+                marked_occ = True
             if occupied_ports is not None:
-                if parent_part_ref is not None and parent_port_idx is not None:
-                    p_ent_ref = self.vocab.get_by_index(parent_part_ref.vocab_index)
-                    self._mark_port_occupied(
-                        occupied_ports, parent_part_ref.instance_id, p_ent_ref, parent_port_idx
-                    )
-                if child_port_idx is not None:
-                    self._mark_port_occupied(
-                        occupied_ports, cand_part.instance_id, child_entry, child_port_idx
-                    )
                 diag["occupied_ports_tracked"] = len(occupied_ports)
             self.last_placement_source = src_name
             diag["accepted_search_tier"] = search_tier
@@ -980,6 +1020,9 @@ class Creator2AssemblyEngine:
             diag["accepted_pair_rank"] = p_rank
             diag["accepted_parent_port_idx"] = parent_port_idx
             diag["accepted_child_port_idx"] = child_port_idx
+            diag["accepted_parent_is_support"] = bool(parent_is_support)
+            diag["accepted_pair_compatible"] = bool(pair_is_compatible)
+            diag["occupied_marked_this_step"] = bool(marked_occ)
             deps = [parts[i].step_placed for i in check.support_indices]
             ir = AssemblyActionIR(
                 step_id=step_id,
@@ -1360,8 +1403,27 @@ class Creator2AssemblyEngine:
         num_steps: int = 8,
         reference_image: torch.Tensor | None = None,
         system2_critic_threshold: float = 0.65,
+        *,
+        top_f_focus: int = 3,
+        top_k_candidates: int = 4,
+        top_p_pairs: int = 4,
+        force_op: str | None = None,
+        allow_fallback: bool = True,
+        prefer_model_pose: bool = True,
+        occupied_port_penalty: float = 8.0,
+        incompatible_pair_penalty: float = 12.0,
+        adaptive_search: bool = True,
+        adaptive_max_focus: int = 6,
+        adaptive_max_vocab: int = 8,
+        adaptive_max_pairs: int = 16,
+        enable_compliance_settling: bool = False,
+        settling_max_angle_deg: float = 5.0,
     ) -> AssemblySessionResult:
-        """Run System 1 fast assembly -> System 2 slow refinement (R=3..4) closed loop."""
+        """Run System 1 fast assembly -> System 2 slow refinement (R=3..4) closed loop.
+
+        Synchronizes explicit occupied-port tracking, failed-action memory, compatibility
+        pre-scoring, and tiered pure-model adaptive search with `evaluate_stage1_rollout`.
+        """
         cached_pyramid = (
             self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
             if reference_image is not None
@@ -1370,6 +1432,8 @@ class Creator2AssemblyEngine:
         parts: list[AssemblyPartState] = []
         actions: list[AssemblyActionIR] = []
         last_critic = (0.5, 0.5, 0.5)
+        session_occupied_ports: set[tuple[int, int]] = set()
+        session_failed: set[tuple] = set()
 
         for step in range(1, num_steps + 1):
             # Adaptive recurrence depth R=1..2 for System 1, R=3..4 when Critic flags low score
@@ -1380,9 +1444,31 @@ class Creator2AssemblyEngine:
                 step_id=step,
                 cached_pyramid=cached_pyramid,
                 num_loops=loops,
+                top_k_candidates=top_k_candidates,
+                top_f_focus=top_f_focus,
+                top_p_pairs=top_p_pairs,
+                force_op=force_op,
+                allow_fallback=allow_fallback,
+                prefer_model_pose=prefer_model_pose,
+                failed_actions=session_failed,
+                occupied_ports=session_occupied_ports,
+                occupied_port_penalty=occupied_port_penalty,
+                incompatible_pair_penalty=incompatible_pair_penalty,
+                adaptive_search=adaptive_search,
+                adaptive_max_focus=adaptive_max_focus,
+                adaptive_max_vocab=adaptive_max_vocab,
+                adaptive_max_pairs=adaptive_max_pairs,
+                enable_compliance_settling=enable_compliance_settling,
+                settling_max_angle_deg=settling_max_angle_deg,
             )
             if ir is not None:
                 actions.append(ir)
+                session_failed.clear()
+                active_ids = {int(p.instance_id) for p in parts}
+                if session_occupied_ports:
+                    session_occupied_ports.intersection_update(
+                        {pair for pair in session_occupied_ports if pair[0] in active_ids}
+                    )
 
         folded = [e.part_id for e in self.vocab._entries if e.is_folded]
         return AssemblySessionResult(

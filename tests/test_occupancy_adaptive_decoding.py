@@ -252,6 +252,94 @@ def test_occupancy_deprioritization_and_adaptive_search_unblock_strict_rollout()
     assert engine.last_step_diagnostics["accepted_child_port_idx"] == 0
     # Both parent port (0, 5) and child port (1, 0) must now be tracked as occupied!
     assert (0, 5) in occ_adapt and (1, 0) in occ_adapt
+    assert engine.last_step_diagnostics["accepted_parent_is_support"] is True
+    assert engine.last_step_diagnostics["accepted_pair_compatible"] is True
+    assert engine.last_step_diagnostics["occupied_marked_this_step"] is True
+
+    # P0 guard: if accepted placement uses an INCOMPATIBLE port pair (e.g. stud-to-stud),
+    # do NOT taint occupied_ports!
+    e0.ports[0] = {"role": 1, "kind": "stud", "width": 4.8}  # now (5=stud, 0=stud) is incompatible
+    parts_incompat = [seed]
+    occ_incompat: set[tuple[int, int]] = set()
+    ir_inc, _ = engine.step_build(
+        parts=parts_incompat,
+        step_id=1,
+        top_k_candidates=1,
+        top_f_focus=1,
+        top_p_pairs=1,
+        force_op="ADD",
+        allow_fallback=False,
+        prefer_model_pose=True,
+        occupied_ports=occ_incompat,
+        occupied_port_penalty=8.0,
+        incompatible_pair_penalty=0.0,
+        adaptive_search=True,
+        adaptive_max_focus=2,
+        adaptive_max_vocab=2,
+        adaptive_max_pairs=36,
+        enable_compliance_settling=False,
+    )
+    assert ir_inc is not None
+    assert engine.last_step_diagnostics["accepted_pair_compatible"] is False
+    assert engine.last_step_diagnostics["occupied_marked_this_step"] is False
+    assert len(occ_incompat) == 0
+
+    # Restore valid receiver role on port 0, then verify P0 non-supporting parent guard:
+    # place a distant neighbor brick at x=+100 mm; give parent port 5 an offset at x=+100 mm so
+    # the child lands on top of the neighbor (support_indices=[1]) rather than selected parent (instance 0)!
+    e0.ports[0] = {"role": 2, "kind": "receiver", "width": 4.8}
+    e0.port_pos_mm[5] = torch.tensor([100.0, float(hi_b[1]), 0.0], dtype=torch.float32)
+    neighbor = engine._make_part_state(
+        entry=e0,
+        instance_id=99,
+        pos_mm=np.array([100.0, base_y, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        color_role=0,
+        color_hex="#e85d19",
+        step_placed=1,
+        grounded=True,
+        subassembly_id="root",
+    )
+    parts_other_sup = [seed, neighbor]
+    occ_other_sup: set[tuple[int, int]] = set()
+    ir_other, _ = engine.step_build(
+        parts=parts_other_sup,
+        step_id=2,
+        focus_hint_idx=0,
+        top_k_candidates=1,
+        top_f_focus=2,
+        top_p_pairs=36,
+        force_op="ADD",
+        allow_fallback=False,
+        prefer_model_pose=True,
+        occupied_ports=occ_other_sup,
+        adaptive_search=False,
+        enable_compliance_settling=False,
+    )
+    assert ir_other is not None
+    assert engine.last_step_diagnostics["accepted_parent_is_support"] is False
+    assert engine.last_step_diagnostics["occupied_marked_this_step"] is False
+    assert len(occ_other_sup) == 0
+
+    # Restore port 5 back to exact top face of brick_a
+    e0.port_pos_mm[5] = torch.tensor([0.0, float(hi_b[1]), 0.0], dtype=torch.float32)
+
+    # P1: verify production assemble() entry point syncs occupancy tracking & adaptive search
+    res_asm = engine.assemble(
+        num_steps=3,
+        top_f_focus=1,
+        top_k_candidates=1,
+        top_p_pairs=1,
+        force_op="ADD",
+        allow_fallback=False,
+        prefer_model_pose=True,
+        adaptive_search=True,
+        adaptive_max_focus=2,
+        adaptive_max_vocab=2,
+        adaptive_max_pairs=36,
+    )
+    assert len(res_asm.parts) == 3
+    assert engine.last_step_diagnostics["occupied_ports_tracked"] >= 4
 
     # Verify evaluate_stage1_rollout surfaces all new tier & occupancy audit fields cleanly
     metrics = evaluate_stage1_rollout(
