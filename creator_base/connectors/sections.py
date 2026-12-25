@@ -336,8 +336,78 @@ def _fit_receiver_inscribed_circle(
     return c_cand
 
 
+def _extract_opposing_span_minima(
+    ra: np.ndarray,
+    rb: np.ndarray,
+    width: float,
+    *,
+    span_tol: float = 0.30,
+    diff_tol: float = 0.50,
+    min_sep_bins: int = 11,
+):
+    """Extract circular local minima of opposing-wall span `ra + rb` in `[0, pi)`.
+
+    On asymmetric 1xN brick/plate receivers (flat outer wall vs curved R=1.6 mm center pin),
+    averaging off-axis rays biases the center by ~0.030 mm because the convex pin recedes
+    3.3x faster than the flat wall. Evaluating `diff = ra - rb` at the quadratic vertex of
+    each `span = ra + rb` local minimum cancels this off-axis curvature bias analytically.
+    """
+    half = len(ra)
+    d_theta = np.pi / float(half)
+    span = ra + rb
+    diff = ra - rb
+    raw: list[tuple[float, float, float]] = []
+
+    for i in range(half):
+        s1 = float(span[i])
+        d1 = float(diff[i])
+        if not (np.isfinite(s1) and np.isfinite(d1)):
+            continue
+        if abs(s1 - width) > span_tol or abs(d1) > diff_tol:
+            continue
+        # Across the 0 / pi seam, opposing rays swap (ra <-> rb), so span wraps evenly while diff flips sign.
+        if i == 0:
+            s0, d0 = float(span[half - 1]), -float(diff[half - 1])
+        else:
+            s0, d0 = float(span[i - 1]), float(diff[i - 1])
+        if i == half - 1:
+            s2, d2 = float(span[0]), -float(diff[0])
+        else:
+            s2, d2 = float(span[i + 1]), float(diff[i + 1])
+        if not (np.isfinite(s0) and np.isfinite(s2) and np.isfinite(d0) and np.isfinite(d2)):
+            continue
+        if s1 <= s0 and s1 <= s2 and (s1 < s0 or s1 < s2):
+            denom = s0 - 2.0 * s1 + s2
+            if denom > 1e-9:
+                delta_bin = float(np.clip(0.5 * (s0 - s2) / denom, -0.5, 0.5))
+                s_min = s1 - 0.25 * (s0 - s2) * delta_bin
+                d_min = d1 + 0.5 * delta_bin * (d2 - d0) + 0.5 * (delta_bin**2) * (d0 - 2.0 * d1 + d2)
+            else:
+                delta_bin = 0.0
+                s_min, d_min = s1, d1
+            if abs(s_min - width) <= span_tol and abs(d_min) <= diff_tol:
+                theta = float(ANGLE[i]) + delta_bin * d_theta
+                raw.append((theta, float(s_min), float(d_min)))
+
+    if not raw:
+        return []
+    min_sep_rad = float(min_sep_bins) * d_theta
+    kept: list[tuple[float, float, float]] = []
+    for theta, s_min, d_min in sorted(raw, key=lambda x: x[1]):
+        too_close = False
+        for kt, _, _ in kept:
+            ang_d = abs((theta - kt) % np.pi)
+            ang_d = min(ang_d, np.pi - ang_d)
+            if ang_d < min_sep_rad:
+                too_close = True
+                break
+        if not too_close:
+            kept.append((theta, s_min, d_min))
+    return kept
+
+
 def _refine_receiver_point(ray, center, normal, tangent, width: float, radii: np.ndarray) -> np.ndarray:
-    """Refine a receiver (`role=2`) port point via opposing walls, 3-tangent circle, and bottom-rim snap."""
+    """Refine a receiver (`role=2`) port point via opposing-span minima, 3-tangent circle, and bottom-rim snap."""
     frame = _ortho_basis(normal, tangent)
     if frame is None:
         return np.asarray(center, dtype=np.float32)
@@ -349,19 +419,12 @@ def _refine_receiver_point(ray, center, normal, tangent, width: float, radii: np
     if np.isfinite(width) and 2.0 <= float(width) <= 7.0:
         half = len(ANGLE) // 2
         ra, rb = radii[:half], radii[half:]
-        span = ra + rb
-        diff = ra - rb
-        valid = (
-            np.isfinite(ra)
-            & np.isfinite(rb)
-            & (np.abs(span - float(width)) <= 0.30)
-            & (np.abs(diff) <= 0.50)
-        )
-        if int(valid.sum()) >= 4:
-            ang = ANGLE[:half][valid]
+        minima = _extract_opposing_span_minima(ra, rb, float(width), span_tol=0.30, diff_tol=0.50)
+        if minima:
+            ang = np.array([m[0] for m in minima], dtype=np.float64)
+            b = 0.5 * np.array([m[2] for m in minima], dtype=np.float64)
             D = np.stack([np.cos(ang), np.sin(ang)], axis=1)
-            b = 0.5 * diff[valid]
-            # SVD projection centers both constrained axes (2D socket) or the single
+            # SVD projection centers both constrained axes (2D socket / 1xN ribbed end) or the single
             # constrained axis only (1xN open-slot receiver) without drifting along open axes.
             U, S, Vt = np.linalg.svd(D, full_matrices=False)
             keep_s = S >= 0.5
