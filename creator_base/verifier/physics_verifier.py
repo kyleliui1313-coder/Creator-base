@@ -149,6 +149,13 @@ class PlacementCheckResult:
     colliding_indices: list[int] = field(default_factory=list)
     grounded: bool = False
     reason: str = "ok"
+    compliant_indices: list[int] = field(default_factory=list)
+
+    @property
+    def regime(self) -> str:
+        if self.colliding_indices or self.reason.startswith("below_ground"):
+            return "illegal_penetration"
+        return "compliant_press_fit" if self.compliant_indices else "rigid"
 
 
 @dataclass
@@ -194,13 +201,13 @@ class PhysicsVerifier:
             self._connector_vocab is not None
             and pen > self.cfg.penetration_tolerance_mm
         ):
-            from creator_base.connectors.contact import mating_gap
+            from creator_base.connectors.contact import inspect_mating_gap
 
             vocab = self._connector_vocab
             if not (
                 0 <= a.vocab_index < len(vocab) and 0 <= b.vocab_index < len(vocab)
             ):
-                return pen, gap
+                return pen, gap, False
 
             def pose_key(part):
                 entry = vocab.get_by_index(part.vocab_index)
@@ -217,13 +224,14 @@ class PhysicsVerifier:
             if key not in self._mesh_gaps:
                 if len(self._mesh_gaps) >= 4096:
                     self._mesh_gaps.clear()
-                self._mesh_gaps[key] = mating_gap(
+                self._mesh_gaps[key] = inspect_mating_gap(
                     vocab, a, b, self.cfg.penetration_tolerance_mm
                 )
-            clearance = self._mesh_gaps[key]
+            info = self._mesh_gaps[key]
+            clearance = info["mesh_clearance_mm"]
             if clearance is not None:
-                return max(0., -clearance), max(0., clearance)
-        return pen, gap
+                return max(0., -clearance), max(0., clearance), info["regime"] == "compliant_press_fit"
+        return pen, gap, False
 
     def _broadphase_candidate_pairs(
         self,
@@ -291,6 +299,7 @@ class PhysicsVerifier:
         min_gap = float("inf")
         supports: list[int] = []
         collisions: list[int] = []
+        compliant: list[int] = []
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         active_count = 0
@@ -316,7 +325,9 @@ class PhysicsVerifier:
                     min_gap = approx_gap
                 continue
 
-            pen, gap = self._pair_gap(candidate, other, cand_obbs, other_obbs)
+            pen, gap, press_fit = self._pair_gap(candidate, other, cand_obbs, other_obbs)
+            if press_fit:
+                compliant.append(idx)
             if pen > max_pen:
                 max_pen = pen
             if gap < min_gap:
@@ -361,6 +372,7 @@ class PhysicsVerifier:
             colliding_indices=[],
             grounded=grounded,
             reason="ok",
+            compliant_indices=compliant,
         )
 
     def build_contact_graph(
@@ -380,7 +392,7 @@ class PhysicsVerifier:
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
-            pen, gap = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])
+            pen, gap, _ = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])
             if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
                 adj[i].append((j, 1))
                 adj[j].append((i, 1))
@@ -435,7 +447,7 @@ class PhysicsVerifier:
         max_pen = 0.0
         adj: dict[int, list[int]] = {i: [] for i in range(n)}
         for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
-            pen, gap = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])
+            pen, gap, _ = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])
             if pen > max_pen:
                 max_pen = pen
             if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:

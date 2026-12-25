@@ -2182,6 +2182,7 @@ def diagnose_stage1_pose(
     parallel_coaxial_count = 0
     non_stud_socket_l0_fail = 0
     l0_collision_skip_reasons: Counter[str] = Counter()
+    press_fits = []
     failure_cases: list[dict[str, Any]] = []
 
     evaluated = 0
@@ -2304,6 +2305,13 @@ def diagnose_stage1_pose(
                 l0_fail_l1_pass += 1
             else:
                 l0_fail_l1_fail += 1
+            if chk_l0.compliant_indices or chk_l1.compliant_indices:
+                press_fits.append({
+                    "set_id": str(rec.get("set_id", "")),
+                    "child_part_id": child_pid,
+                    "l0_prior_indices": chk_l0.compliant_indices,
+                    "l1_prior_indices": chk_l1.compliant_indices,
+                })
             l0_colliders: list[dict[str, Any]] = []
             if not chk_l0.valid:
                 if p_pilot_role is not None and c_pilot_role is not None:
@@ -2356,6 +2364,8 @@ def diagnose_stage1_pose(
                                     round(float(mesh_clr), 4) if mesh_clr is not None else None
                                 ),
                                 "skip_reason": skip_reason,
+                                "regime": fg.get("regime", "illegal_penetration"),
+                                "press_fit_gate": fg.get("press_fit_gate"),
                                 "axial_radial_gap_mm": fg.get("axial_radial_gap_mm"),
                                 "axial_whole_gap_mm": fg.get("axial_whole_gap_mm"),
                                 "axial_shoulder_bracket_mm": fg.get("axial_shoulder_bracket_mm"),
@@ -2562,6 +2572,7 @@ def diagnose_stage1_pose(
             "has_stud_socket_fine_check": True,
             "has_axial_fine_check": vocab.connector is not None,
             "l0_collision_skip_reasons": dict(sorted(l0_collision_skip_reasons.items())),
+            "compliant_press_fits": press_fits,
         },
         "L1_gt_all": _summarize(b_l1),
         "L2_gt_ports_model_pose": _summarize(b_l2),

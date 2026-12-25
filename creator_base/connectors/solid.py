@@ -70,7 +70,7 @@ def _occupancy(entry, rot, off, vertices, origin, dims, pitch):
     return ~outside, shell
 
 
-def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05):
+def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05, *, rib_contacts=None):
     """Signed grid estimate. Refuse oversize queries rather than coarsen the grid."""
     pitch = min(pitch, tolerance)
     if pitch <= 0:
@@ -95,6 +95,12 @@ def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05):
         # A bounded search suffices: distances above snap are not supports.
         dist = cKDTree(np.argwhere(sa)).query(np.argwhere(sb), distance_upper_bound=0.55 / pitch)[0]
         return min(0.6, float(dist.min()) * pitch)
+    if rib_contacts is not None:
+        # Remove only voxel witnesses within a sampled radial interference
+        # interval. Keep the original flood fill, including exterior flanges.
+        idx = np.argwhere(overlap & ~(sa & sb))
+        if len(idx):
+            overlap[tuple(idx.T)] &= ~rib_contacts(origin + idx * pitch, pitch)
     if not (overlap & ~(sa & sb)).any():
         return 0.0
     # The deepest sampled interior point supplies an overlap witness.

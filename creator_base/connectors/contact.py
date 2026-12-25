@@ -59,6 +59,70 @@ def _mesh_gap(base, child, rotation, offset, site, tolerance):
     return float(gaps[finite].min())
 
 
+def _press_fit_band(depths, start, end, exterior, interior, inner, center, axis, dirs, tolerance, report):
+    """Certify a slotted shell and return a mask for only the loaded ribs."""
+    gaps = interior - exterior
+    valid = np.isfinite(gaps)
+    loaded = gaps < -tolerance
+    rows = loaded.any(axis=1)
+    counts = valid.sum(axis=1)
+    # Weight the two ends of a split sleeve by physical length, not by the
+    # number of extra samples at mesh transitions. A slot can end mid-sleeve.
+    weights = np.diff(np.r_[start, (depths[1:] + depths[:-1]) / 2, end])
+    outer_hits = np.isfinite(exterior)
+    coverage = np.average(outer_hits[rows].mean(axis=1), weights=weights[rows])
+    fraction = (loaded[rows].sum(axis=1) / counts[rows]).max()
+    median = np.nanmedian(gaps[counts > 0], axis=1).min()
+    # A solid rod's first outward hit is the exterior itself. Require two
+    # distinct surfaces on every loaded ray and around most of each section.
+    wall = (inner > tolerance) & (inner < exterior - tolerance)
+    hollow = (wall[rows].sum(axis=1) / outer_hits[rows].sum(axis=1)).min()
+    report.update(
+        press_fit_coverage=float(coverage),
+        press_fit_max_fraction=float(fraction),
+        press_fit_min_median_mm=float(median),
+        press_fit_min_hollow_fraction=float(hollow),
+    )
+    if hollow < 0.9 or not wall[loaded].all():
+        report["press_fit_gate"] = "no_hollow_wall"
+        return None
+    if coverage >= 0.95 or not (~outer_hits[rows] & ~np.isfinite(inner[rows])).any():
+        report["press_fit_gate"] = "no_relief_slot"
+        return None
+    if fraction > 0.25 or median < -tolerance:
+        report["press_fit_gate"] = "broad_interference"
+        return None
+
+    def rib_contacts(points, pitch):
+        rel = points - center
+        z = rel @ axis
+        plane = rel - z[:, None] * axis
+        r = np.linalg.norm(plane, axis=1)
+        # Neighbouring angular samples bracket the voxel centre. Bound the
+        # mask in all three coordinates, including the rib's taper and ends.
+        theta = np.arctan2(plane @ np.cross(axis, dirs[0]), plane @ dirs[0])
+        direction = np.sign(np.cross(dirs[0], dirs[1]) @ axis)
+        k = np.floor(direction * theta * len(dirs) / (2 * np.pi)).astype(int)
+        half_diag = np.sqrt(3) * pitch / 2
+        mask = np.zeros(len(r), dtype=bool)
+        lower = np.searchsorted(depths, z - half_diag - 0.025)
+        upper = np.searchsorted(depths, z + half_diag + 0.025, side="right")
+        for step in range(int((upper - lower).max())):
+            h = np.minimum(lower + step, len(depths) - 1)
+            for col in (k % len(dirs), (k + 1) % len(dirs)):
+                mask |= (
+                    (np.abs(z - depths[h]) <= half_diag + 0.025)
+                    & rows[h]
+                    & wall[h, col]
+                    & (gaps[h, col] < -1e-4)
+                    & (r >= interior[h, col] - half_diag)
+                    & (r <= exterior[h, col] + half_diag)
+                )
+        return mask
+
+    return rib_contacts
+
+
 def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
     """Sample actual sections in the shaft frame. Check the entire solid separately."""
     from .sections import ANGLE
@@ -127,6 +191,35 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
                 offsets.append(float(direction * (planes[0][0] - planes[1][0])))
         if offsets:
             report["axial_end_gap_mm"] = min(offsets)
+    end_gap = report.get("axial_end_gap_mm")
+    if radial < -tolerance:
+        report["press_fit_gate"] = "outside_radial_range"
+        if site.get("kind") == "pin" and -0.12 <= radial < -0.05:
+            if end_gap is not None and end_gap < -tolerance:
+                report["press_fit_gate"] = "end_pressure"
+            else:
+                band = _press_fit_band(
+                    depths,
+                    start,
+                    end,
+                    exterior,
+                    interior,
+                    radii(va, shaft.mesh.faces, False),
+                    center,
+                    axis,
+                    dirs,
+                    tolerance,
+                    report,
+                )
+                if band is not None:
+                    outside = solid_gap(shaft, bore, rotation, offset, tolerance, rib_contacts=band)
+                    report["axial_outside_gap_mm"] = outside
+                    if outside is not None and outside >= -tolerance:
+                        report.update(regime="compliant_press_fit", press_fit_gate="passed")
+                        return 0.0
+                    report["press_fit_gate"] = (
+                        "outside_unresolved" if outside is None else "outside_penetration"
+                    )
     # The full test also covers material outside the radial probes, including flanges.
     whole = solid_gap(shaft, bore, rotation, offset, tolerance)
     report["axial_whole_gap_mm"] = whole
@@ -256,6 +349,7 @@ def inspect_mating_gap(vocab, first, second, tolerance):
     if gap is not None and not np.isfinite(gap):
         gap = None
     info["mesh_clearance_mm"] = gap
+    info.setdefault("regime", "rigid" if gap is not None and gap >= -tolerance else "illegal_penetration")
     reason = info["method"]
     if gap is not None:
         reason += "_penetration" if gap < -tolerance else "_passed"
