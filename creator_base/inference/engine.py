@@ -192,6 +192,161 @@ class Creator2AssemblyEngine:
             poses.append((pos, quat.copy(), app))
         return poses
 
+    @staticmethod
+    def _pilot_ports_compatible(port_a: dict, port_b: dict) -> bool:
+        """Pure-geometry Pilot port role/kind/width compatibility check (no part IDs, no Embree import)."""
+        ra = int(port_a.get("role", 0))
+        rb = int(port_b.get("role", 0))
+        if ra in (1, 2) and rb in (1, 2):
+            return ra != rb
+        a, b = port_a, port_b
+        if ra == 3:
+            a, b = b, a
+            ra, rb = rb, ra
+        if ra not in (4, 5) or rb != 3:
+            return False
+        ka = str(a.get("kind") or "")
+        kb = str(b.get("kind") or "")
+        expected_bore = {"pin": "round_bore", "axle": "cross_bore"}.get(ka)
+        if not expected_bore:
+            return True  # Unresolved shaft kind -> never falsely penalize
+        if kb == "unknown_bore" or not kb:
+            return True  # Unresolved bore kind -> keep eligible
+        if kb != expected_bore:
+            return False
+        wa = float(a.get("width", float("nan")))
+        wb = float(b.get("section_width", float("nan")))
+        if np.isfinite(wa) and np.isfinite(wb):
+            return abs(wa - wb) <= 0.4
+        return True
+
+    @staticmethod
+    def _mark_port_occupied(
+        occupied_ports: set[tuple[int, int]] | None,
+        instance_id: int,
+        entry: VocabPartEntry,
+        port_idx: int,
+    ) -> None:
+        """Record an explicitly used `(instance_id, port_idx)` plus any exact co-located axial twin."""
+        if occupied_ports is None or port_idx < 0:
+            return
+        inst = int(instance_id)
+        p_idx = int(port_idx)
+        occupied_ports.add((inst, p_idx))
+        pos_all = entry.active_anchors()[0]
+        n_ports = int(pos_all.shape[0])
+        if 0 <= p_idx < n_ports:
+            p0 = pos_all[p_idx].detach().cpu().numpy().astype(np.float64)
+            pts = pos_all.detach().cpu().numpy().astype(np.float64)
+            dists = np.linalg.norm(pts - p0[None, :], axis=1)
+            for j in np.flatnonzero(dists < 1e-3):
+                occupied_ports.add((inst, int(j)))
+
+    @staticmethod
+    def _encode_pilot_port_arrays(ports: list[dict]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Encode Pilot port list into vectorized `(roles, kind_codes, widths)` arrays in O(N)."""
+        n = len(ports)
+        roles = np.zeros(n, dtype=np.int8)
+        kinds = np.zeros(n, dtype=np.int8)
+        widths = np.full(n, np.nan, dtype=np.float32)
+        kind_map = {
+            "round_bore": 1,
+            "cross_bore": 2,
+            "unknown_bore": 3,
+            "pin": 4,
+            "axle": 5,
+        }
+        for i, p in enumerate(ports):
+            r = int(p.get("role", 0))
+            roles[i] = r
+            kinds[i] = kind_map.get(str(p.get("kind") or ""), 0)
+            w = p.get("section_width", np.nan) if r == 3 else p.get("width", np.nan)
+            try:
+                widths[i] = float(w)
+            except (TypeError, ValueError):
+                widths[i] = np.nan
+        return roles, kinds, widths
+
+    @classmethod
+    def _build_pair_bias(
+        cls,
+        parent_entry: VocabPartEntry,
+        child_entry: VocabPartEntry,
+        parent_instance_id: int,
+        occupied_ports: set[tuple[int, int]] | None,
+        occupied_port_penalty: float,
+        incompatible_pair_penalty: float,
+        device: torch.device,
+    ) -> tuple[torch.Tensor | None, np.ndarray | None, np.ndarray | None]:
+        """Build soft additive logit bias `[Np, Nc]` deprioritizing occupied & incompatible port pairs.
+
+        Vectorized over `[Np, Nc]` so large baseplates (700+ ports) execute in sub-millisecond time.
+        Never hard-masks ports to `-inf` so valid fallback or multi-contact geometries remain reachable.
+        """
+        n_p = int(parent_entry.active_anchors()[0].shape[0])
+        n_c = int(child_entry.active_anchors()[0].shape[0])
+        occ_mask: np.ndarray | None = None
+        compat_mask: np.ndarray | None = None
+        bias_np: np.ndarray | None = None
+
+        if occupied_ports:
+            occ_idx = [
+                p_i
+                for p_i in range(n_p)
+                if (int(parent_instance_id), p_i) in occupied_ports
+            ]
+            if occ_idx:
+                occ_mask = np.zeros(n_p, dtype=bool)
+                occ_mask[occ_idx] = True
+                if occupied_port_penalty > 0.0:
+                    bias_np = np.zeros((n_p, n_c), dtype=np.float32)
+                    bias_np[occ_mask, :] -= float(occupied_port_penalty)
+
+        if len(parent_entry.ports) == n_p and len(child_entry.ports) == n_c and n_p > 0 and n_c > 0:
+            rp, kp, wp = cls._encode_pilot_port_arrays(parent_entry.ports)
+            rc, kc, wc = cls._encode_pilot_port_arrays(child_entry.ports)
+            ra, rb = rp[:, None], rc[None, :]
+            ka, kb = kp[:, None], kc[None, :]
+            wa, wb = wp[:, None], wc[None, :]
+
+            stud_recv = ((ra == 1) & (rb == 2)) | ((ra == 2) & (rb == 1))
+            width_ok = (~np.isfinite(wa)) | (~np.isfinite(wb)) | (np.abs(wa - wb) <= 0.4)
+
+            # Shaft (parent role 4/5) <-> Bore (child role 3)
+            sb_ab = (
+                ((ra == 4) | (ra == 5))
+                & (rb == 3)
+                & width_ok
+                & (
+                    ((ka != 4) & (ka != 5))
+                    | (kb == 0)
+                    | (kb == 3)
+                    | ((ka == 4) & (kb == 1))
+                    | ((ka == 5) & (kb == 2))
+                )
+            )
+            # Bore (parent role 3) <-> Shaft (child role 4/5)
+            sb_ba = (
+                (ra == 3)
+                & ((rb == 4) | (rb == 5))
+                & width_ok
+                & (
+                    ((kb != 4) & (kb != 5))
+                    | (ka == 0)
+                    | (ka == 3)
+                    | ((kb == 4) & (ka == 1))
+                    | ((kb == 5) & (ka == 2))
+                )
+            )
+            compat_mask = stud_recv | sb_ab | sb_ba
+            if incompatible_pair_penalty > 0.0 and not bool(compat_mask.all()):
+                if bias_np is None:
+                    bias_np = np.zeros((n_p, n_c), dtype=np.float32)
+                bias_np[~compat_mask] -= float(incompatible_pair_penalty)
+
+        bias_t = torch.from_numpy(bias_np).to(device=device) if bias_np is not None else None
+        return bias_t, occ_mask, compat_mask
+
     def _predict_contact_poses_topk_detailed(
         self,
         summary_token: torch.Tensor,
@@ -200,6 +355,7 @@ class Creator2AssemblyEngine:
         parent_anchors: dict[str, torch.Tensor],
         child_anchors: dict[str, torch.Tensor],
         top_p_pairs: int = 4,
+        pair_bias: torch.Tensor | None = None,
     ) -> list[
         tuple[
             np.ndarray,
@@ -229,6 +385,7 @@ class Creator2AssemblyEngine:
                 child_anchor_type_logits=child_anchors["type_logits"],
                 child_anchor_feat=child_anchors["feat"],
                 top_p=max(1, int(top_p_pairs)),
+                pair_bias=pair_bias,
             )
         )
         scores_np = _scores.cpu().numpy()
@@ -242,7 +399,7 @@ class Creator2AssemblyEngine:
         p_idx_list = p_idx.cpu().tolist()
         c_idx_list = c_idx.cpu().tolist()
 
-        # Rank Top-P pairs by joint log-score: pair_logit + log(p_valid)
+        # Rank Top-P pairs by joint log-score: pair_logit (+ soft bias) + log(p_valid)
         order = sorted(
             range(len(p_idx_list)),
             key=lambda i: float(scores_np[i]) + float(np.log(max(float(pv_np[i]), 1e-4))),
@@ -423,6 +580,13 @@ class Creator2AssemblyEngine:
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
         failed_actions: set[tuple] | None = None,
+        occupied_ports: set[tuple[int, int]] | None = None,
+        occupied_port_penalty: float = 8.0,
+        incompatible_pair_penalty: float = 12.0,
+        adaptive_search: bool = False,
+        adaptive_max_focus: int = 6,
+        adaptive_max_vocab: int = 8,
+        adaptive_max_pairs: int = 16,
         enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
@@ -431,6 +595,9 @@ class Creator2AssemblyEngine:
         self.last_step_diagnostics = {
             "model_candidates_tried": 0,
             "skipped_failed_memory": 0,
+            "occupied_pair_candidates_tried": 0,
+            "incompatible_pair_candidates_tried": 0,
+            "occupied_ports_tracked": len(occupied_ports) if occupied_ports is not None else 0,
             "settled_accepts": 0,
             "settled_angle_shift_deg": None,
             "reject_penetration": 0,
@@ -438,9 +605,12 @@ class Creator2AssemblyEngine:
             "reject_floating": 0,
             "reject_below_ground": 0,
             "model_delta_mm_samples": [],
+            "accepted_search_tier": None,
             "accepted_focus_rank": None,
             "accepted_vocab_rank": None,
             "accepted_pair_rank": None,
+            "accepted_parent_port_idx": None,
+            "accepted_child_port_idx": None,
         }
         if len(self.vocab) == 0:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
@@ -739,11 +909,29 @@ class Creator2AssemblyEngine:
                             self.action_queue.push(ir)
                             return ir, critic
 
-        # 5. ADD (default or fallback): pure-model Top-F focus x Top-K vocab x Top-P port-pair search
+        # 5. ADD (default or fallback): pure-model tiered Top-F focus x Top-K vocab x Top-P port-pair search
         diag = self.last_step_diagnostics
-        f_k = max(1, min(int(top_f_focus), len(ctx.local_indices)))
-        top_focus_slots = torch.topk(local_focus_logits, k=f_k).indices.cpu().tolist()
-        p_k = max(1, int(top_p_pairs))
+        n_local_avail = len(ctx.local_indices)
+        n_vocab_avail = len(self.vocab)
+        f_base = max(1, min(int(top_f_focus), n_local_avail))
+        k_base = max(1, min(int(top_k_candidates), n_vocab_avail))
+        p_base = max(1, int(top_p_pairs))
+
+        if adaptive_search:
+            f_max = max(f_base, min(int(adaptive_max_focus), n_local_avail))
+            k_max = max(k_base, min(int(adaptive_max_vocab), n_vocab_avail))
+            p_max = max(p_base, int(adaptive_max_pairs))
+            search_tiers: list[tuple[int, int, int, int]] = [(0, f_base, k_base, p_base)]
+            if p_max > p_base:
+                search_tiers.append((1, f_base, k_base, p_max))
+            if f_max > f_base or k_max > k_base:
+                search_tiers.append((2, f_max, k_max, p_max))
+        else:
+            f_max, k_max, p_max = f_base, k_base, p_base
+            search_tiers = [(0, f_base, k_base, p_base)]
+
+        top_focus_slots = torch.topk(local_focus_logits, k=f_max).indices.cpu().tolist()
+        top_vocab_0_full = torch.topk(vocab_logits, k=k_max).indices.cpu().tolist()
 
         def _commit_valid(
             child_entry: VocabPartEntry,
@@ -757,6 +945,10 @@ class Creator2AssemblyEngine:
             f_rank: int | None = None,
             v_rank: int | None = None,
             p_rank: int | None = None,
+            search_tier: int | None = None,
+            parent_part_ref: AssemblyPartState | None = None,
+            parent_port_idx: int | None = None,
+            child_port_idx: int | None = None,
         ) -> tuple[AssemblyActionIR, tuple[float, float, float]]:
             cand_part = self._make_part_state(
                 entry=child_entry,
@@ -770,10 +962,24 @@ class Creator2AssemblyEngine:
                 subassembly_id=subassembly_id,
             )
             parts.append(cand_part)
+            if occupied_ports is not None:
+                if parent_part_ref is not None and parent_port_idx is not None:
+                    p_ent_ref = self.vocab.get_by_index(parent_part_ref.vocab_index)
+                    self._mark_port_occupied(
+                        occupied_ports, parent_part_ref.instance_id, p_ent_ref, parent_port_idx
+                    )
+                if child_port_idx is not None:
+                    self._mark_port_occupied(
+                        occupied_ports, cand_part.instance_id, child_entry, child_port_idx
+                    )
+                diag["occupied_ports_tracked"] = len(occupied_ports)
             self.last_placement_source = src_name
+            diag["accepted_search_tier"] = search_tier
             diag["accepted_focus_rank"] = f_rank
             diag["accepted_vocab_rank"] = v_rank
             diag["accepted_pair_rank"] = p_rank
+            diag["accepted_parent_port_idx"] = parent_port_idx
+            diag["accepted_child_port_idx"] = child_port_idx
             deps = [parts[i].step_placed for i in check.support_indices]
             ir = AssemblyActionIR(
                 step_id=step_id,
@@ -791,29 +997,37 @@ class Creator2AssemblyEngine:
             self.action_queue.push(ir)
             return ir, critic
 
-        # Prepare per-focus candidate metadata (reuse top-1 vocab/color; re-query vocab_color only if needed)
-        focus_bundles: list[tuple[int, AssemblyPartState, torch.Tensor, list[int], int, str]] = []
-        for f_rank, f_slot in enumerate(top_focus_slots):
-            f_slot_i = int(f_slot)
+        # Lazy per-focus metadata cache: extra focus slots pay zero compute unless Tier 2 runs
+        focus_cache: dict[int, tuple[AssemblyPartState, torch.Tensor, list[int], int, str]] = {}
+
+        def _get_focus_bundle(
+            f_rank: int,
+        ) -> tuple[AssemblyPartState, torch.Tensor, list[int], int, str]:
+            cached = focus_cache.get(f_rank)
+            if cached is not None:
+                return cached
+            f_slot_i = int(top_focus_slots[f_rank])
             p_part_f = parts[int(ctx.local_indices[f_slot_i])]
             f_feat_f = out.backbone.local_tokens[:, f_slot_i]
             if f_rank == 0:
-                v_indices_f = top_vocab_indices
+                v_indices_f = top_vocab_0_full
                 c_idx_f = color_idx
                 c_hex_f = color_hex
             else:
                 _, v_lg_f, c_lg_f = self.model.heads.vocab_color(
                     out.backbone.summary_token, f_feat_f, e_vocab=e_vocab
                 )
-                v_indices_f = torch.topk(v_lg_f[0], k=k).indices.cpu().tolist()
+                v_indices_f = torch.topk(v_lg_f[0], k=k_max).indices.cpu().tolist()
                 c_idx_f = int(torch.argmax(c_lg_f[0]).item())
                 c_hex_f = SEMANTIC_ROLE_COLORS[SEMANTIC_COLOR_ROLES[c_idx_f]]
-            focus_bundles.append((f_rank, p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f))
+            bundle = (p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f)
+            focus_cache[f_rank] = bundle
+            return bundle
 
         # Legacy connector-first path ONLY when allow_fallback=True and prefer_model_pose=False
         if allow_fallback and not prefer_model_pose and self.vocab.connector is not None:
-            f_rank, p_part_0, _, v_indices_0, c_idx_0, c_hex_0 = focus_bundles[0]
-            for v_rank, cand_vidx in enumerate(v_indices_0):
+            p_part_0, _, v_indices_0, c_idx_0, c_hex_0 = _get_focus_bundle(0)
+            for v_rank, cand_vidx in enumerate(v_indices_0[:k_base]):
                 child_entry = self.vocab.get_by_index(cand_vidx)
                 proposed = self.connector_pose(p_part_0, child_entry)
                 if proposed is None:
@@ -834,104 +1048,164 @@ class Creator2AssemblyEngine:
                 if check.valid:
                     return _commit_valid(
                         child_entry, c_idx_0, c_hex_0, "connector_align", pos_c, quat_c, app_c,
-                        check, f_rank=f_rank, v_rank=v_rank, p_rank=None,
+                        check, f_rank=0, v_rank=v_rank, p_rank=None,
                     )
 
-        # Pass 1: 100% pure-model Top-F focus x Top-K vocab x Top-P port-pair decoding
-        for f_rank, p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f in focus_bundles:
-            parent_anchors_f = self._pack_anchors(p_part_f.vocab_index)
-            for v_rank, cand_vidx in enumerate(v_indices_f):
-                child_entry = self.vocab.get_by_index(cand_vidx)
-                child_anchors = self._pack_anchors(cand_vidx)
-                proposals = self._predict_contact_poses_topk_detailed(
-                    summary_token=out.backbone.summary_token,
-                    focus_feat=f_feat_f,
-                    parent_part=p_part_f,
-                    parent_anchors=parent_anchors_f,
-                    child_anchors=child_anchors,
-                    top_p_pairs=p_k,
-                )
-                for p_rank, (
-                    pos_try,
-                    quat_try,
-                    app_try,
-                    _pv,
-                    dnorm_mm,
-                    pa_i,
-                    ca_i,
-                    pose_bin,
-                    cos_t,
-                    sin_t,
-                    delta_i,
-                ) in enumerate(proposals):
-                    action_key = (int(p_part_f.instance_id), int(cand_vidx), int(pa_i), int(ca_i), pose_bin)
-                    if failed_actions is not None and action_key in failed_actions:
-                        diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
-                        continue
-                    diag["model_candidates_tried"] = int(diag["model_candidates_tried"]) + 1
-                    diag["model_delta_mm_samples"].append(float(dnorm_mm))
-                    cand_part = self._make_part_state(
-                        entry=child_entry,
-                        instance_id=step_id,
-                        pos_mm=pos_try,
-                        quat_xyzw=quat_try,
-                        color_role=c_idx_f,
-                        color_hex=c_hex_f,
-                        step_placed=step_id,
-                        grounded=False,
-                        subassembly_id=subassembly_id,
-                    )
-                    check = self.verifier.check_placement(cand_part, parts)
-                    if check.valid:
-                        return _commit_valid(
-                            child_entry, c_idx_f, c_hex_f, "model_contact",
-                            pos_try, quat_try, app_try, check,
-                            f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
-                        )
-                    if enable_compliance_settling and check.reason.startswith("penetration"):
-                        settled = self.settle_contact_pose(
-                            parent_part=p_part_f,
-                            parent_anchors=parent_anchors_f,
+        # Pass 1: 100% pure-model tiered decoding (Tier 0 base -> Tier 1 Pair expand -> Tier 2 Focus/Vocab expand)
+        anchors_cache: dict[int, dict[str, torch.Tensor]] = {}
+        bias_cache: dict[
+            tuple[int, int], tuple[torch.Tensor | None, np.ndarray | None, np.ndarray | None]
+        ] = {}
+        seen_step_actions: set[tuple] = set()
+
+        def _get_anchors(v_idx: int) -> dict[str, torch.Tensor]:
+            anc = anchors_cache.get(v_idx)
+            if anc is None:
+                anc = self._pack_anchors(v_idx)
+                anchors_cache[v_idx] = anc
+            return anc
+
+        for tier_id, tier_f, tier_k, tier_p in search_tiers:
+            for f_rank in range(tier_f):
+                p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f = _get_focus_bundle(f_rank)
+                parent_entry_f = self.vocab.get_by_index(p_part_f.vocab_index)
+                parent_anchors_f = _get_anchors(p_part_f.vocab_index)
+                for v_rank, cand_vidx in enumerate(v_indices_f[:tier_k]):
+                    child_entry = self.vocab.get_by_index(cand_vidx)
+                    child_anchors = _get_anchors(cand_vidx)
+                    b_key = (int(p_part_f.instance_id), int(cand_vidx))
+                    if b_key not in bias_cache:
+                        bias_cache[b_key] = self._build_pair_bias(
+                            parent_entry=parent_entry_f,
                             child_entry=child_entry,
-                            child_anchors=child_anchors,
-                            p_a=pa_i,
-                            c_a=ca_i,
-                            cos_t=cos_t,
-                            sin_t=sin_t,
-                            delta_mm=delta_i,
-                            parts=parts,
-                            step_id=step_id,
+                            parent_instance_id=p_part_f.instance_id,
+                            occupied_ports=occupied_ports,
+                            occupied_port_penalty=occupied_port_penalty,
+                            incompatible_pair_penalty=incompatible_pair_penalty,
+                            device=self.device,
+                        )
+                    pair_bias, occ_mask, compat_mask = bias_cache[b_key]
+                    proposals = self._predict_contact_poses_topk_detailed(
+                        summary_token=out.backbone.summary_token,
+                        focus_feat=f_feat_f,
+                        parent_part=p_part_f,
+                        parent_anchors=parent_anchors_f,
+                        child_anchors=child_anchors,
+                        top_p_pairs=tier_p,
+                        pair_bias=pair_bias,
+                    )
+                    for p_rank, (
+                        pos_try,
+                        quat_try,
+                        app_try,
+                        _pv,
+                        dnorm_mm,
+                        pa_i,
+                        ca_i,
+                        pose_bin,
+                        cos_t,
+                        sin_t,
+                        delta_i,
+                    ) in enumerate(proposals):
+                        action_key = (
+                            int(p_part_f.instance_id),
+                            int(cand_vidx),
+                            int(pa_i),
+                            int(ca_i),
+                            pose_bin,
+                        )
+                        if action_key in seen_step_actions:
+                            continue
+                        seen_step_actions.add(action_key)
+                        if failed_actions is not None and action_key in failed_actions:
+                            diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
+                            continue
+                        diag["model_candidates_tried"] = int(diag["model_candidates_tried"]) + 1
+                        if occ_mask is not None and 0 <= pa_i < len(occ_mask) and bool(occ_mask[pa_i]):
+                            diag["occupied_pair_candidates_tried"] = (
+                                int(diag["occupied_pair_candidates_tried"]) + 1
+                            )
+                        if (
+                            compat_mask is not None
+                            and 0 <= pa_i < compat_mask.shape[0]
+                            and 0 <= ca_i < compat_mask.shape[1]
+                            and not bool(compat_mask[pa_i, ca_i])
+                        ):
+                            diag["incompatible_pair_candidates_tried"] = (
+                                int(diag["incompatible_pair_candidates_tried"]) + 1
+                            )
+                        diag["model_delta_mm_samples"].append(float(dnorm_mm))
+                        cand_part = self._make_part_state(
+                            entry=child_entry,
+                            instance_id=step_id,
+                            pos_mm=pos_try,
+                            quat_xyzw=quat_try,
                             color_role=c_idx_f,
                             color_hex=c_hex_f,
+                            step_placed=step_id,
+                            grounded=False,
                             subassembly_id=subassembly_id,
-                            max_angle_deg=settling_max_angle_deg,
                         )
-                        if settled is not None:
-                            pos_s, quat_s, app_s, chk_s, shift_deg = settled
-                            diag["settled_accepts"] = int(diag["settled_accepts"]) + 1
-                            diag["settled_angle_shift_deg"] = float(shift_deg)
+                        check = self.verifier.check_placement(cand_part, parts)
+                        if check.valid:
                             return _commit_valid(
-                                child_entry, c_idx_f, c_hex_f, "model_contact_settled",
-                                pos_s, quat_s, app_s, chk_s,
+                                child_entry, c_idx_f, c_hex_f, "model_contact",
+                                pos_try, quat_try, app_try, check,
                                 f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                search_tier=tier_id,
+                                parent_part_ref=p_part_f,
+                                parent_port_idx=pa_i,
+                                child_port_idx=ca_i,
                             )
-                    if failed_actions is not None:
-                        failed_actions.add(action_key)
-                    if check.reason.startswith("below_ground_plane"):
-                        diag["reject_below_ground"] = int(diag["reject_below_ground"]) + 1
-                    elif check.reason.startswith("penetration"):
-                        diag["reject_penetration"] = int(diag["reject_penetration"]) + 1
-                        if dnorm_mm > 0.1:
-                            diag["reject_penetration_delta_gt_0p1mm"] = (
-                                int(diag["reject_penetration_delta_gt_0p1mm"]) + 1
+                        if enable_compliance_settling and check.reason.startswith("penetration"):
+                            settled = self.settle_contact_pose(
+                                parent_part=p_part_f,
+                                parent_anchors=parent_anchors_f,
+                                child_entry=child_entry,
+                                child_anchors=child_anchors,
+                                p_a=pa_i,
+                                c_a=ca_i,
+                                cos_t=cos_t,
+                                sin_t=sin_t,
+                                delta_mm=delta_i,
+                                parts=parts,
+                                step_id=step_id,
+                                color_role=c_idx_f,
+                                color_hex=c_hex_f,
+                                subassembly_id=subassembly_id,
+                                max_angle_deg=settling_max_angle_deg,
                             )
-                    else:
-                        diag["reject_floating"] = int(diag["reject_floating"]) + 1
+                            if settled is not None:
+                                pos_s, quat_s, app_s, chk_s, shift_deg = settled
+                                diag["settled_accepts"] = int(diag["settled_accepts"]) + 1
+                                diag["settled_angle_shift_deg"] = float(shift_deg)
+                                return _commit_valid(
+                                    child_entry, c_idx_f, c_hex_f, "model_contact_settled",
+                                    pos_s, quat_s, app_s, chk_s,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                    search_tier=tier_id,
+                                    parent_part_ref=p_part_f,
+                                    parent_port_idx=pa_i,
+                                    child_port_idx=ca_i,
+                                )
+                        if failed_actions is not None:
+                            failed_actions.add(action_key)
+                        if check.reason.startswith("below_ground_plane"):
+                            diag["reject_below_ground"] = int(diag["reject_below_ground"]) + 1
+                        elif check.reason.startswith("penetration"):
+                            diag["reject_penetration"] = int(diag["reject_penetration"]) + 1
+                            if dnorm_mm > 0.1:
+                                diag["reject_penetration_delta_gt_0p1mm"] = (
+                                    int(diag["reject_penetration_delta_gt_0p1mm"]) + 1
+                                )
+                        else:
+                            diag["reject_floating"] = int(diag["reject_floating"]) + 1
 
         # Pass 2: Rule-based / connector fallback (strictly disabled when allow_fallback=False)
         if allow_fallback:
-            for f_rank, p_part_f, _, v_indices_f, c_idx_f, c_hex_f in focus_bundles:
-                for v_rank, cand_vidx in enumerate(v_indices_f):
+            for f_rank in range(f_base):
+                p_part_f, _, v_indices_f, c_idx_f, c_hex_f = _get_focus_bundle(f_rank)
+                for v_rank, cand_vidx in enumerate(v_indices_f[:k_base]):
                     child_entry = self.vocab.get_by_index(cand_vidx)
                     fb_poses: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
                     if prefer_model_pose and self.vocab.connector is not None:

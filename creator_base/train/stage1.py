@@ -2165,6 +2165,12 @@ def evaluate_stage1_rollout(
     top_p_pairs: int = 4,
     max_consecutive_stalls: int = 3,
     allow_fallback: bool = False,
+    occupied_port_penalty: float = 8.0,
+    incompatible_pair_penalty: float = 12.0,
+    adaptive_search: bool = True,
+    adaptive_max_focus: int = 6,
+    adaptive_max_vocab: int = 8,
+    adaptive_max_pairs: int = 16,
     enable_compliance_settling: bool = True,
     settling_max_angle_deg: float = 5.0,
     device: str = "cpu",
@@ -2174,8 +2180,9 @@ def evaluate_stage1_rollout(
 
     When `allow_fallback=False` (strict mode), ONLY placements predicted by the Stage 1 model
     (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x Top-P port pairs,
-    plus optional bounded <=5 deg local compliance settling on the model's chosen port pair)
-    and verified by `PhysicsVerifier` are accepted.
+    with optional soft occupancy/compatibility deprioritization, tiered pure-model expansion,
+    and optional bounded <=5 deg local compliance settling) and verified by `PhysicsVerifier`
+    are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -2195,6 +2202,9 @@ def evaluate_stage1_rollout(
     ep_model_direct: list[float] = []
     ep_model_settled: list[float] = []
     ep_fallback: list[float] = []
+    ep_tier0: list[float] = []
+    ep_tier1: list[float] = []
+    ep_tier2: list[float] = []
     ep_connected: list[float] = []
     ep_unique_parts: list[float] = []
     ep_bbox_spans: list[float] = []
@@ -2202,6 +2212,8 @@ def evaluate_stage1_rollout(
     ep_first_stall: list[float] = []
 
     total_tried = 0
+    total_occ_tried = 0
+    total_incompat_tried = 0
     rej_pen = 0
     rej_pen_delta_gt = 0
     rej_float = 0
@@ -2233,10 +2245,12 @@ def evaluate_stage1_rollout(
         direct_ok = 0
         settled_ok = 0
         fallback_ok = 0
+        tier_counts = [0, 0, 0]
         consec_stalls = 0
         first_stall_step = float(num_steps + 1)
         last_critic = (0.0, 0.0, 0.0)
         episode_failed: set[tuple] = set()
+        episode_occupied_ports: set[tuple[int, int]] = set()
 
         for step_id in range(1, int(num_steps) + 1):
             ir, last_critic = engine.step_build(
@@ -2250,11 +2264,20 @@ def evaluate_stage1_rollout(
                 allow_fallback=allow_fallback,
                 prefer_model_pose=True,
                 failed_actions=episode_failed,
+                occupied_ports=episode_occupied_ports,
+                occupied_port_penalty=occupied_port_penalty,
+                incompatible_pair_penalty=incompatible_pair_penalty,
+                adaptive_search=adaptive_search,
+                adaptive_max_focus=adaptive_max_focus,
+                adaptive_max_vocab=adaptive_max_vocab,
+                adaptive_max_pairs=adaptive_max_pairs,
                 enable_compliance_settling=enable_compliance_settling,
                 settling_max_angle_deg=settling_max_angle_deg,
             )
             diag = engine.last_step_diagnostics
             total_tried += int(diag.get("model_candidates_tried", 0))
+            total_occ_tried += int(diag.get("occupied_pair_candidates_tried", 0))
+            total_incompat_tried += int(diag.get("incompatible_pair_candidates_tried", 0))
             rej_pen += int(diag.get("reject_penetration", 0))
             rej_pen_delta_gt += int(diag.get("reject_penetration_delta_gt_0p1mm", 0))
             rej_float += int(diag.get("reject_floating", 0))
@@ -2278,6 +2301,9 @@ def evaluate_stage1_rollout(
                     direct_ok += 1
                 else:
                     settled_ok += 1
+                t_idx = diag.get("accepted_search_tier")
+                if t_idx is not None and 0 <= int(t_idx) <= 2:
+                    tier_counts[int(t_idx)] += 1
                 if diag.get("accepted_focus_rank") is not None:
                     acc_focus_ranks.append(float(diag["accepted_focus_rank"]))
                 if diag.get("accepted_vocab_rank") is not None:
@@ -2293,9 +2319,13 @@ def evaluate_stage1_rollout(
 
         ep_parts_placed.append(float(len(parts)))
         ep_steps_succeeded.append(float(steps_ok))
-        ep_model_direct.append(float(direct_ok) / max(float(num_steps), 1.0))
-        ep_model_settled.append(float(settled_ok) / max(float(num_steps), 1.0))
-        ep_fallback.append(float(fallback_ok) / max(float(num_steps), 1.0))
+        denom_steps = max(float(num_steps), 1.0)
+        ep_model_direct.append(float(direct_ok) / denom_steps)
+        ep_model_settled.append(float(settled_ok) / denom_steps)
+        ep_fallback.append(float(fallback_ok) / denom_steps)
+        ep_tier0.append(float(tier_counts[0]) / denom_steps)
+        ep_tier1.append(float(tier_counts[1]) / denom_steps)
+        ep_tier2.append(float(tier_counts[2]) / denom_steps)
         ep_connected.append(1.0 if asm_metrics.single_connected else 0.0)
         ep_unique_parts.append(float(len({p.part_id for p in parts})))
         ep_bbox_spans.append(span_mm)
@@ -2309,6 +2339,7 @@ def evaluate_stage1_rollout(
     port_counts = [int(vocab.get_by_index(i).active_anchors()[0].shape[0]) for i in range(n_vocab)]
     mean_direct = float(np.mean(ep_model_direct))
     mean_settled = float(np.mean(ep_model_settled))
+    denom_tried = max(float(total_tried), 1.0)
 
     return {
         "episodes": float(max(1, int(num_episodes))),
@@ -2316,9 +2347,15 @@ def evaluate_stage1_rollout(
         "allow_fallback": 1.0 if allow_fallback else 0.0,
         "enable_compliance_settling": 1.0 if enable_compliance_settling else 0.0,
         "settling_max_angle_deg": float(settling_max_angle_deg),
+        "adaptive_search": 1.0 if adaptive_search else 0.0,
+        "occupied_port_penalty": float(occupied_port_penalty),
+        "incompatible_pair_penalty": float(incompatible_pair_penalty),
         "top_f_focus": float(top_f_focus),
         "top_k_candidates": float(top_k_candidates),
         "top_p_pairs": float(top_p_pairs),
+        "adaptive_max_focus": float(adaptive_max_focus),
+        "adaptive_max_vocab": float(adaptive_max_vocab),
+        "adaptive_max_pairs": float(adaptive_max_pairs),
         "fine_mesh_ratio": float(n_with_mesh) / float(n_vocab),
         "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
         "max_ports_per_part": float(max(port_counts)) if port_counts else 0.0,
@@ -2331,12 +2368,19 @@ def evaluate_stage1_rollout(
         "model_direct_accept_rate": mean_direct,
         "model_settled_accept_rate": mean_settled,
         "model_total_accept_rate": mean_direct + mean_settled,
+        "tier0_accept_rate": float(np.mean(ep_tier0)),
+        "tier1_accept_rate": float(np.mean(ep_tier1)),
+        "tier2_accept_rate": float(np.mean(ep_tier2)),
         "fallback_rate": float(np.mean(ep_fallback)),
         "single_connected_rate": float(np.mean(ep_connected)),
         "mean_unique_parts": float(np.mean(ep_unique_parts)),
         "mean_bbox_span_mm": float(np.mean(ep_bbox_spans)),
         "first_stall_step_mean": float(np.mean(ep_first_stall)),
         "total_model_candidates_tried": float(total_tried),
+        "occupied_candidates_tried": float(total_occ_tried),
+        "occupied_candidates_tried_rate": float(total_occ_tried) / denom_tried,
+        "incompatible_candidates_tried": float(total_incompat_tried),
+        "incompatible_candidates_tried_rate": float(total_incompat_tried) / denom_tried,
         "mean_model_delta_mm": float(np.mean(delta_samples)) if delta_samples else 0.0,
         "reject_penetration_count": float(rej_pen),
         "reject_penetration_delta_gt_0p1mm_count": float(rej_pen_delta_gt),
