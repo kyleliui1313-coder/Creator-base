@@ -520,16 +520,38 @@ def assembly_decision_loss(
                 total = total + loss_pair
                 terms["contact_pair_ce"] = float(loss_pair.detach().item())
             if target_cos_sin is not None:
-                t_cs = F.normalize(target_cos_sin, p=2, dim=-1)
-                per_ang = 1.0 - (c.cos_sin * t_cs).sum(dim=-1)
+                t_cs = F.normalize(target_cos_sin, p=2, dim=-1, eps=1e-6)
+                pred_cs_cont = c.raw_cos_sin if c.raw_cos_sin is not None else c.cos_sin
+                per_ang = 1.0 - (pred_cs_cont * t_cs).sum(dim=-1)
                 loss_ang = _masked_mean(per_ang, pos_contact_mask)
                 total = total + loss_ang
                 terms["angle_cos"] = float(loss_ang.detach().item())
+                if c.angle_mode_logits is not None:
+                    card_cs = t_cs.new_tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]])
+                    dots = torch.matmul(t_cs, card_cs.transpose(0, 1))  # [B, 4]
+                    best_dot, best_card = dots.max(dim=-1)
+                    # Within 2.0 deg of a 90-deg cardinal (cos(2 deg) = 0.99939) -> cardinal class 0..3; else 4=free
+                    t_mode = torch.where(best_dot >= 0.99939, best_card, torch.full_like(best_card, 4))
+                    per_mode = F.cross_entropy(c.angle_mode_logits, t_mode, reduction="none")
+                    loss_mode = _masked_mean(per_mode, pos_contact_mask)
+                    total = total + 0.5 * loss_mode
+                    terms["angle_mode_ce"] = float(loss_mode.detach().item())
             if target_delta_mm is not None:
-                per_delta = F.smooth_l1_loss(c.delta_mm, target_delta_mm, reduction="none").mean(dim=-1)
+                pred_delta_cont = c.raw_delta_mm if c.raw_delta_mm is not None else c.delta_mm
+                per_delta = F.smooth_l1_loss(pred_delta_cont, target_delta_mm, reduction="none").mean(dim=-1)
                 loss_delta = _masked_mean(per_delta, pos_contact_mask)
                 total = total + 0.5 * loss_delta
                 terms["delta_l1"] = float(loss_delta.detach().item())
+                if c.zero_delta_logit is not None:
+                    t_zero = (torch.norm(target_delta_mm.float(), dim=-1) <= 0.05).to(
+                        dtype=c.zero_delta_logit.dtype
+                    )
+                    per_z = F.binary_cross_entropy_with_logits(
+                        c.zero_delta_logit, t_zero, reduction="none"
+                    )
+                    loss_z = _masked_mean(per_z, pos_contact_mask)
+                    total = total + 0.3 * loss_z
+                    terms["zero_delta_bce"] = float(loss_z.detach().item())
         if target_valid is not None:
             valid_sup_mask = needs_contact_mask & (target_valid >= -0.5)
             if valid_sup_mask.any():

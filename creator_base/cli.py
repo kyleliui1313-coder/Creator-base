@@ -266,6 +266,7 @@ def cmd_prep_stage1(args: argparse.Namespace) -> None:
         ldraw_dir=getattr(args, "ldraw_dir", None),
         connector=connector,
         allow_unassigned_sets=bool(getattr(args, "allow_unassigned_sets", False)),
+        filter_l0_physics=bool(getattr(args, "filter_l0_physics", False)),
         device=args.device,
         max_sets=args.max_sets,
         max_steps_per_set=args.max_steps_per_set,
@@ -375,6 +376,8 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         top_p_pairs=args.top_p,
         max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=False,
+        enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
+        settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
         export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
     )
@@ -389,6 +392,8 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         top_p_pairs=args.top_p,
         max_consecutive_stalls=args.max_consecutive_stalls,
         allow_fallback=True,
+        enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
+        settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
         export_dir=Path(args.export_dir) / "assisted" if args.export_dir else None,
     )
@@ -599,6 +604,11 @@ def main() -> None:
         action="store_true",
         help="Also include OMR sets not listed in Stage 0B metadata.json (default: strict inheritance only)",
     )
+    p_ps1.add_argument(
+        "--filter-l0-physics",
+        action="store_true",
+        help="Audit raw L0 OMR poses against PhysicsVerifier and drop dirty CAD-overlapping steps from train",
+    )
     p_ps1.add_argument("--device", type=str, default="cuda")
     p_ps1.add_argument("--max-sets", type=int, default=None)
     p_ps1.add_argument("--max-steps-per-set", type=int, default=128)
@@ -649,6 +659,13 @@ def main() -> None:
     p_r1.add_argument("--top-f", type=int, default=3)
     p_r1.add_argument("--top-p", type=int, default=4)
     p_r1.add_argument("--max-consecutive-stalls", type=int, default=3)
+    p_r1.add_argument(
+        "--compliance-settling",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable bounded <=5 deg local mechanical compliance settling on model-chosen port pairs (default: True)",
+    )
+    p_r1.add_argument("--settling-max-angle-deg", type=float, default=5.0)
     p_r1.add_argument("--max-vocab-parts", type=int, default=None)
     p_r1.add_argument("--device", type=str, default="cuda")
     p_r1.add_argument("--export-dir", type=str, default=None)

@@ -22,6 +22,10 @@ class ContactManifoldOutput:
     delta_mm: torch.Tensor       # [B, 3] bounded micro-displacement residual in mm
     p_valid_logit: torch.Tensor  # [B] neural physical validity logit
     p_valid: torch.Tensor        # [B] sigmoid validity probability in (0, 1)
+    angle_mode_logits: torch.Tensor | None = None  # [B, 5] {0, 90, 180, 270 deg, free_angle}
+    zero_delta_logit: torch.Tensor | None = None   # [B] flush zero-displacement gate logit
+    raw_cos_sin: torch.Tensor | None = None        # [B, 2] continuous angle prediction before mode lock
+    raw_delta_mm: torch.Tensor | None = None       # [B, 3] continuous delta prediction before flush gate
 
 
 @dataclass
@@ -141,7 +145,7 @@ class VocabColorHead(nn.Module):
 
 
 class ContactManifoldHead(nn.Module):
-    """Arbitrary-angle contact manifold head: 16x16 anchor pairing + (cosθ, sinθ, Δ) + p_valid."""
+    """Discrete-continuous arbitrary-angle contact manifold head: pairing + (mode/cosθ/sinθ, Δ) + p_valid."""
 
     def __init__(self, cfg: ActionHeadsConfig) -> None:
         super().__init__()
@@ -164,7 +168,7 @@ class ContactManifoldHead(nn.Module):
         )
         self.ctx_to_pair = nn.Linear(d * 2, h * 2)
 
-        # Continuous manifold regression conditioned on selected anchor pair + context
+        # Hybrid discrete-continuous manifold head conditioned on selected anchor pair + context
         self.manifold_mlp = nn.Sequential(
             RMSNorm(h * 2 + d),
             nn.Linear(h * 2 + d, h),
@@ -172,10 +176,43 @@ class ContactManifoldHead(nn.Module):
             nn.Linear(h, h // 2),
             nn.SiLU(),
         )
-        self.angle_head = nn.Linear(h // 2, 2)   # (cos_theta, sin_theta)
-        self.delta_head = nn.Linear(h // 2, 3)   # micro-displacement residual in mm
+        self.angle_head = nn.Linear(h // 2, 2)       # continuous (cos_theta, sin_theta) for arbitrary 360-deg
+        self.angle_mode_head = nn.Linear(h // 2, 5)  # {0, 90, 180, 270 deg, free_angle}
+        self.delta_head = nn.Linear(h // 2, 3)       # micro-displacement residual in mm
+        self.zero_delta_head = nn.Linear(h // 2, 1)  # exact flush zero-displacement gate
         # Explicitly conditions validity scoring on candidate (cos_sin, delta_mm / max_delta)
         self.valid_head = nn.Linear(h // 2 + 5, 1)
+        self.register_buffer(
+            "cardinal_cos_sin",
+            torch.tensor(
+                [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]],
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
+        # Legacy-checkpoint-safe default biases: prefer continuous prediction until trained
+        with torch.no_grad():
+            self.angle_mode_head.bias.copy_(torch.tensor([0.0, 0.0, 0.0, 0.0, 2.0]))
+            self.zero_delta_head.bias.fill_(-2.0)
+
+    def _compose_pose(
+        self,
+        raw_cos_sin: torch.Tensor,
+        raw_delta_mm: torch.Tensor,
+        angle_mode_logits: torch.Tensor,
+        zero_delta_logit: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compose exact cardinal lock / flush zero-delta in eval (pure ONNX ops), smooth in train."""
+        if self.training:
+            return raw_cos_sin, raw_delta_mm
+        mode_idx = torch.argmax(angle_mode_logits, dim=-1)
+        is_cardinal = (mode_idx < 4).unsqueeze(-1)
+        card_cs = self.cardinal_cos_sin.to(dtype=raw_cos_sin.dtype)[mode_idx.clamp(0, 3)]
+        cos_sin = torch.where(is_cardinal, card_cs, raw_cos_sin)
+
+        is_zero_delta = (zero_delta_logit > 0.0).unsqueeze(-1)
+        delta_mm = torch.where(is_zero_delta, torch.zeros_like(raw_delta_mm), raw_delta_mm)
+        return cos_sin, delta_mm
 
     def _pack_anchor(
         self,
@@ -237,9 +274,13 @@ class ContactManifoldHead(nn.Module):
             c_sel = torch.einsum("bij,bjh->bh", probs, c_emb)
 
         m_h = self.manifold_mlp(torch.cat([p_sel, c_sel, focus_feat], dim=-1))
-        raw_cs = self.angle_head(m_h)
-        cos_sin = F.normalize(raw_cs, p=2, dim=-1, eps=1e-6)
-        delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        raw_cos_sin = F.normalize(self.angle_head(m_h), p=2, dim=-1, eps=1e-6)
+        raw_delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        angle_mode_logits = self.angle_mode_head(m_h)
+        zero_delta_logit = self.zero_delta_head(m_h).squeeze(-1)
+        cos_sin, delta_mm = self._compose_pose(
+            raw_cos_sin, raw_delta_mm, angle_mode_logits, zero_delta_logit
+        )
 
         eval_cs = (
             F.normalize(candidate_cos_sin.to(dtype=m_h.dtype), p=2, dim=-1, eps=1e-6)
@@ -262,6 +303,10 @@ class ContactManifoldHead(nn.Module):
             delta_mm=delta_mm,
             p_valid_logit=p_valid_logit,
             p_valid=p_valid,
+            angle_mode_logits=angle_mode_logits,
+            zero_delta_logit=zero_delta_logit,
+            raw_cos_sin=raw_cos_sin,
+            raw_delta_mm=raw_delta_mm,
         )
 
     @torch.no_grad()
@@ -312,8 +357,13 @@ class ContactManifoldHead(nn.Module):
         c_sel = c_emb[0, c_idx]
         focus_rep = focus_feat[0:1].expand(k, -1)
         m_h = self.manifold_mlp(torch.cat([p_sel, c_sel, focus_rep], dim=-1))
-        cos_sin = F.normalize(self.angle_head(m_h), p=2, dim=-1, eps=1e-6)
-        delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        raw_cos_sin = F.normalize(self.angle_head(m_h), p=2, dim=-1, eps=1e-6)
+        raw_delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        angle_mode_logits = self.angle_mode_head(m_h)
+        zero_delta_logit = self.zero_delta_head(m_h).squeeze(-1)
+        cos_sin, delta_mm = self._compose_pose(
+            raw_cos_sin, raw_delta_mm, angle_mode_logits, zero_delta_logit
+        )
         scale_delta = max(float(self.cfg.max_delta_mm), 1e-4)
         valid_in = torch.cat([m_h, cos_sin, delta_mm / scale_delta], dim=-1)
         p_valid = torch.sigmoid(self.valid_head(valid_in).squeeze(-1))

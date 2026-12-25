@@ -192,7 +192,7 @@ class Creator2AssemblyEngine:
             poses.append((pos, quat.copy(), app))
         return poses
 
-    def _predict_contact_poses_topk(
+    def _predict_contact_poses_topk_detailed(
         self,
         summary_token: torch.Tensor,
         focus_feat: torch.Tensor,
@@ -200,12 +200,22 @@ class Creator2AssemblyEngine:
         parent_anchors: dict[str, torch.Tensor],
         child_anchors: dict[str, torch.Tensor],
         top_p_pairs: int = 4,
-    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int]]:
-        """Decode Top-P pure-model contact poses in a single vectorized pass over `pair_logits`.
-
-        Returns a list of `(child_pos, child_quat, approach, p_valid, delta_norm_mm, p_a, c_a)`
-        ranked strictly by the model's `pair_logits`.
-        """
+    ) -> list[
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            float,
+            float,
+            int,
+            int,
+            tuple[int, int, int, int],
+            float,
+            float,
+            np.ndarray,
+        ]
+    ]:
+        """Decode Top-P pure-model contact poses + raw `(cos_t, sin_t, delta_i)` for bounded settling."""
         p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid = (
             self.model.heads.contact_manifold.decode_topk_pairs(
                 summary_token=summary_token,
@@ -239,11 +249,11 @@ class Creator2AssemblyEngine:
             reverse=True,
         )
 
-        results: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int, tuple[int, int, int, int]]] = []
+        results = []
         for i in order:
             p_a = int(p_idx_list[i])
             c_a = int(c_idx_list[i])
-            delta_i = delta_np[i]
+            delta_i = delta_np[i].astype(np.float32)
             cos_t = float(cs_np[i, 0])
             sin_t = float(cs_np[i, 1])
             child_pos, child_quat, approach = contact_manifold_to_world_pose(
@@ -274,9 +284,110 @@ class Creator2AssemblyEngine:
                     p_a,
                     c_a,
                     pose_bin,
+                    cos_t,
+                    sin_t,
+                    delta_i,
                 )
             )
         return results
+
+    def _predict_contact_poses_topk(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_part: AssemblyPartState,
+        parent_anchors: dict[str, torch.Tensor],
+        child_anchors: dict[str, torch.Tensor],
+        top_p_pairs: int = 4,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int, tuple[int, int, int, int]]]:
+        """Decode Top-P pure-model contact poses in a single vectorized pass over `pair_logits`."""
+        return [
+            row[:8]
+            for row in self._predict_contact_poses_topk_detailed(
+                summary_token=summary_token,
+                focus_feat=focus_feat,
+                parent_part=parent_part,
+                parent_anchors=parent_anchors,
+                child_anchors=child_anchors,
+                top_p_pairs=top_p_pairs,
+            )
+        ]
+
+    def settle_contact_pose(
+        self,
+        *,
+        parent_part: AssemblyPartState,
+        parent_anchors: dict[str, torch.Tensor],
+        child_entry: VocabPartEntry,
+        child_anchors: dict[str, torch.Tensor],
+        p_a: int,
+        c_a: int,
+        cos_t: float,
+        sin_t: float,
+        delta_mm: np.ndarray,
+        parts: list[AssemblyPartState],
+        step_id: int,
+        color_role: int,
+        color_hex: str,
+        subassembly_id: str,
+        max_angle_deg: float = 5.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any, float] | None:
+        """Bounded local mechanical compliance settling strictly around the model's chosen port & angle.
+
+        Mimics passive wrist/finger compliance during insertion: NEVER changes parent part, child part,
+        or port pair `(p_a, c_a)`, and NEVER rotates beyond `max_angle_deg` from the predicted angle.
+        """
+        max_ang = max(0.0, float(max_angle_deg))
+        p_pos = parent_anchors["pos_mm"][0, p_a].cpu().numpy()
+        p_nrm = parent_anchors["normal"][0, p_a].cpu().numpy()
+        c_pos = child_anchors["pos_mm"][0, c_a].cpu().numpy()
+        c_nrm = child_anchors["normal"][0, c_a].cpu().numpy()
+        theta = float(np.arctan2(sin_t, cos_t))
+        zero_d = np.zeros(3, dtype=np.float32)
+
+        # Ordered strictly bounded probes: (candidate_theta_rad, shift_deg, candidate_delta)
+        probes: list[tuple[float, float, np.ndarray]] = []
+        if float(np.linalg.norm(delta_mm)) > 1e-4:
+            probes.append((theta, 0.0, zero_d))
+
+        if max_ang > 0.0:
+            nearest_90 = round(theta / (0.5 * np.pi)) * (0.5 * np.pi)
+            diff_90_deg = abs(
+                float(np.degrees(np.arctan2(np.sin(nearest_90 - theta), np.cos(nearest_90 - theta))))
+            )
+            if 1e-4 < diff_90_deg <= max_ang:
+                probes.append((float(nearest_90), diff_90_deg, zero_d))
+            for off_deg in (1.0, -1.0, 2.5, -2.5, 5.0, -5.0):
+                if abs(off_deg) <= max_ang + 1e-6:
+                    probes.append((theta + float(np.radians(off_deg)), abs(off_deg), zero_d))
+
+        for cand_theta, shift_deg, cand_d in probes:
+            pos_s, quat_s, app_s = contact_manifold_to_world_pose(
+                parent_pos_mm=parent_part.pos_mm,
+                parent_quat_xyzw=parent_part.quat_xyzw,
+                parent_anchor_pos_mm=p_pos,
+                parent_anchor_normal=p_nrm,
+                child_anchor_pos_mm=c_pos,
+                child_anchor_normal=c_nrm,
+                cos_theta=float(np.cos(cand_theta)),
+                sin_theta=float(np.sin(cand_theta)),
+                delta_mm=cand_d,
+            )
+            cand_part = self._make_part_state(
+                entry=child_entry,
+                instance_id=step_id,
+                pos_mm=pos_s,
+                quat_xyzw=quat_s,
+                color_role=color_role,
+                color_hex=color_hex,
+                step_placed=step_id,
+                grounded=False,
+                subassembly_id=subassembly_id,
+            )
+            chk = self.verifier.check_placement(cand_part, parts)
+            if chk.valid:
+                return pos_s, quat_s, app_s, chk, float(shift_deg)
+        return None
 
     def _predict_contact_pose(
         self,
@@ -316,12 +427,16 @@ class Creator2AssemblyEngine:
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
         failed_actions: set[tuple] | None = None,
+        enable_compliance_settling: bool = True,
+        settling_max_angle_deg: float = 5.0,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         self.last_placement_source = None
         self.last_step_diagnostics = {
             "model_candidates_tried": 0,
             "skipped_failed_memory": 0,
+            "settled_accepts": 0,
+            "settled_angle_shift_deg": None,
             "reject_penetration": 0,
             "reject_penetration_delta_gt_0p1mm": 0,
             "reject_floating": 0,
@@ -732,7 +847,7 @@ class Creator2AssemblyEngine:
             for v_rank, cand_vidx in enumerate(v_indices_f):
                 child_entry = self.vocab.get_by_index(cand_vidx)
                 child_anchors = self._pack_anchors(cand_vidx)
-                proposals = self._predict_contact_poses_topk(
+                proposals = self._predict_contact_poses_topk_detailed(
                     summary_token=out.backbone.summary_token,
                     focus_feat=f_feat_f,
                     parent_part=p_part_f,
@@ -740,7 +855,19 @@ class Creator2AssemblyEngine:
                     child_anchors=child_anchors,
                     top_p_pairs=p_k,
                 )
-                for p_rank, (pos_try, quat_try, app_try, _pv, dnorm_mm, pa_i, ca_i, pose_bin) in enumerate(proposals):
+                for p_rank, (
+                    pos_try,
+                    quat_try,
+                    app_try,
+                    _pv,
+                    dnorm_mm,
+                    pa_i,
+                    ca_i,
+                    pose_bin,
+                    cos_t,
+                    sin_t,
+                    delta_i,
+                ) in enumerate(proposals):
                     action_key = (int(p_part_f.instance_id), int(cand_vidx), int(pa_i), int(ca_i), pose_bin)
                     if failed_actions is not None and action_key in failed_actions:
                         diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
@@ -765,6 +892,33 @@ class Creator2AssemblyEngine:
                             pos_try, quat_try, app_try, check,
                             f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
                         )
+                    if enable_compliance_settling and check.reason.startswith("penetration"):
+                        settled = self.settle_contact_pose(
+                            parent_part=p_part_f,
+                            parent_anchors=parent_anchors_f,
+                            child_entry=child_entry,
+                            child_anchors=child_anchors,
+                            p_a=pa_i,
+                            c_a=ca_i,
+                            cos_t=cos_t,
+                            sin_t=sin_t,
+                            delta_mm=delta_i,
+                            parts=parts,
+                            step_id=step_id,
+                            color_role=c_idx_f,
+                            color_hex=c_hex_f,
+                            subassembly_id=subassembly_id,
+                            max_angle_deg=settling_max_angle_deg,
+                        )
+                        if settled is not None:
+                            pos_s, quat_s, app_s, chk_s, shift_deg = settled
+                            diag["settled_accepts"] = int(diag["settled_accepts"]) + 1
+                            diag["settled_angle_shift_deg"] = float(shift_deg)
+                            return _commit_valid(
+                                child_entry, c_idx_f, c_hex_f, "model_contact_settled",
+                                pos_s, quat_s, app_s, chk_s,
+                                f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                            )
                     if failed_actions is not None:
                         failed_actions.add(action_key)
                     if check.reason.startswith("below_ground_plane"):
