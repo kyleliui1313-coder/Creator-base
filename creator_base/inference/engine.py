@@ -337,18 +337,14 @@ class Creator2AssemblyEngine:
         Mimics passive wrist/finger compliance during insertion: NEVER changes parent part, child part,
         or port pair `(p_a, c_a)`, and NEVER rotates beyond `max_angle_deg` from the predicted angle.
         """
-        max_ang = max(0.0, float(max_angle_deg))
+        max_ang = min(5.0, max(0.0, float(max_angle_deg)))
         p_pos = parent_anchors["pos_mm"][0, p_a].cpu().numpy()
         p_nrm = parent_anchors["normal"][0, p_a].cpu().numpy()
         c_pos = child_anchors["pos_mm"][0, c_a].cpu().numpy()
         c_nrm = child_anchors["normal"][0, c_a].cpu().numpy()
         theta = float(np.arctan2(sin_t, cos_t))
-        zero_d = np.zeros(3, dtype=np.float32)
-
-        # Ordered strictly bounded probes: (candidate_theta_rad, shift_deg, candidate_delta)
-        probes: list[tuple[float, float, np.ndarray]] = []
-        if float(np.linalg.norm(delta_mm)) > 1e-4:
-            probes.append((theta, 0.0, zero_d))
+        # Keep the model's displacement. Only the spin about this port may change.
+        probes: list[tuple[float, float]] = []
 
         if max_ang > 0.0:
             nearest_90 = round(theta / (0.5 * np.pi)) * (0.5 * np.pi)
@@ -356,12 +352,12 @@ class Creator2AssemblyEngine:
                 float(np.degrees(np.arctan2(np.sin(nearest_90 - theta), np.cos(nearest_90 - theta))))
             )
             if 1e-4 < diff_90_deg <= max_ang:
-                probes.append((float(nearest_90), diff_90_deg, zero_d))
+                probes.append((float(nearest_90), diff_90_deg))
             for off_deg in (1.0, -1.0, 2.5, -2.5, 5.0, -5.0):
-                if abs(off_deg) <= max_ang + 1e-6:
-                    probes.append((theta + float(np.radians(off_deg)), abs(off_deg), zero_d))
+                if abs(off_deg) <= max_ang:
+                    probes.append((theta + float(np.radians(off_deg)), abs(off_deg)))
 
-        for cand_theta, shift_deg, cand_d in probes:
+        for cand_theta, shift_deg in probes:
             pos_s, quat_s, app_s = contact_manifold_to_world_pose(
                 parent_pos_mm=parent_part.pos_mm,
                 parent_quat_xyzw=parent_part.quat_xyzw,
@@ -371,7 +367,7 @@ class Creator2AssemblyEngine:
                 child_anchor_normal=c_nrm,
                 cos_theta=float(np.cos(cand_theta)),
                 sin_theta=float(np.sin(cand_theta)),
-                delta_mm=cand_d,
+                delta_mm=delta_mm,
             )
             cand_part = self._make_part_state(
                 entry=child_entry,
@@ -385,7 +381,7 @@ class Creator2AssemblyEngine:
                 subassembly_id=subassembly_id,
             )
             chk = self.verifier.check_placement(cand_part, parts)
-            if chk.valid:
+            if chk.valid and any(parts[i] is parent_part for i in chk.support_indices):
                 return pos_s, quat_s, app_s, chk, float(shift_deg)
         return None
 
@@ -427,7 +423,7 @@ class Creator2AssemblyEngine:
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
         failed_actions: set[tuple] | None = None,
-        enable_compliance_settling: bool = True,
+        enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""

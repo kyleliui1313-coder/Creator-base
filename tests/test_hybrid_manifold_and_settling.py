@@ -46,6 +46,18 @@ def test_hybrid_contact_manifold_cardinal_free_and_loss() -> None:
     assert out_default.angle_mode_logits is not None and out_default.angle_mode_logits.shape == (B, 5)
     assert out_default.zero_delta_logit is not None and out_default.zero_delta_logit.shape == (B,)
     assert out_default.raw_cos_sin is not None and out_default.raw_delta_mm is not None
+    torch.testing.assert_close(out_default.cos_sin, out_default.raw_cos_sin, rtol=0, atol=0)
+    torch.testing.assert_close(out_default.delta_mm, out_default.raw_delta_mm, rtol=0, atol=0)
+    legacy = {k: v for k, v in head.state_dict().items()
+              if not k.startswith(("angle_mode_head.", "zero_delta_head."))}
+    with torch.no_grad():
+        head.angle_mode_head.bias[0] = 50
+        head.zero_delta_head.bias.fill_(10)
+        head.zero_delta_head.weight.fill_(1)
+    head.load_state_dict(legacy, strict=True)
+    loaded = head(summary, focus, p_pos, p_nrm, p_tl, p_ft, c_pos, c_nrm, c_tl, c_ft, pa_idx, ca_idx)
+    for key in ("cos_sin", "delta_mm", "p_valid", "pair_logits"):
+        torch.testing.assert_close(getattr(loaded, key), getattr(out_default, key), rtol=0, atol=0)
     # With default biases (+2 on free_angle, -2 on zero_delta) and small weights, check exact composition helper:
     raw_cs = torch.tensor(
         [
@@ -147,7 +159,7 @@ def test_hybrid_contact_manifold_cardinal_free_and_loss() -> None:
     assert audit["total_inference"] <= 40_000_000
 
 
-def test_bounded_compliance_settling_accepts_small_jitter_rejects_large_error() -> None:
+def test_bounded_compliance_settling_accepts_small_jitter_rejects_large_error(monkeypatch) -> None:
     """Bounded settling resolves <=5 deg grazing jitter on chosen port pair, but never rescues >=30 deg errors."""
     torch.manual_seed(21)
     model = Creator2Model(Creator2Config()).eval()
@@ -234,6 +246,28 @@ def test_bounded_compliance_settling_accepts_small_jitter_rejects_large_error() 
     )
     assert refused is None
 
+    # A larger caller budget cannot expand the hard 5 degree bound. Verify
+    # every trial preserves the actual selected pair and the model's delta.
+    attempts = []
+    def trace(**kwargs):
+        attempts.append(kwargs)
+        return contact_manifold_to_world_pose(**kwargs)
+
+    monkeypatch.setattr("creator_base.inference.engine.contact_manifold_to_world_pose", trace)
+    delta = np.array([0.2, -0.1, 0.3], dtype=np.float32)
+    engine.settle_contact_pose(
+        parent_part=p0, parent_anchors=p_anc, child_entry=e_child, child_anchors=c_anc,
+        p_a=0, c_a=0, cos_t=math.cos(th_bad), sin_t=math.sin(th_bad), delta_mm=delta,
+        parts=parts, step_id=2, color_role=0, color_hex="#e85d19", subassembly_id="root",
+        max_angle_deg=90,
+    )
+    assert attempts
+    for probe in attempts:
+        assert abs(math.degrees(math.atan2(probe["sin_theta"], probe["cos_theta"]) - th_bad)) <= 5.000001
+        np.testing.assert_array_equal(probe["delta_mm"], delta)
+        np.testing.assert_array_equal(probe["parent_anchor_pos_mm"], p_anc["pos_mm"][0,0].numpy())
+        np.testing.assert_array_equal(probe["child_anchor_pos_mm"], c_anc["pos_mm"][0,0].numpy())
+
 
 def test_l0_physics_hygiene_filter_drops_dirty_train_keeps_val_test() -> None:
     """filter_steps_l0_physics removes CAD-overlapping steps from train while keeping val/test intact."""
@@ -278,3 +312,7 @@ def test_l0_physics_hygiene_filter_drops_dirty_train_keeps_val_test() -> None:
     assert len(kept_val) == 2
     assert [r["l0_physics_valid"] for r in kept_val] == [True, False]
     assert audit_val["checked"] == 2 and audit_val["passed"] == 1 and audit_val["filtered"] == 0
+
+    floating = dict(good_step, child_pos_mm=np.array([0., base_y + 30., 0.], dtype=np.float32))
+    kept, audit = filter_steps_l0_physics([floating], bank, vocab, verifier, filter_failures=True)
+    assert len(kept) == 1 and not kept[0]["l0_physics_valid"] and audit["filtered"] == 0

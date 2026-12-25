@@ -192,8 +192,25 @@ class ContactManifoldHead(nn.Module):
         )
         # Legacy-checkpoint-safe default biases: prefer continuous prediction until trained
         with torch.no_grad():
+            self.angle_mode_head.weight.zero_()
+            self.zero_delta_head.weight.zero_()
             self.angle_mode_head.bias.copy_(torch.tensor([0.0, 0.0, 0.0, 0.0, 2.0]))
             self.zero_delta_head.bias.fill_(-2.0)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Legacy checkpoints omit both gates. Reset even a reused, trained
+        # module. Do not conceal missing keys in a partial hybrid checkpoint.
+        names = ("angle_mode_head.weight", "angle_mode_head.bias",
+                 "zero_delta_head.weight", "zero_delta_head.bias")
+        if prefix + "angle_head.weight" in state_dict and not any(prefix + k in state_dict for k in names):
+            for name in names:
+                value = torch.zeros_like(self.get_parameter(name))
+                if name == "angle_mode_head.bias":
+                    value[-1] = 2.0
+                elif name == "zero_delta_head.bias":
+                    value.fill_(-2.0)
+                state_dict[prefix + name] = value
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _compose_pose(
         self,

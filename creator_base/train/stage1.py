@@ -1277,7 +1277,7 @@ def filter_steps_l0_physics(
         else:
             r_key = str(chk.reason).split("(")[0].strip() or "invalid"
             reasons[r_key] += 1
-            if filter_failures:
+            if filter_failures and chk.colliding_indices:
                 filtered += 1
             else:
                 kept.append(rec_out)
@@ -2032,6 +2032,7 @@ def evaluate_stage1_rollout(
         raise ValueError("DynamicPartVocab must contain at least one registered part.")
 
     ep_parts_placed: list[float] = []
+    settling_max_angle_deg = min(5.0, max(0.0, float(settling_max_angle_deg)))
     ep_steps_succeeded: list[float] = []
     ep_model_direct: list[float] = []
     ep_model_settled: list[float] = []
@@ -2166,6 +2167,8 @@ def evaluate_stage1_rollout(
         "mean_ports_per_part": float(np.mean(port_counts)) if port_counts else 0.0,
         "mean_parts_placed": float(np.mean(ep_parts_placed)),
         "mean_steps_succeeded": float(np.mean(ep_steps_succeeded)),
+        "full_episode_success_rate": float(np.mean(np.asarray(ep_steps_succeeded) == num_steps)),
+        "completed_episodes": int(sum(x == num_steps for x in ep_steps_succeeded)),
         "completion_rate": float(np.mean(ep_steps_succeeded)) / max(float(num_steps), 1.0),
         "model_direct_accept_rate": mean_direct,
         "model_settled_accept_rate": mean_settled,

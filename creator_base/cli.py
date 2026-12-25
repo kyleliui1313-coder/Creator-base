@@ -381,7 +381,7 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         device=args.device,
         export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
     )
-    assisted = evaluate_stage1_rollout(
+    assisted = None if getattr(args, "strict_only", False) else evaluate_stage1_rollout(
         model=model,
         vocab=vocab,
         num_episodes=args.episodes,
@@ -665,6 +665,7 @@ def main() -> None:
         default=True,
         help="Enable bounded <=5 deg local mechanical compliance settling on model-chosen port pairs (default: True)",
     )
+    p_r1.add_argument("--strict-only", action="store_true", help="Skip the separate fallback-assisted run")
     p_r1.add_argument("--settling-max-angle-deg", type=float, default=5.0)
     p_r1.add_argument("--max-vocab-parts", type=int, default=None)
     p_r1.add_argument("--device", type=str, default="cuda")
