@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Any, Iterable
 
 import torch
 from torch.optim import AdamW, Optimizer
@@ -85,7 +85,7 @@ class Muon(Optimizer):
 
 
 class MuonAdamW:
-    """Hybrid optimizer pairing Muon (2D hidden linear matrices) with AdamW (1D/conv/head/emb)."""
+    """Hybrid optimizer pairing Muon (2D hidden linear matrices) with AdamW (1D/conv/head/emb/vision)."""
 
     def __init__(
         self,
@@ -93,26 +93,78 @@ class MuonAdamW:
         muon_lr: float = 1e-2,
         adamw_lr: float = 3e-4,
         weight_decay: float = 0.01,
+        vision_backbone_lr: float | None = None,
     ) -> None:
-        self.muon_lr = muon_lr
-        self.adamw_lr = adamw_lr
-        self.weight_decay = weight_decay
+        self.muon_lr = float(muon_lr)
+        self.adamw_lr = float(adamw_lr)
+        self.vision_backbone_lr = (
+            float(vision_backbone_lr) if vision_backbone_lr is not None else float(adamw_lr) * 0.25
+        )
+        self.weight_decay = float(weight_decay)
         self._tracked_ids: set[int] = set()
 
-        muon_params, adamw_params = self._partition_named_params(model.named_parameters())
-        self.muon = Muon(muon_params, lr=muon_lr, weight_decay=weight_decay) if muon_params else None
-        self.adamw = AdamW(adamw_params, lr=adamw_lr, weight_decay=weight_decay) if adamw_params else None
+        muon_params, adamw_params, vision_bb_params = self._partition_named_params(
+            model.named_parameters()
+        )
+        self.muon = (
+            Muon(
+                [
+                    {
+                        "params": muon_params,
+                        "lr": self.muon_lr,
+                        "base_lr": self.muon_lr,
+                        "weight_decay": self.weight_decay,
+                        "group_name": "muon",
+                    }
+                ],
+                lr=self.muon_lr,
+                weight_decay=self.weight_decay,
+            )
+            if muon_params
+            else None
+        )
+        adamw_groups: list[dict] = []
+        if adamw_params:
+            adamw_groups.append(
+                {
+                    "params": adamw_params,
+                    "lr": self.adamw_lr,
+                    "base_lr": self.adamw_lr,
+                    "weight_decay": self.weight_decay,
+                    "group_name": "adamw",
+                }
+            )
+        if vision_bb_params:
+            adamw_groups.append(
+                {
+                    "params": vision_bb_params,
+                    "lr": self.vision_backbone_lr,
+                    "base_lr": self.vision_backbone_lr,
+                    "weight_decay": self.weight_decay,
+                    "group_name": "vision_backbone",
+                }
+            )
+        self.adamw = (
+            AdamW(adamw_groups, lr=self.adamw_lr, weight_decay=self.weight_decay)
+            if adamw_groups
+            else None
+        )
 
     def _partition_named_params(
         self,
         named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
-    ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter]]:
+    ) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[torch.nn.Parameter]]:
         muon_params: list[torch.nn.Parameter] = []
         adamw_params: list[torch.nn.Parameter] = []
+        vision_bb_params: list[torch.nn.Parameter] = []
         for name, p in named_parameters:
             if not p.requires_grad or id(p) in self._tracked_ids:
                 continue
             self._tracked_ids.add(id(p))
+            # Never send pretrained ConvNeXt-Pico pwconv1/2 weights into Muon orthogonalized steps!
+            if name.startswith("vision_stem.backbone.") or ".vision_stem.backbone." in name:
+                vision_bb_params.append(p)
+                continue
             is_hidden_matrix = (
                 p.ndim == 2
                 and min(p.shape) >= 64
@@ -124,7 +176,7 @@ class MuonAdamW:
                 muon_params.append(p)
             else:
                 adamw_params.append(p)
-        return muon_params, adamw_params
+        return muon_params, adamw_params, vision_bb_params
 
     def add_parameters(
         self,
@@ -132,31 +184,69 @@ class MuonAdamW:
         lr_scale: float = 1.0,
     ) -> int:
         """Append newly unfrozen parameters without wiping existing optimizer states."""
-        muon_new, adamw_new = self._partition_named_params(named_parameters)
+        muon_new, adamw_new, vision_bb_new = self._partition_named_params(named_parameters)
         if muon_new:
+            lr_m = self.muon_lr * float(lr_scale)
+            grp_m = {
+                "params": muon_new,
+                "lr": lr_m,
+                "base_lr": lr_m,
+                "weight_decay": self.weight_decay,
+                "group_name": "muon",
+            }
             if self.muon is None:
-                self.muon = Muon(muon_new, lr=self.muon_lr * lr_scale, weight_decay=self.weight_decay)
+                self.muon = Muon([grp_m], lr=lr_m, weight_decay=self.weight_decay)
             else:
-                self.muon.add_param_group(
-                    {"params": muon_new, "lr": self.muon_lr * lr_scale, "weight_decay": self.weight_decay}
-                )
+                self.muon.add_param_group(grp_m)
         if adamw_new:
+            lr_a = self.adamw_lr * float(lr_scale)
+            grp_a = {
+                "params": adamw_new,
+                "lr": lr_a,
+                "base_lr": lr_a,
+                "weight_decay": self.weight_decay,
+                "group_name": "adamw",
+            }
             if self.adamw is None:
-                self.adamw = AdamW(adamw_new, lr=self.adamw_lr * lr_scale, weight_decay=self.weight_decay)
+                self.adamw = AdamW([grp_a], lr=lr_a, weight_decay=self.weight_decay)
             else:
-                self.adamw.add_param_group(
-                    {"params": adamw_new, "lr": self.adamw_lr * lr_scale, "weight_decay": self.weight_decay}
-                )
-        return len(muon_new) + len(adamw_new)
+                self.adamw.add_param_group(grp_a)
+        if vision_bb_new:
+            lr_v = self.vision_backbone_lr * float(lr_scale)
+            grp_v = {
+                "params": vision_bb_new,
+                "lr": lr_v,
+                "base_lr": lr_v,
+                "weight_decay": self.weight_decay,
+                "group_name": "vision_backbone",
+            }
+            if self.adamw is None:
+                self.adamw = AdamW([grp_v], lr=lr_v, weight_decay=self.weight_decay)
+            else:
+                self.adamw.add_param_group(grp_v)
+        return len(muon_new) + len(adamw_new) + len(vision_bb_new)
 
     def scale_lr(self, factor: float) -> None:
         """Scale learning rates across all existing parameter groups without losing state."""
-        self.muon_lr *= factor
-        self.adamw_lr *= factor
+        f = float(factor)
+        self.muon_lr *= f
+        self.adamw_lr *= f
+        self.vision_backbone_lr *= f
         for opt in (self.muon, self.adamw):
             if opt is not None:
                 for g in opt.param_groups:
-                    g["lr"] *= factor
+                    g["lr"] *= f
+                    if "base_lr" in g:
+                        g["base_lr"] *= f
+
+    def apply_lr_factor(self, factor: float) -> None:
+        """Set each param group's `lr = group['base_lr'] * factor` (safe across dynamic unfreezes)."""
+        f = float(factor)
+        for opt in (self.muon, self.adamw):
+            if opt is not None:
+                for g in opt.param_groups:
+                    base = float(g.get("base_lr", g["lr"]))
+                    g["lr"] = base * f
 
     @property
     def param_groups(self) -> list[dict]:
@@ -174,21 +264,90 @@ class MuonAdamW:
         if self.adamw is not None:
             self.adamw.zero_grad(set_to_none=set_to_none)
 
+    def _active_optimizers(self) -> list[torch.optim.Optimizer]:
+        active: list[torch.optim.Optimizer] = []
+        for opt in (self.muon, self.adamw):
+            if opt is None:
+                continue
+            if any(p.grad is not None for g in opt.param_groups for p in g["params"]):
+                active.append(opt)
+        return active
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "muon": self.muon.state_dict() if self.muon is not None else None,
+            "adamw": self.adamw.state_dict() if self.adamw is not None else None,
+            "muon_lr": float(self.muon_lr),
+            "adamw_lr": float(self.adamw_lr),
+            "vision_backbone_lr": float(self.vision_backbone_lr),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("muon") is not None and self.muon is not None:
+            self.muon.load_state_dict(state["muon"])
+        if state.get("adamw") is not None and self.adamw is not None:
+            self.adamw.load_state_dict(state["adamw"])
+        if "muon_lr" in state:
+            self.muon_lr = float(state["muon_lr"])
+        if "adamw_lr" in state:
+            self.adamw_lr = float(state["adamw_lr"])
+        if "vision_backbone_lr" in state:
+            self.vision_backbone_lr = float(state["vision_backbone_lr"])
+
     def unscale_(self, scaler: torch.amp.GradScaler) -> None:
-        if self.muon is not None:
-            scaler.unscale_(self.muon)
-        if self.adamw is not None:
-            scaler.unscale_(self.adamw)
+        for opt in self._active_optimizers():
+            scaler.unscale_(opt)
+
+    def clip_and_step(
+        self,
+        max_grad_norm: float,
+        scaler: torch.amp.GradScaler | None = None,
+    ) -> bool:
+        """Atomically unscale, check finiteness across both sub-optimizers, clip, and step.
+
+        Prevents two critical FP16 dual-optimizer bugs:
+          1. Never lets a NaN/Inf in one sub-optimizer poison finite grads in the other via joint
+             `clip_grad_norm_`, and never steps one sub-optimizer while skipping the other.
+          2. Never calls `scaler.unscale_`/`scaler.step` on a sub-optimizer with zero grads
+             (avoids `AssertionError: No inf checks were recorded for this optimizer`).
+        """
+        active_opts = self._active_optimizers()
+        if not active_opts:
+            return False
+
+        active_params = [
+            p for opt in active_opts for g in opt.param_groups for p in g["params"] if p.grad is not None
+        ]
+        if scaler is not None:
+            for opt in active_opts:
+                scaler.unscale_(opt)
+            norms = torch.stack([p.grad.detach().float().norm(2) for p in active_params])
+            total_norm = torch.linalg.vector_norm(norms)
+            if not bool(torch.isfinite(total_norm)):
+                # Skip BOTH sub-optimizers atomically and back off GradScaler without poisoning grads
+                cur_scale = float(scaler.get_scale())
+                backoff = float(scaler.get_backoff_factor())
+                scaler.update(new_scale=max(cur_scale * backoff, 1.0))
+                return False
+            torch.nn.utils.clip_grad_norm_(active_params, max_grad_norm)
+            for opt in active_opts:
+                scaler.step(opt)
+            scaler.update()
+            return True
+
+        torch.nn.utils.clip_grad_norm_(active_params, max_grad_norm)
+        for opt in active_opts:
+            opt.step()
+        return True
 
     def step(self, scaler: torch.amp.GradScaler | None = None) -> None:
+        active_opts = self._active_optimizers()
+        if not active_opts:
+            return
         if scaler is not None:
-            if self.muon is not None:
-                scaler.step(self.muon)
-            if self.adamw is not None:
-                scaler.step(self.adamw)
+            for opt in active_opts:
+                scaler.step(opt)
             scaler.update()
         else:
-            if self.muon is not None:
-                self.muon.step()
-            if self.adamw is not None:
-                self.adamw.step()
+            for opt in active_opts:
+                opt.step()

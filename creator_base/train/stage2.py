@@ -1,0 +1,1118 @@
+"""Stage 2A Multimodal Vision SFT: offline multi-view rendering, streaming dataset,
+two-phase training (adapter warmup -> discriminative-LR joint fine-tune), and 5-way
+anti-shortcut Visual Lift evaluation.
+
+Hardware-engineered for RTX 3060 12 GB VRAM + 16 GB Windows RAM:
+  - Offline pure-NumPy Z-buffer rendering (0 OpenGL/Blender deps, ~270 MB JPEG q95 on SSD)
+  - Zero persistent image caching in RAM (streamed via Pillow on demand)
+  - Shared Stage1PartBank across splits + optional in-process threaded prefetcher (no Windows spawn bloat)
+  - Mixed V=4 canonical + V=1 single-view batches + per-sample blind-box dropout
+  - Strict zero-leakage split inheritance from Stage 1 (`runs/stage1b_data`)
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import queue
+import threading
+from collections import Counter
+from pathlib import Path
+from typing import Any, Iterator, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from creator_base.geometry.kinematics import quat_to_rotmat_np, rotmat_to_quat_np
+from creator_base.geometry.mesh_io import TriangleMesh, load_mesh, make_box_mesh
+from creator_base.geometry.stage0b_contacts import parse_ldraw_assembly
+from creator_base.train.losses import assembly_decision_loss
+from creator_base.train.omr_steps import (
+    _LDRAW_CARBON_STRUCTURAL,
+    _LDRAW_GLASS,
+    _LDRAW_HEADLIGHT,
+    _LDRAW_INTERIOR,
+    _LDRAW_TAILLIGHT,
+    ldraw_color_to_semantic_role,
+)
+from creator_base.train.stage1 import (
+    Stage1PartBank,
+    Stage1SequenceDataset,
+    _parse_omr_placed_sequence,
+    collate_stage1_batch,
+)
+from creator_base.train.stages import (
+    Stage2VisionSFTTrainer,
+    ZeroLeakageFilter,
+    _make_autocast,
+    _to_device,
+)
+from creator_base.vision.renderer import (
+    DomainRandomizationConfig,
+    ldraw_color_to_rgb,
+    load_rgb_image_tensor,
+    render_assembly_multiview,
+    save_rgb_jpeg,
+    transform_camera_params_se3,
+)
+
+
+def _index_omr_files(omr_dir: Path) -> dict[str, Path]:
+    """Map OMR `set_id` (matching `ZeroLeakageFilter.set_key`) -> `.mpd`/`.ldr` path case-insensitively."""
+    mapping: dict[str, Path] = {}
+    all_files = sorted(
+        p for p in omr_dir.rglob("*") if p.is_file() and p.suffix.lower() in {".mpd", ".ldr"}
+    )
+    for p in all_files:
+        for key in (ZeroLeakageFilter.set_key(p.name), p.stem.lower(), p.stem):
+            if key and key not in mapping:
+                mapping[key] = p
+    return mapping
+
+
+def _resolve_part_mesh(
+    part_id: str,
+    ldraw_dir: Path | None,
+    part_bank: Stage1PartBank,
+    mesh_cache: dict[str, TriangleMesh],
+) -> TriangleMesh:
+    """Load and cache a part's local-frame TriangleMesh (falling back to OBB box if mesh absent)."""
+    if part_id in mesh_cache:
+        return mesh_cache[part_id]
+
+    mesh: TriangleMesh | None = None
+    if ldraw_dir is not None:
+        search_dirs = [ldraw_dir, ldraw_dir / "parts", ldraw_dir / "p"]
+        cand_paths = [
+            ldraw_dir / "parts" / part_id,
+            ldraw_dir / part_id,
+            ldraw_dir / "p" / part_id,
+        ]
+        for cp in cand_paths:
+            if cp.is_file():
+                try:
+                    mesh = load_mesh(cp, ldraw_search_dirs=search_dirs)
+                    if len(mesh.faces) > 0:
+                        break
+                    mesh = None
+                except Exception:
+                    mesh = None
+
+    if mesh is None:
+        vidx = part_bank.part_to_idx.get(part_id.lower())
+        if vidx is not None:
+            entry = part_bank.entries[vidx]
+            bbox = np.asarray(entry["bbox_size_mm"], dtype=np.float32)
+            centroid_mm = np.asarray(entry["centroid_mm"], dtype=np.float32)
+            obb_off = np.asarray(entry.get("obb_center_offset_mm", np.zeros(3, dtype=np.float32)), dtype=np.float32)
+            mesh = make_box_mesh(
+                size_mm=bbox.tolist(),
+                center_mm=(centroid_mm + obb_off).tolist(),
+                name=part_id,
+            )
+        else:
+            mesh = make_box_mesh(name=part_id)
+
+    mesh_cache[part_id] = mesh
+    return mesh
+
+
+def _extract_placed_colors(
+    omr_path: Path, placed: Sequence[dict[str, Any]]
+) -> tuple[list[int], int, int]:
+    """Extract raw LDraw `color_id`s aligned 1-to-1 with `placed` via `p['order']`, dominant role, and dominant raw LDraw color."""
+    raw_insts = parse_ldraw_assembly(omr_path)
+    cids: list[int] = []
+    roles: list[int] = []
+    body_cids: list[int] = []
+    for p in placed:
+        ord_idx = int(p.get("order", -1))
+        cid = int(raw_insts[ord_idx].color_id) if 0 <= ord_idx < len(raw_insts) else 16
+        cids.append(cid)
+        roles.append(int(p.get("color_role", 0)))
+        if (
+            cid not in (16, 24)
+            and cid not in _LDRAW_CARBON_STRUCTURAL
+            and cid not in _LDRAW_GLASS
+            and cid not in _LDRAW_HEADLIGHT
+            and cid not in _LDRAW_TAILLIGHT
+            and cid not in _LDRAW_INTERIOR
+        ):
+            body_cids.append(cid)
+    dom_role = int(Counter(roles).most_common(1)[0][0]) if roles else 0
+    dom_cid = (
+        int(Counter(body_cids).most_common(1)[0][0])
+        if body_cids
+        else (int(Counter(cids).most_common(1)[0][0]) if cids else 16)
+    )
+    return cids, dom_role, dom_cid
+
+
+def prepare_stage2_vision_cache(
+    *,
+    stage1_data_dir: str | Path,
+    omr_dir: str | Path,
+    out_dir: str | Path,
+    ldraw_dir: str | Path | None = None,
+    num_views: int = 6,
+    image_size: int = 640,
+    jpeg_quality: int = 95,
+    fov_deg: float = 40.0,
+    margin: float = 1.28,
+    min_visible_px: int = 12,
+    max_sets: int | None = None,
+    splits: Sequence[str] = ("train", "val", "test"),
+    resume: bool = True,
+    domain_rand_train: bool = False,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Offline render finished OMR assemblies from an existing Stage 1 cache with zero split leakage.
+
+    Guarantees exact world-frame alignment between `steps_{split}.pt` and rendered camera extrinsics
+    by calling the exact same `_parse_omr_placed_sequence` used during `prep-stage1`.
+    """
+    s1_root = Path(stage1_data_dir)
+    omr_root = Path(omr_dir)
+    out_root = Path(out_dir)
+    img_root = out_root / "images"
+    img_root.mkdir(parents=True, exist_ok=True)
+    ldraw_path = Path(ldraw_dir) if ldraw_dir is not None else None
+
+    part_bank = Stage1PartBank.load(s1_root / "part_bank.pt")
+    meta_path = s1_root / "stage1_meta.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Expected Stage 1 metadata at {meta_path}")
+    with open(meta_path, "r", encoding="utf-8") as f:
+        s1_meta = json.load(f)
+
+    split_sets: dict[str, list[str]] = s1_meta.get("set_ids") or s1_meta.get("set_splits") or {}
+    omr_index = _index_omr_files(omr_root)
+
+    views_meta_path = out_root / "views_meta.pt"
+    views_meta: dict[str, dict[str, Any]] = (
+        torch.load(views_meta_path, map_location="cpu", weights_only=False)
+        if (resume and views_meta_path.is_file())
+        else {}
+    )
+
+    mesh_cache: dict[str, TriangleMesh] = {}
+    rng = np.random.default_rng(seed)
+
+    rendered_new = 0
+    reused = 0
+    missing_omr: list[str] = []
+    coord_max_err_mm = 0.0
+
+    # Collect ordered (split, set_id) list while respecting max_sets cap if given
+    targets: list[tuple[str, str]] = []
+    for sp in splits:
+        for sid in split_sets.get(sp, []):
+            targets.append((sp, str(sid)))
+    if max_sets is not None:
+        targets = targets[: int(max_sets)]
+
+    # Pre-index one sample step per set_id for strict world-frame coordinate verification
+    step_anchor_check: dict[str, np.ndarray] = {}
+    for sp in splits:
+        sp_file = s1_root / f"steps_{sp}.pt"
+        if not sp_file.is_file():
+            continue
+        sp_steps = torch.load(sp_file, map_location="cpu", weights_only=False)
+        for rec in sp_steps:
+            sid = str(rec.get("set_id", ""))
+            if sid and sid not in step_anchor_check and len(rec.get("prior_pos_mm", [])) > 0:
+                step_anchor_check[sid] = np.asarray(rec["prior_pos_mm"][0], dtype=np.float32)
+        del sp_steps
+
+    for sp, sid in targets:
+        if resume and sid in views_meta:
+            existing_paths = views_meta[sid].get("image_relpaths", [])
+            if len(existing_paths) == int(num_views) and all((out_root / rp).is_file() for rp in existing_paths):
+                reused += 1
+                continue
+
+        omr_path = omr_index.get(sid) or omr_index.get(sid.lower()) or omr_index.get(ZeroLeakageFilter.set_key(sid))
+        if omr_path is None:
+            missing_omr.append(sid)
+            continue
+
+        placed, _ = _parse_omr_placed_sequence(omr_path, part_bank)
+        if not placed:
+            missing_omr.append(sid)
+            continue
+
+        raw_cids, dom_role, dom_cid = _extract_placed_colors(omr_path, placed)
+        part_meshes_world: list[TriangleMesh] = []
+        part_colors_rgb: list[tuple[int, int, int]] = []
+        part_centers: list[np.ndarray] = []
+
+        for idx, p in enumerate(placed):
+            local_mesh = _resolve_part_mesh(p["part_id"], ldraw_path, part_bank, mesh_cache)
+            rot = quat_to_rotmat_np(p["quat_xyzw"])
+            # `p["pos_mm"]` is the world position of the part's centroid matching Stage 1
+            entry = part_bank.entries[int(p["vocab_idx"])]
+            centroid_local = np.asarray(entry["centroid_mm"], dtype=np.float32)
+            # `p["pos_mm"] = R @ centroid_local + t_world` -> recover exact mesh translation `t_world`
+            t_mesh = p["pos_mm"] - rot @ centroid_local
+            part_meshes_world.append(local_mesh.transformed(rot, t_mesh))
+            cid = raw_cids[idx] if idx < len(raw_cids) else None
+            part_colors_rgb.append(ldraw_color_to_rgb(cid, int(p["color_role"])))
+            part_centers.append(p["pos_mm"])
+
+        centers_arr = np.stack(part_centers, axis=0).astype(np.float32)
+
+        # Verify world coordinate contract against Stage 1 steps_*.pt (must match < 1e-3 mm)
+        if sid in step_anchor_check:
+            dists = np.linalg.norm(centers_arr - step_anchor_check[sid][None, :], axis=-1)
+            coord_max_err_mm = max(coord_max_err_mm, float(dists.min()))
+
+        dr_cfg = DomainRandomizationConfig(enabled=(domain_rand_train and sp == "train"))
+        renders = render_assembly_multiview(
+            part_meshes_world,
+            part_colors_rgb,
+            centers_arr,
+            num_views=int(num_views),
+            width=int(image_size),
+            height=int(image_size),
+            fov_deg=float(fov_deg),
+            margin=float(margin),
+            min_visible_px=int(min_visible_px),
+            domain_rand=dr_cfg,
+            rng=rng if dr_cfg.enabled else None,
+        )
+
+        relpaths: list[str] = []
+        cams: list[np.ndarray] = []
+        uvs: list[np.ndarray] = []
+        viss: list[np.ndarray] = []
+        for v_idx, rr in enumerate(renders):
+            rel = f"images/{sid}/view_{v_idx}.jpg"
+            save_rgb_jpeg(rr.rgb, out_root / rel, quality=int(jpeg_quality))
+            relpaths.append(rel)
+            cams.append(rr.camera_params)
+            uvs.append(rr.part_uv)
+            viss.append(rr.part_vis)
+
+        views_meta[sid] = {
+            "split": sp,
+            "image_relpaths": relpaths,
+            "camera_params": np.stack(cams, axis=0).astype(np.float32),       # [V, 16]
+            "part_pos_mm": centers_arr.astype(np.float32),                    # [N_set, 3]
+            "part_uv": np.stack(uvs, axis=0).astype(np.float16),              # [V, N_set, 2]
+            "part_vis": np.stack(viss, axis=0).astype(np.uint8),              # [V, N_set]
+            "dominant_color_role": int(dom_role),
+            "dominant_ldraw_color_id": int(dom_cid),
+            "num_parts": int(len(placed)),
+        }
+        rendered_new += 1
+
+    torch.save(views_meta, views_meta_path)
+
+    split_coverage = {
+        sp: sum(1 for sid in split_sets.get(sp, []) if str(sid) in views_meta)
+        for sp in splits
+    }
+    stage2_meta = {
+        "stage1_data_dir": str(s1_root),
+        "num_views": int(num_views),
+        "image_size": int(image_size),
+        "jpeg_quality": int(jpeg_quality),
+        "rendered_new": int(rendered_new),
+        "reused": int(reused),
+        "total_sets_cached": int(len(views_meta)),
+        "split_coverage": split_coverage,
+        "missing_omr_count": int(len(missing_omr)),
+        "missing_omr_sample": missing_omr[:10],
+        "coord_alignment_max_err_mm": float(coord_max_err_mm),
+        "set_overlap_audit": s1_meta.get("set_overlap_audit", {}),
+    }
+    with open(out_root / "stage2_meta.json", "w", encoding="utf-8") as f:
+        json.dump(stage2_meta, f, indent=2, ensure_ascii=False)
+    return stage2_meta
+
+
+def _apply_se3_aug_to_item(
+    item: dict[str, Any],
+    cam_params: np.ndarray,
+    rng: np.random.Generator,
+    yaw_choices_deg: Sequence[float] = (0.0, 90.0, 180.0, 270.0),
+    xz_jitter_mm: float = 20.0,
+) -> np.ndarray:
+    """Jointly rotate/translate 3D `local_pos_mm` & `local_quat_xyzw` AND `cam_params` in SE(3).
+
+    Because camera extrinsics transform identically (`R_c' = R_c R_w^T`, `t_c' = t_c - R_c' t_w`),
+    all rendered RGB pixels and 2D `(u, v)` projection targets remain mathematically invariant,
+    forcing `world_pose_proj` to learn true camera-to-3D geometry rather than memorizing world origin.
+    """
+    yaw_deg = float(yaw_choices_deg[int(rng.integers(0, len(yaw_choices_deg)))])
+    tx = float(rng.uniform(-xz_jitter_mm, xz_jitter_mm)) if xz_jitter_mm > 0.0 else 0.0
+    tz = float(rng.uniform(-xz_jitter_mm, xz_jitter_mm)) if xz_jitter_mm > 0.0 else 0.0
+    if abs(yaw_deg) < 1e-6 and abs(tx) < 1e-6 and abs(tz) < 1e-6:
+        return cam_params
+
+    rad = np.deg2rad(yaw_deg)
+    cy, sy = float(np.cos(rad)), float(np.sin(rad))
+    Rw = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
+    tw = np.array([tx, 0.0, tz], dtype=np.float32)
+
+    pos = item["local_pos_mm"].numpy()  # [L, 3]
+    quat = item["local_quat_xyzw"].numpy()  # [L, 4]
+    mask = item["local_mask"].numpy().astype(bool)
+
+    pos_new = pos.copy()
+    quat_new = quat.copy()
+    for i in np.flatnonzero(mask):
+        pos_new[i] = Rw @ pos[i] + tw
+        Ri = quat_to_rotmat_np(quat[i])
+        quat_new[i] = rotmat_to_quat_np(Rw @ Ri)
+
+    item["local_pos_mm"] = torch.from_numpy(pos_new)
+    item["local_quat_xyzw"] = torch.from_numpy(quat_new)
+
+    # Rotate world-frame macro_meta vectors (rel centroid 0:3, AABB extents 3:6, outward normal 6:9)
+    if "macro_meta" in item and "macro_mask" in item and abs(yaw_deg) > 1e-6:
+        mm_arr = item["macro_meta"].numpy().copy()
+        m_mask = item["macro_mask"].numpy().astype(bool)
+        swap_xz = abs((yaw_deg % 180.0) - 90.0) < 1e-3
+        for j in np.flatnonzero(m_mask):
+            mm_arr[j, 0:3] = Rw @ mm_arr[j, 0:3]
+            if swap_xz:
+                mm_arr[j, 3], mm_arr[j, 5] = mm_arr[j, 5], mm_arr[j, 3]
+            mm_arr[j, 6:9] = Rw @ mm_arr[j, 6:9]
+        item["macro_meta"] = torch.from_numpy(mm_arr)
+
+    return transform_camera_params_se3(cam_params, Rw, tw)
+
+
+def _match_local_parts_to_view_projections(
+    local_pos_mm: np.ndarray,
+    local_mask: np.ndarray,
+    set_part_pos_mm: np.ndarray,
+    view_uv: np.ndarray,   # [V, N_set, 2]
+    view_vis: np.ndarray,  # [V, N_set]
+    match_tol_mm: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Match each valid local 3D part token to its exact Z-buffer `(u, v, vis)` in selected views."""
+    V = int(view_uv.shape[0])
+    L = int(local_pos_mm.shape[0])
+    out_uv = np.zeros((V, L, 2), dtype=np.float32)
+    out_vis = np.full((V, L), -1.0, dtype=np.float32)  # -1 = ignore padded / unmatched slot
+
+    if set_part_pos_mm.shape[0] == 0:
+        return out_uv, out_vis
+
+    valid_l = np.flatnonzero(local_mask.astype(bool))
+    if valid_l.size == 0:
+        return out_uv, out_vis
+
+    # Nearest-neighbor lookup in world mm (exact match distance ~0.0 mm)
+    dists = np.linalg.norm(
+        local_pos_mm[valid_l, None, :] - set_part_pos_mm[None, :, :], axis=-1
+    )  # [M, N_set]
+    nn_idx = np.argmin(dists, axis=-1)
+    nn_dist = dists[np.arange(len(valid_l)), nn_idx]
+
+    for k, l_idx in enumerate(valid_l):
+        if float(nn_dist[k]) <= float(match_tol_mm):
+            j = int(nn_idx[k])
+            out_uv[:, l_idx, :] = view_uv[:, j, :].astype(np.float32)
+            out_vis[:, l_idx] = view_vis[:, j].astype(np.float32)
+    return out_uv, out_vis
+
+
+class Stage2VisionDataset(Dataset):
+    """Streaming Stage 2A dataset pairing Stage 1 3D assembly steps with rendered target views.
+
+    Memory profile: 0 MB persistent image RAM (streams 640x640 JPEGs from SSD on demand) and
+    supports sharing a single `Stage1PartBank` + `views_meta` + `base_dataset` across V=4/V=1.
+    """
+
+    def __init__(
+        self,
+        stage1_data_dir: str | Path,
+        vision_cache_dir: str | Path,
+        split: str = "train",
+        *,
+        num_views: int = 4,
+        image_size: int = 640,
+        part_bank: Stage1PartBank | None = None,
+        views_meta: dict[str, dict[str, Any]] | None = None,
+        base_dataset: Stage1SequenceDataset | None = None,
+        max_local_parts: int = 32,
+        num_global_blocks: int = 64,
+        hard_neg_prob: float = 0.25,
+        se3_aug: bool = False,
+        wild_camera_drop_prob: float = 0.0,
+        seed: int = 42,
+        target_override_mode: str = "true",
+    ) -> None:
+        self.base = (
+            base_dataset
+            if base_dataset is not None
+            else Stage1SequenceDataset(
+                stage1_data_dir,
+                split=split,
+                part_bank=part_bank,
+                max_local_parts=max_local_parts,
+                num_global_blocks=num_global_blocks,
+                hard_neg_prob=hard_neg_prob,
+                seed=seed,
+            )
+        )
+        self.part_bank = self.base.part_bank
+        self.split = split
+        self.vision_root = Path(vision_cache_dir)
+        self.views_meta: dict[str, dict[str, Any]] = (
+            views_meta
+            if views_meta is not None
+            else torch.load(self.vision_root / "views_meta.pt", map_location="cpu", weights_only=False)
+        )
+        self.num_views = int(num_views)
+        self.image_size = int(image_size)
+        self.se3_aug = bool(se3_aug and split == "train")
+        self.wild_camera_drop_prob = float(wild_camera_drop_prob if split == "train" else 0.0)
+        self.seed = int(seed)
+        self.target_override_mode = str(target_override_mode)
+
+        # Keep only steps whose set_id exists in views_meta
+        self.valid_indices: list[int] = [
+            i for i, rec in enumerate(self.base.steps) if str(rec.get("set_id", "")) in self.views_meta
+        ]
+        # Build deterministic distractor tables for anti-shortcut Visual Lift evaluation
+        self._split_set_ids: list[str] = sorted(
+            {str(self.base.steps[i]["set_id"]) for i in self.valid_indices}
+        )
+        self._palette_to_sets: dict[int, list[str]] = {}
+        for sid in self._split_set_ids:
+            vm_s = self.views_meta[sid]
+            pal_key = int(vm_s.get("dominant_ldraw_color_id", vm_s.get("dominant_color_role", 0)))
+            self._palette_to_sets.setdefault(pal_key, []).append(sid)
+
+    def __len__(self) -> int:
+        return len(self.valid_indices)
+
+    def _pick_distractor_set(self, true_sid: str, idx: int, same_palette: bool) -> str:
+        if same_palette:
+            vm_t = self.views_meta[true_sid]
+            pal_key = int(vm_t.get("dominant_ldraw_color_id", vm_t.get("dominant_color_role", 0)))
+            pool = [s for s in self._palette_to_sets.get(pal_key, []) if s != true_sid]
+        else:
+            pool = []
+        if not pool:
+            pool = [s for s in self._split_set_ids if s != true_sid]
+        if not pool:
+            return true_sid
+        return pool[(idx * 2654435761) % len(pool)]
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        base_idx = self.valid_indices[idx]
+        rec = self.base.steps[base_idx]
+        item = self.base[base_idx]
+        true_sid = str(rec["set_id"])
+
+        rng = (
+            np.random.default_rng()
+            if self.split == "train"
+            else np.random.default_rng(self.seed + idx * 97)
+        )
+
+        mode = self.target_override_mode
+        if mode == "random_wrong":
+            vis_sid = self._pick_distractor_set(true_sid, idx, same_palette=False)
+        elif mode == "same_palette_wrong":
+            vis_sid = self._pick_distractor_set(true_sid, idx, same_palette=True)
+        else:
+            vis_sid = true_sid
+
+        vm = self.views_meta[vis_sid]
+        relpaths: list[str] = vm["image_relpaths"]
+        v_avail = len(relpaths)
+        if self.num_views == 1:
+            if self.split == "train":
+                chosen_v = [int(rng.integers(0, v_avail))]
+            else:
+                chosen_v = [0]
+        else:
+            chosen_v = list(range(min(self.num_views, v_avail)))
+            while len(chosen_v) < self.num_views:
+                chosen_v.append(chosen_v[-1])
+
+        # For `geom_broken`, reverse image view order WITHOUT reversing camera_params AND mirror horizontally:
+        # this preserves exact color palette & bag-of-parts while destroying 3D camera-to-image geometry!
+        img_views = list(reversed(chosen_v)) if (mode == "geom_broken" and len(chosen_v) > 1) else chosen_v
+
+        imgs: list[torch.Tensor] = []
+        for v in img_views:
+            t = load_rgb_image_tensor(
+                self.vision_root / relpaths[v],
+                image_size=self.image_size,
+                normalize_imagenet=True,
+            )
+            if mode == "geom_broken":
+                t = torch.flip(t, dims=[-1])
+            imgs.append(t)
+
+        if self.num_views == 1:
+            images_t = imgs[0]  # [3, H, W]
+            cam_np = np.asarray(vm["camera_params"][chosen_v[0]], dtype=np.float32)  # [16]
+        else:
+            images_t = torch.stack(imgs, dim=0)  # [V, 3, H, W]
+            cam_np = np.asarray(vm["camera_params"][chosen_v], dtype=np.float32)  # [V, 16]
+
+        # Match local 3D parts to exact Z-buffer occlusion projections from the TRUE set
+        true_vm = self.views_meta[true_sid]
+        p_uv, p_vis = _match_local_parts_to_view_projections(
+            local_pos_mm=item["local_pos_mm"].numpy(),
+            local_mask=item["local_mask"].numpy(),
+            set_part_pos_mm=np.asarray(true_vm["part_pos_mm"], dtype=np.float32),
+            view_uv=np.asarray(true_vm["part_uv"][chosen_v], dtype=np.float32),
+            view_vis=np.asarray(true_vm["part_vis"][chosen_v], dtype=np.float32),
+        )
+
+        # Optional joint SE(3) augmentation (keeps rendered image & 2D (u, v) strictly invariant!)
+        if self.se3_aug:
+            cam_np = _apply_se3_aug_to_item(item, cam_np, rng)
+
+        # Optional wild-camera dropout (routes to learnable wild_camera_token).
+        # For V > 1, mask multi-view 2D-3D projection supervision so 4 identical wild camera tokens
+        # are not asked to predict 4 contradictory opposite-angle view projections.
+        if self.wild_camera_drop_prob > 0.0 and float(rng.random()) < self.wild_camera_drop_prob:
+            cam_np = np.zeros_like(cam_np)
+            if self.num_views > 1:
+                p_vis.fill(-1.0)
+
+        item["images"] = images_t
+        item["camera_params"] = torch.from_numpy(cam_np)
+        item["target_proj_uv"] = torch.from_numpy(p_uv[0] if self.num_views == 1 else p_uv)
+        item["target_proj_vis"] = torch.from_numpy(p_vis[0] if self.num_views == 1 else p_vis)
+        item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
+        # Mode ID: 1 = single-view reference image, 2 = 4-view canonical inspection
+        item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
+        return item
+
+
+def collate_stage2_batch(
+    items: Sequence[dict[str, Any]],
+    e_vocab: torch.Tensor,
+) -> dict[str, Any]:
+    """Collate Stage 2 vision + variable-length real-port Stage 1 batch cleanly."""
+    batch = collate_stage1_batch(items, e_vocab=e_vocab)
+    for key in ("images", "camera_params", "target_proj_uv", "target_proj_vis", "step_index", "mode_id"):
+        if key in items[0]:
+            batch[key] = torch.stack([it[key] for it in items], dim=0)
+    return batch
+
+
+class ThreadedBatchPrefetcher:
+    """Zero-RAM-duplication in-process background prefetcher for Windows 16GB machines.
+
+    Overlaps Pillow JPEG decode + NumPy context construction with GPU compute via a single
+    daemon thread without triggering Windows `multiprocessing` `spawn` heap copies.
+    Uses a stop event + queue drain in `finally` so early breaks or OOM never leak threads/RAM.
+    """
+
+    def __init__(self, loader: DataLoader | Sequence[dict[str, Any]], prefetch_depth: int = 2) -> None:
+        self.loader = loader
+        self.prefetch_depth = max(1, int(prefetch_depth))
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        q: queue.Queue[Any] = queue.Queue(maxsize=self.prefetch_depth)
+        stop_event = threading.Event()
+        sentinel = object()
+        err_holder: list[BaseException] = []
+
+        def _put_interruptible(obj: Any) -> bool:
+            while not stop_event.is_set():
+                try:
+                    q.put(obj, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _producer() -> None:
+            try:
+                for batch in self.loader:
+                    if not _put_interruptible(batch):
+                        break
+            except BaseException as exc:  # pragma: no cover
+                err_holder.append(exc)
+            finally:
+                try:
+                    q.put(sentinel, timeout=0.2)
+                except queue.Full:
+                    pass
+
+        th = threading.Thread(target=_producer, daemon=True)
+        th.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                yield item
+        finally:
+            stop_event.set()
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            th.join(timeout=2.0)
+        if err_holder:
+            raise err_holder[0]
+
+
+@torch.no_grad()
+def evaluate_stage2_loader(
+    trainer: Stage2VisionSFTTrainer,
+    loader: DataLoader | Sequence[dict[str, Any]],
+    *,
+    num_loops: int = 2,
+    prefix: str = "val",
+    force_no_image: bool = False,
+    early_step_max: int = 10,
+    max_batches: int | None = None,
+) -> dict[str, float]:
+    """Evaluate Stage 2 model on decision accuracy + 2D-3D projection MAE/vis + early-step breakdown."""
+    model = trainer.model
+    was_train = model.training
+    model.eval()
+    dev = trainer.device
+
+    loss_sums: dict[str, float] = {}
+    n_batches = 0
+    pos_total = 0.0
+    focus_hits = 0.0
+    vocab_top1 = 0.0
+    vocab_top5 = 0.0
+    pair_top1 = 0.0
+    color_hits = 0.0
+
+    early_total = 0.0
+    early_focus = 0.0
+    early_vocab1 = 0.0
+    early_pair1 = 0.0
+
+    proj_uv_abs_sum = 0.0
+    proj_uv_count = 0.0
+    proj_vis_hits = 0.0
+    proj_vis_count = 0.0
+
+    try:
+        for b_idx, batch in enumerate(loader):
+            if max_batches is not None and b_idx >= int(max_batches):
+                break
+            local_mask = _to_device(batch["local_mask"], dev)
+            e_vocab = _to_device(batch["e_vocab"], dev)
+            use_images = None if force_no_image else _to_device(batch.get("images"), dev)
+            use_cam = None if force_no_image else _to_device(batch.get("camera_params"), dev)
+            raw_mode = _to_device(batch.get("mode_id"), dev)
+            use_mode = (
+                torch.zeros_like(raw_mode)
+                if (force_no_image and raw_mode is not None)
+                else raw_mode
+            )
+
+            with _make_autocast(dev, trainer.cfg.fp16):
+                step_out = model.forward_step(
+                    macro_e_part=_to_device(batch["macro_e_part"], dev),
+                    macro_meta=_to_device(batch["macro_meta"], dev),
+                    macro_mask=_to_device(batch["macro_mask"], dev),
+                    local_e_part=_to_device(batch["local_e_part"], dev),
+                    local_meta=_to_device(batch["local_meta"], dev),
+                    local_pos_mm=_to_device(batch["local_pos_mm"], dev),
+                    local_quat_xyzw=_to_device(batch["local_quat_xyzw"], dev),
+                    local_mask=local_mask,
+                    local_contact_types=_to_device(batch.get("local_contact_types"), dev),
+                    e_vocab=e_vocab,
+                    images=use_images,
+                    camera_params=use_cam,
+                    mode_id=use_mode,
+                    num_loops=num_loops,
+                    focus_index=_to_device(batch["target_focus_idx"], dev),
+                    parent_anchors=_to_device(batch.get("parent_anchors"), dev),
+                    child_anchors=_to_device(batch.get("child_anchors"), dev),
+                    parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), dev),
+                    child_anchor_idx=_to_device(batch.get("child_anchor_idx"), dev),
+                    candidate_cos_sin=_to_device(batch.get("candidate_cos_sin"), dev),
+                    candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), dev),
+                    vision_chunk_size=trainer.vision_chunk_size,
+                )
+
+            t_focus = _to_device(batch["target_focus_idx"], dev)
+            t_op = _to_device(batch["target_op"], dev)
+            t_vocab = _to_device(batch.get("target_vocab_idx"), dev)
+            t_color = _to_device(batch.get("target_color_role"), dev)
+            t_pair = _to_device(batch.get("target_pair_flat_idx"), dev)
+            t_valid = _to_device(batch.get("target_valid"), dev)
+            pa_mask = _to_device(batch.get("parent_anchor_mask"), dev)
+            ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
+            t_puv = None if force_no_image else _to_device(batch.get("target_proj_uv"), dev)
+            t_pvis = None if force_no_image else _to_device(batch.get("target_proj_vis"), dev)
+
+            bd = assembly_decision_loss(
+                actions=step_out.actions,
+                target_focus_idx=t_focus,
+                target_op=t_op,
+                target_vocab_idx=t_vocab,
+                target_color_role=t_color,
+                target_pair_flat_idx=t_pair,
+                target_cos_sin=_to_device(batch.get("target_cos_sin"), dev),
+                target_angle_mode=_to_device(batch.get("target_angle_mode"), dev),
+                target_delta_mm=_to_device(batch.get("target_delta_mm"), dev),
+                target_zero_delta=_to_device(batch.get("target_zero_delta"), dev),
+                target_valid=t_valid,
+                target_mtp_ops=_to_device(batch.get("target_mtp_ops"), dev),
+                target_mtp_colors=_to_device(batch.get("target_mtp_colors"), dev),
+                target_mtp_vocab=_to_device(batch.get("target_mtp_vocab"), dev),
+                proj_uv=step_out.proj_2d_uv if (not force_no_image) else None,
+                proj_vis_logit=step_out.proj_2d_vis_logit if (not force_no_image) else None,
+                target_proj_uv=t_puv,
+                target_proj_vis=t_pvis,
+                local_mask=local_mask,
+                parent_anchor_mask=pa_mask,
+                child_anchor_mask=ca_mask,
+            )
+            for k, v in bd.terms.items():
+                loss_sums[k] = loss_sums.get(k, 0.0) + float(v)
+            n_batches += 1
+
+            act = step_out.actions
+            is_pos = (t_valid > 0.5) if t_valid is not None else torch.ones_like(t_op, dtype=torch.bool)
+            step_idx_t = _to_device(batch.get("step_index"), dev)
+            is_early = is_pos & (step_idx_t <= int(early_step_max)) if step_idx_t is not None else is_pos
+
+            if bool(is_pos.any()):
+                pos_total += float(is_pos.sum().item())
+                f_ok = act.focus_logits.argmax(dim=-1) == t_focus
+                focus_hits += float(f_ok[is_pos].sum().item())
+
+                v_ok = None
+                if act.vocab_logits is not None and t_vocab is not None:
+                    v_ok = act.vocab_logits.argmax(dim=-1) == t_vocab
+                    vocab_top1 += float(v_ok[is_pos].sum().item())
+                    k5 = min(5, act.vocab_logits.shape[-1])
+                    top5 = act.vocab_logits[is_pos].topk(k5, dim=-1).indices
+                    vocab_top5 += float((top5 == t_vocab[is_pos].unsqueeze(-1)).any(dim=-1).sum().item())
+
+                if t_color is not None:
+                    color_hits += float((act.color_logits.argmax(dim=-1)[is_pos] == t_color[is_pos]).sum().item())
+
+                p_ok = None
+                if act.contact is not None and t_pair is not None:
+                    pl = act.contact.pair_logits
+                    if pa_mask is not None or ca_mask is not None:
+                        pm = pa_mask.to(torch.bool) if pa_mask is not None else torch.ones(pl.shape[:2], dtype=torch.bool, device=dev)
+                        cm = ca_mask.to(torch.bool) if ca_mask is not None else torch.ones((pl.shape[0], pl.shape[2]), dtype=torch.bool, device=dev)
+                        pl = pl.masked_fill(~(pm.unsqueeze(2) & cm.unsqueeze(1)), -1e4)
+                    p_ok = pl.flatten(1).argmax(dim=-1) == t_pair
+                    pair_top1 += float(p_ok[is_pos].sum().item())
+
+                if bool(is_early.any()):
+                    early_total += float(is_early.sum().item())
+                    early_focus += float(f_ok[is_early].sum().item())
+                    if v_ok is not None:
+                        early_vocab1 += float(v_ok[is_early].sum().item())
+                    if p_ok is not None:
+                        early_pair1 += float(p_ok[is_early].sum().item())
+
+            if (
+                not force_no_image
+                and step_out.proj_2d_uv is not None
+                and step_out.proj_2d_vis_logit is not None
+                and t_puv is not None
+                and t_pvis is not None
+            ):
+                p_uv = step_out.proj_2d_uv.float()
+                p_vl = step_out.proj_2d_vis_logit.float()
+                tu = t_puv.float()
+                tv = t_pvis.float()
+                if p_uv.ndim == 3 and tu.ndim == 4 and tu.shape[1] == 1:
+                    tu, tv = tu[:, 0], tv[:, 0]
+                lm = local_mask.bool()
+                valid_v = (lm.unsqueeze(1).expand_as(tv) if tv.ndim == 3 else lm) & (tv >= -0.5)
+                if bool(valid_v.any()):
+                    proj_vis_hits += float(((p_vl >= 0.0) == (tv > 0.5))[valid_v].sum().item())
+                    proj_vis_count += float(valid_v.sum().item())
+                    vis_only = valid_v & (tv > 0.5)
+                    if bool(vis_only.any()):
+                        proj_uv_abs_sum += float((p_uv - tu).abs().mean(dim=-1)[vis_only].sum().item())
+                        proj_uv_count += float(vis_only.sum().item())
+    finally:
+        if was_train:
+            model.train()
+
+    out = {f"{prefix}_{k}": v / max(n_batches, 1) for k, v in loss_sums.items()}
+    if pos_total > 0.0:
+        out[f"{prefix}_focus_acc"] = focus_hits / pos_total
+        out[f"{prefix}_vocab_top1"] = vocab_top1 / pos_total
+        out[f"{prefix}_vocab_top5"] = vocab_top5 / pos_total
+        out[f"{prefix}_pair_top1"] = pair_top1 / pos_total
+        out[f"{prefix}_color_acc"] = color_hits / pos_total
+    if early_total > 0.0:
+        out[f"{prefix}_early_focus_acc"] = early_focus / early_total
+        out[f"{prefix}_early_vocab_top1"] = early_vocab1 / early_total
+        out[f"{prefix}_early_pair_top1"] = early_pair1 / early_total
+    if proj_uv_count > 0.0:
+        out[f"{prefix}_proj_uv_mae"] = proj_uv_abs_sum / proj_uv_count
+    if proj_vis_count > 0.0:
+        out[f"{prefix}_proj_vis_acc"] = proj_vis_hits / proj_vis_count
+    return out
+
+
+def evaluate_stage2_visual_lift(
+    trainer: Stage2VisionSFTTrainer,
+    stage1_data_dir: str | Path,
+    vision_cache_dir: str | Path,
+    *,
+    split: str = "val",
+    num_views: int = 4,
+    image_size: int = 640,
+    batch_size: int = 4,
+    max_local_parts: int = 32,
+    num_loops: int = 2,
+    max_batches: int | None = None,
+    part_bank: Stage1PartBank | None = None,
+    views_meta: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run 5-way anti-shortcut Visual Lift audit on held-out sets.
+
+    Compares:
+      1. `true_target`: true multi-view / single-view target render
+      2. `no_image`: blind-box Stage 1B baseline
+      3. `random_wrong_target`: unrelated assembly render
+      4. `same_palette_wrong_target`: same dominant color family, different 3D shape (defeats color shortcut)
+      5. `geom_broken_target`: horizontally mirrored + view-reversed same assembly (defeats bag-of-parts shortcut)
+    """
+    from functools import partial
+
+    bank = part_bank if part_bank is not None else Stage1PartBank.load(Path(stage1_data_dir) / "part_bank.pt")
+    vmeta = (
+        views_meta
+        if views_meta is not None
+        else torch.load(Path(vision_cache_dir) / "views_meta.pt", map_location="cpu", weights_only=False)
+    )
+    collate_fn = partial(collate_stage2_batch, e_vocab=bank.e_vocab)
+
+    def _run(mode: str, force_no_image: bool = False) -> dict[str, float]:
+        ds = Stage2VisionDataset(
+            stage1_data_dir,
+            vision_cache_dir,
+            split=split,
+            num_views=num_views,
+            image_size=image_size,
+            part_bank=bank,
+            views_meta=vmeta,
+            max_local_parts=max_local_parts,
+            hard_neg_prob=0.0,
+            se3_aug=False,
+            target_override_mode=mode,
+        )
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collate_fn)
+        return evaluate_stage2_loader(
+            trainer,
+            loader,
+            num_loops=num_loops,
+            prefix=mode,
+            force_no_image=force_no_image,
+            max_batches=max_batches,
+        )
+
+    res_true = _run("true", force_no_image=False)
+    res_none = _run("true", force_no_image=True)
+    res_rand = _run("random_wrong", force_no_image=False)
+    res_pal = _run("same_palette_wrong", force_no_image=False)
+    res_geom = _run("geom_broken", force_no_image=False)
+
+    def _lift(metric: str, ref: dict[str, float], ref_prefix: str) -> float:
+        return float(res_true.get(f"true_{metric}", 0.0) - ref.get(f"{ref_prefix}_{metric}", 0.0))
+
+    return {
+        "split": split,
+        "num_views": int(num_views),
+        "true_target": res_true,
+        "no_image": res_none,
+        "random_wrong_target": res_rand,
+        "same_palette_wrong_target": res_pal,
+        "geom_broken_target": res_geom,
+        "visual_lift": {
+            "vocab_top1_vs_no_image": _lift("vocab_top1", res_none, "true"),
+            "vocab_top1_vs_random_wrong": _lift("vocab_top1", res_rand, "random_wrong"),
+            "vocab_top1_vs_same_palette_wrong": _lift("vocab_top1", res_pal, "same_palette_wrong"),
+            "vocab_top1_vs_geom_broken": _lift("vocab_top1", res_geom, "geom_broken"),
+            "focus_acc_vs_no_image": _lift("focus_acc", res_none, "true"),
+            "focus_acc_vs_geom_broken": _lift("focus_acc", res_geom, "geom_broken"),
+            "early_vocab_top1_vs_no_image": _lift("early_vocab_top1", res_none, "true"),
+            "early_vocab_top1_vs_geom_broken": _lift("early_vocab_top1", res_geom, "geom_broken"),
+        },
+    }
+
+
+def _iter_interleaved_loaders(
+    loader_a: DataLoader | Sequence[dict[str, Any]],
+    loader_b: DataLoader | Sequence[dict[str, Any]] | None,
+    use_thread_prefetch: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Alternate batches cleanly between V=4 and V=1 loaders so both inference modes stay trained."""
+    src_a: Any = ThreadedBatchPrefetcher(loader_a) if use_thread_prefetch else loader_a
+    if loader_b is None:
+        yield from src_a
+        return
+    src_b: Any = ThreadedBatchPrefetcher(loader_b) if use_thread_prefetch else loader_b
+    it_a = iter(src_a)
+    it_b = iter(src_b)
+    alive_a = True
+    alive_b = True
+    while alive_a or alive_b:
+        if alive_a:
+            try:
+                yield next(it_a)
+            except StopIteration:
+                alive_a = False
+        if alive_b:
+            try:
+                yield next(it_b)
+            except StopIteration:
+                alive_b = False
+
+
+def fit_stage2(
+    trainer: Stage2VisionSFTTrainer,
+    train_loader_v4: DataLoader | Sequence[dict[str, Any]],
+    *,
+    train_loader_v1: DataLoader | Sequence[dict[str, Any]] | None = None,
+    val_loader: DataLoader | Sequence[dict[str, Any]] | None = None,
+    warmup_epochs: int = 1,
+    joint_epochs: int = 5,
+    unfreeze_all_vision_epoch: int | None = None,
+    num_loops: int = 2,
+    out_dir: str | Path | None = None,
+    min_lr_ratio: float = 0.1,
+    use_thread_prefetch: bool = False,
+    val_max_batches: int | None = None,
+    start_epoch: int = 0,
+    start_global_step: int = 0,
+    initial_best_score: float = -float("inf"),
+) -> list[dict[str, Any]]:
+    """Run two-phase Stage 2A Vision SFT (Phase 1 adapter warmup -> Phase 2 discriminative-LR joint)."""
+    total_epochs = max(int(warmup_epochs) + int(joint_epochs), 1)
+    steps_per_epoch = len(train_loader_v4) + (len(train_loader_v1) if train_loader_v1 is not None else 0)
+    steps_per_epoch = max(steps_per_epoch, 1)
+    total_steps = max(steps_per_epoch * total_epochs, 1)
+    lr_warmup_steps = min(max(total_steps // 20, 1), 300)
+
+    out_path = Path(out_dir) if out_dir is not None else None
+    if out_path is not None:
+        out_path.mkdir(parents=True, exist_ok=True)
+
+    global_step = int(start_global_step)
+    best_score = float(initial_best_score)
+    history: list[dict[str, Any]] = []
+    joint_unfrozen = not trainer._adapter_warmup
+    all_vision_unfrozen = not trainer._freeze_shallow_vision and joint_unfrozen
+
+    first_epoch = max(1, int(start_epoch) + 1)
+    for epoch in range(first_epoch, total_epochs + 1):
+        in_warmup_phase = epoch <= int(warmup_epochs)
+        if not in_warmup_phase and not joint_unfrozen:
+            trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+            joint_unfrozen = True
+        if (
+            unfreeze_all_vision_epoch is not None
+            and epoch >= int(unfreeze_all_vision_epoch)
+            and joint_unfrozen
+            and not all_vision_unfrozen
+        ):
+            trainer.unfreeze_vision()
+            all_vision_unfrozen = True
+
+        phase_name = "warmup" if in_warmup_phase else ("joint_full_vis" if all_vision_unfrozen else "joint")
+        # Force 0% vision dropout during Phase 1 warmup so vision adapters receive 100% signal
+        drop_override = 0.0 if in_warmup_phase else None
+
+        term_sums: dict[str, float] = {}
+        n_batches = 0
+        for batch in _iter_interleaved_loaders(
+            train_loader_v4, train_loader_v1, use_thread_prefetch=use_thread_prefetch
+        ):
+            global_step += 1
+            if global_step <= lr_warmup_steps:
+                factor = float(global_step) / float(lr_warmup_steps)
+            else:
+                prog = float(global_step - lr_warmup_steps) / float(max(total_steps - lr_warmup_steps, 1))
+                factor = float(min_lr_ratio) + 0.5 * (1.0 - float(min_lr_ratio)) * (
+                    1.0 + math.cos(math.pi * min(prog, 1.0))
+                )
+            trainer.optimizer.apply_lr_factor(factor)
+
+            bd = trainer.train_step(
+                batch, num_loops=num_loops, vision_drop_prob_override=drop_override
+            )
+            for k, v in bd.terms.items():
+                term_sums[k] = term_sums.get(k, 0.0) + float(v)
+            n_batches += 1
+
+        trainer.flush_grad()
+        train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
+
+        val_summary: dict[str, float] = {}
+        if val_loader is not None and len(val_loader) > 0:
+            val_img = evaluate_stage2_loader(
+                trainer, val_loader, num_loops=num_loops, prefix="val", force_no_image=False, max_batches=val_max_batches
+            )
+            val_noimg = evaluate_stage2_loader(
+                trainer, val_loader, num_loops=num_loops, prefix="val_noimg", force_no_image=True, max_batches=val_max_batches
+            )
+            val_summary.update(val_img)
+            val_summary["val_lift_vocab_top1"] = float(
+                val_img.get("val_vocab_top1", 0.0) - val_noimg.get("val_noimg_vocab_top1", 0.0)
+            )
+            val_summary["val_lift_focus_acc"] = float(
+                val_img.get("val_focus_acc", 0.0) - val_noimg.get("val_noimg_focus_acc", 0.0)
+            )
+            val_summary["val_noimg_vocab_top1"] = float(val_noimg.get("val_noimg_vocab_top1", 0.0))
+
+        row: dict[str, Any] = {"epoch": epoch, "phase": phase_name, **train_summary, **val_summary}
+        history.append(row)
+
+        if out_path is not None:
+            if val_summary:
+                score = (
+                    float(val_summary.get("val_focus_acc", 0.0))
+                    + float(val_summary.get("val_vocab_top1", 0.0))
+                    + float(val_summary.get("val_pair_top1", 0.0))
+                    + 0.5 * float(val_summary.get("val_lift_vocab_top1", 0.0))
+                    + 0.25 * float(val_summary.get("val_proj_vis_acc", 0.0))
+                )
+            else:
+                score = -float(train_summary.get("train_total", 0.0))
+            improved = score > best_score
+            if improved:
+                best_score = score
+            trainer.save_checkpoint(
+                out_path / "last_stage2.pt",
+                epoch=epoch,
+                phase=phase_name,
+                metrics=val_summary,
+                global_step=global_step,
+                best_score=best_score,
+            )
+            if improved:
+                trainer.save_checkpoint(
+                    out_path / "best_stage2.pt",
+                    epoch=epoch,
+                    phase=phase_name,
+                    metrics=val_summary,
+                    global_step=global_step,
+                    best_score=best_score,
+                )
+            with open(out_path / "history.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+    return history

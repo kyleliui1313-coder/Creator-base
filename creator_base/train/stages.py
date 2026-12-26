@@ -389,13 +389,7 @@ class Stage1MicrostructureTrainer:
         """Apply any pending accumulated gradients at the end of an epoch."""
         if self._accum_step % max(1, int(self.cfg.grad_accum_steps)) == 0:
             return False
-        if self.scaler is not None:
-            self.optimizer.unscale_(self.scaler)
-        torch.nn.utils.clip_grad_norm_(
-            [p for p in self.model.parameters() if p.requires_grad],
-            self.cfg.max_grad_norm,
-        )
-        self.optimizer.step(scaler=self.scaler)
+        self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
         self.optimizer.zero_grad()
         self._accum_step = 0
         return True
@@ -462,25 +456,25 @@ class Stage1MicrostructureTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
-            if self.scaler is not None:
-                self.optimizer.unscale_(self.scaler)
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in self.model.parameters() if p.requires_grad],
-                self.cfg.max_grad_norm,
-            )
-            self.optimizer.step(scaler=self.scaler)
+            self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
             self.optimizer.zero_grad()
         return bd
 
 
 class Stage2VisionSFTTrainer:
-    """Stage 2: Native 640x640 Vision Fusion + 700-car 0.05mm SFT (~39.8M, Muon + AdamW).
+    """Stage 2: Native 640x640 Vision Fusion + Multimodal Assembly SFT (~39.0M, Muon + AdamW).
 
     Supports:
-      - Shallow ConvNeXt-Pico warmup freeze -> state-preserving joint unfreeze
-      - 30%-40% random vision dropout (automatically suppresses 2D-3D projection loss on drop)
-      - Full supervision across Focus, Op, Vocab, Color, ContactManifold, MTP, Critic & 2D-3D align
-      - FP16 AMP + gradient accumulation + gradient checkpointing (fits 12GB VRAM)
+      - Permanent Stage 0B Mesh2Token freeze (`cfg.freeze_mesh2token=True`) to prevent geometry forgetting
+      - Two-phase schedule:
+          * Phase 1 (`adapter_warmup=True`): freeze ConvNeXt backbone, Transformer backbone & ActionHeads;
+            train only vision adapters, foveation, world_pose_proj, and 2D-3D projection head.
+          * Phase 2 (`unfreeze_backbone_and_heads()` / `unfreeze_vision()`): state-preserving joint
+            fine-tuning with discriminative AdamW LR for pretrained ConvNeXt-Pico (never sent to Muon!).
+      - Safe Stage 1B -> pretrained ConvNeXt-Pico checkpoint loading order (preserves `no_image_tokens`)
+      - Per-sample random vision dropout (suppressing 2D-3D projection loss only on dropped samples)
+      - Full variable-length `parent_anchor_mask` & `child_anchor_mask` forwarding
+      - FP16 AMP + gradient accumulation + Vision/Backbone gradient checkpointing (< 4.5 GB on 3060 12GB)
     """
 
     def __init__(
@@ -488,43 +482,270 @@ class Stage2VisionSFTTrainer:
         model: Creator2Model,
         cfg: StageTrainConfig | None = None,
         freeze_shallow_vision: bool = True,
+        adapter_warmup: bool = False,
+        vision_backbone_lr: float | None = None,
+        vision_chunk_size: int | None = 4,
     ) -> None:
         self.cfg = cfg or StageTrainConfig()
         self.device = torch.device(self.cfg.device)
         self.model = model.to(self.device)
+        self.vision_chunk_size = vision_chunk_size
+        self._adapter_warmup = bool(adapter_warmup)
+        self._freeze_shallow_vision = bool(freeze_shallow_vision)
+
         for p in self.model.parameters():
             p.requires_grad = True
-        if freeze_shallow_vision:
+
+        # Always keep Stage 0B Mesh2Token frozen when requested (prevents geometry IoU forgetting)
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        if self.model.stage0_aux is not None:
+            for p in self.model.stage0_aux.parameters():
+                p.requires_grad = False
+            self.model.stage0_aux.eval()
+
+        if adapter_warmup:
+            # Phase 1: align vision adapters, foveation, world_pose_proj, mode_tokens_bank, and proj_2d3d_aux first
+            self.model.vision_stem.backbone.freeze_shallow(num_stages=4)
+            for p in self.model.backbone.parameters():
+                p.requires_grad = False
+            for p in self.model.backbone.world_pose_proj.parameters():
+                p.requires_grad = True
+            self.model.backbone.mode_tokens_bank.requires_grad = True
+            for p in self.model.heads.parameters():
+                p.requires_grad = False
+        elif freeze_shallow_vision:
             self.model.vision_stem.backbone.freeze_shallow(num_stages=2)
+
+        vis_lr = (
+            float(vision_backbone_lr)
+            if vision_backbone_lr is not None
+            else float(self.cfg.adamw_lr) * 0.20
+        )
         self.optimizer = MuonAdamW(
             self.model,
-            muon_lr=self.cfg.muon_lr * 0.5,
+            muon_lr=self.cfg.muon_lr * 0.25,
             adamw_lr=self.cfg.adamw_lr * 0.5,
             weight_decay=self.cfg.weight_decay,
+            vision_backbone_lr=vis_lr,
         )
         use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
         self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         self._accum_step = 0
         self.optimizer.zero_grad()
 
+    def load_stage1_checkpoint(
+        self,
+        ckpt_path: str | Path,
+        *,
+        preserve_vision_backbone: bool = True,
+    ) -> dict[str, Any]:
+        """Load Stage 1B weights (mesh2token, backbone, heads, no_image_tokens) cleanly.
+
+        When `preserve_vision_backbone=True` (default), Stage 1's untrained random
+        `vision_stem.backbone.*` weights are NOT loaded over a pretrained ConvNeXt-Pico,
+        while `vision_stem.no_image_tokens` and `vision_stem.out_norm` ARE preserved so
+        Stage 1B blind-box behavior stays calibrated at step 0. Also seeds vision mode slots
+        `mode_tokens_bank[1/2]` from Stage 1B's trained `mode_tokens_bank[0]` to prevent
+        untrained Gaussian noise distribution shift at step 0.
+        """
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
+        filtered = {
+            k: v
+            for k, v in sd.items()
+            if not (preserve_vision_backbone and k.startswith("vision_stem.backbone."))
+        }
+        res = self.model.load_state_dict(filtered, strict=False)
+        with torch.no_grad():
+            bank = self.model.backbone.mode_tokens_bank
+            bank[1].copy_(bank[0])
+            bank[2].copy_(bank[0])
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        return {
+            "loaded_stage1": True,
+            "loaded_tensors": len(filtered),
+            "missing": list(res.missing_keys),
+            "unexpected": list(res.unexpected_keys),
+            "epoch": int(raw.get("epoch", 0)) if isinstance(raw, dict) else 0,
+        }
+
+    def load_pretrained_vision(
+        self,
+        model_name: str = "convnext_pico",
+        weights_path: str | Path | None = None,
+        strict_complete: bool = True,
+    ) -> dict[str, Any]:
+        """Load 100% of pretrained ConvNeXt-Pico weights (asserting zero silent drops)."""
+        loaded = self.model.vision_stem.backbone.load_pretrained_timm(
+            model_name=model_name,
+            weights_path=str(weights_path) if weights_path is not None else None,
+            strict_complete=strict_complete,
+        )
+        return {"loaded_vision_tensors": int(loaded), "model_name": model_name}
+
+    def unfreeze_joint_finetune(self, unfreeze_deep_vision_stages: int = 2) -> int:
+        """Transition Phase 1 -> Phase 2: unfreeze backbone, heads, and deep ConvNeXt stages."""
+        self._adapter_warmup = False
+        for p in self.model.backbone.parameters():
+            p.requires_grad = True
+        for p in self.model.heads.parameters():
+            p.requires_grad = True
+        keep_frozen = max(0, 4 - int(unfreeze_deep_vision_stages))
+        self.model.vision_stem.backbone.unfreeze_all()
+        if keep_frozen > 0:
+            self.model.vision_stem.backbone.freeze_shallow(num_stages=keep_frozen)
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        return self.optimizer.add_parameters(self.model.named_parameters(), lr_scale=1.0)
+
     def unfreeze_vision(self) -> int:
-        """Unfreeze shallow ConvNeXt-Pico stages while preserving existing optimizer states."""
+        """Unfreeze all ConvNeXt-Pico stages while preserving existing optimizer states."""
+        self._freeze_shallow_vision = False
         self.model.vision_stem.backbone.unfreeze_all()
         self.optimizer.scale_lr(0.5)
         added = self.optimizer.add_parameters(self.model.named_parameters(), lr_scale=1.0)
         return added
 
-    def train_step(self, batch: dict[str, Any], num_loops: int = 2) -> LossBreakdown:
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        epoch: int = 0,
+        phase: str = "joint",
+        metrics: dict[str, float] | None = None,
+        global_step: int = 0,
+        best_score: float = -float("inf"),
+    ) -> None:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "epoch": int(epoch),
+                "phase": str(phase),
+                "global_step": int(global_step),
+                "best_score": float(best_score),
+                "adapter_warmup": bool(self._adapter_warmup),
+                "freeze_shallow_vision": bool(self._freeze_shallow_vision),
+                "model": self.model.state_dict(),
+                "mesh2token": self.model.mesh2token.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "scaler": self.scaler.state_dict() if self.scaler is not None else None,
+                "stage2_cfg": {
+                    "muon_lr": self.cfg.muon_lr,
+                    "adamw_lr": self.cfg.adamw_lr,
+                    "weight_decay": self.cfg.weight_decay,
+                    "freeze_mesh2token": self.cfg.freeze_mesh2token,
+                    "vision_drop_prob": self.cfg.vision_drop_prob,
+                },
+                "metrics": metrics or {},
+            },
+            p,
+        )
+
+    def load_checkpoint(
+        self,
+        ckpt_path: str | Path,
+        *,
+        restore_training_state: bool = False,
+    ) -> dict[str, Any]:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
+        res = self.model.load_state_dict(sd, strict=False)
+        phase = str(raw.get("phase", "")) if isinstance(raw, dict) else ""
+
+        if restore_training_state and isinstance(raw, dict):
+            # Re-align parameter freeze/unfreeze phase before restoring optimizer state
+            if phase == "joint":
+                if self._adapter_warmup:
+                    self.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+            elif phase == "joint_full_vis":
+                if self._adapter_warmup:
+                    self.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+                if self._freeze_shallow_vision:
+                    self.unfreeze_vision()
+            if raw.get("optimizer") is not None:
+                try:
+                    self.optimizer.load_state_dict(raw["optimizer"])
+                except Exception:
+                    pass
+            if raw.get("scaler") is not None and self.scaler is not None:
+                try:
+                    self.scaler.load_state_dict(raw["scaler"])
+                except Exception:
+                    pass
+
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        return {
+            "loaded_model": True,
+            "missing": list(res.missing_keys),
+            "unexpected": list(res.unexpected_keys),
+            "epoch": int(raw.get("epoch", 0)) if isinstance(raw, dict) else 0,
+            "phase": phase,
+            "global_step": int(raw.get("global_step", 0)) if isinstance(raw, dict) else 0,
+            "best_score": float(raw.get("best_score", -float("inf"))) if isinstance(raw, dict) else -float("inf"),
+        }
+
+    def flush_grad(self) -> bool:
+        """Apply any pending accumulated gradients at the end of an epoch."""
+        if self._accum_step % max(1, int(self.cfg.grad_accum_steps)) == 0:
+            return False
+        self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
+        self.optimizer.zero_grad()
+        self._accum_step = 0
+        return True
+
+    def train_step(
+        self,
+        batch: dict[str, Any],
+        num_loops: int = 2,
+        vision_drop_prob_override: float | None = None,
+    ) -> LossBreakdown:
         self.model.train()
+        if self.cfg.freeze_mesh2token:
+            self.model.mesh2token.eval()
+        if self.model.stage0_aux is not None:
+            self.model.stage0_aux.eval()
+        # ConvNeXtPicoBackbone.train(True) automatically keeps frozen shallow stages in .eval()
         accum = max(1, int(self.cfg.grad_accum_steps))
         local_mask = _to_device(batch["local_mask"], self.device)
+        B = int(local_mask.shape[0])
 
-        # 30%-40% random vision drop for unified blind-box capability
-        use_images = batch.get("images")
-        vision_dropped = False
-        if use_images is not None and random.random() < self.cfg.vision_drop_prob:
-            use_images = None
-            vision_dropped = True
+        raw_images = batch.get("images")
+        raw_cur_images = batch.get("current_images")
+        drop_p = (
+            float(vision_drop_prob_override)
+            if vision_drop_prob_override is not None
+            else float(self.cfg.vision_drop_prob)
+        )
+
+        # Sample-level random vision drop (or explicit batch vision_drop_mask)
+        drop_mask: torch.Tensor | None = batch.get("vision_drop_mask")
+        if drop_mask is not None:
+            drop_mask = drop_mask.to(device=self.device, dtype=torch.bool)
+        elif raw_images is not None and drop_p > 0.0:
+            drop_mask = torch.rand(B, device=self.device) < drop_p
+
+        all_dropped = raw_images is None or (drop_mask is not None and bool(drop_mask.all()))
+        use_images = None if all_dropped else raw_images
+        use_cur_images = None if all_dropped else raw_cur_images
+
+        # Reset mode_id -> 0 (blind-box Stage 1B mode) on vision-dropped samples
+        mode_id = _to_device(batch.get("mode_id"), self.device)
+        if mode_id is not None:
+            if all_dropped:
+                mode_id = torch.zeros_like(mode_id)
+            elif drop_mask is not None and bool(drop_mask.any()):
+                mode_id = mode_id.masked_fill(drop_mask, 0)
 
         with _make_autocast(self.device, self.cfg.fp16):
             e_vocab = _resolve_live_vocab(self.model, batch, self.device)
@@ -540,10 +761,16 @@ class Stage2VisionSFTTrainer:
                 local_contact_types=_to_device(batch.get("local_contact_types"), self.device),
                 e_vocab=e_vocab,
                 images=_to_device(use_images, self.device),
-                camera_params=_to_device(batch.get("camera_params"), self.device) if not vision_dropped else None,
+                current_images=_to_device(use_cur_images, self.device),
+                camera_params=_to_device(batch.get("camera_params"), self.device) if not all_dropped else None,
                 current_camera_params=_to_device(batch.get("current_camera_params"), self.device)
-                if not vision_dropped
+                if not all_dropped
                 else None,
+                anchor_uv=_to_device(batch.get("anchor_uv"), self.device) if not all_dropped else None,
+                current_anchor_uv=_to_device(batch.get("current_anchor_uv"), self.device)
+                if not all_dropped
+                else None,
+                mode_id=mode_id,
                 num_loops=num_loops,
                 focus_index=_to_device(batch["target_focus_idx"], self.device),
                 parent_anchors=_to_device(batch.get("parent_anchors"), self.device),
@@ -553,10 +780,18 @@ class Stage2VisionSFTTrainer:
                 candidate_cos_sin=_to_device(batch.get("candidate_cos_sin"), self.device),
                 candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), self.device),
                 gradient_checkpointing=self.cfg.gradient_checkpointing,
+                vision_chunk_size=self.vision_chunk_size,
+                vision_drop_mask=None if all_dropped else drop_mask,
             )
 
-            # Never supervise 2D-3D image projection when the image was dropped for blind-box mode!
-            apply_proj = use_images is not None
+            # Never supervise 2D-3D projection on samples whose image was dropped for blind-box mode!
+            apply_proj = not all_dropped
+            t_proj_uv = _to_device(batch.get("target_proj_uv"), self.device) if apply_proj else None
+            t_proj_vis = _to_device(batch.get("target_proj_vis"), self.device) if apply_proj else None
+            if t_proj_vis is not None and drop_mask is not None and bool(drop_mask.any()):
+                t_proj_vis = t_proj_vis.clone()
+                t_proj_vis[drop_mask] = -1.0
+
             bd = assembly_decision_loss(
                 actions=step_out.actions,
                 target_focus_idx=_to_device(batch["target_focus_idx"], self.device),
@@ -575,9 +810,11 @@ class Stage2VisionSFTTrainer:
                 target_mtp_vocab=_to_device(batch.get("target_mtp_vocab"), self.device),
                 proj_uv=step_out.proj_2d_uv if apply_proj else None,
                 proj_vis_logit=step_out.proj_2d_vis_logit if apply_proj else None,
-                target_proj_uv=_to_device(batch.get("target_proj_uv"), self.device) if apply_proj else None,
-                target_proj_vis=_to_device(batch.get("target_proj_vis"), self.device) if apply_proj else None,
+                target_proj_uv=t_proj_uv,
+                target_proj_vis=t_proj_vis,
                 local_mask=local_mask,
+                parent_anchor_mask=_to_device(batch.get("parent_anchor_mask"), self.device),
+                child_anchor_mask=_to_device(batch.get("child_anchor_mask"), self.device),
             )
             scaled_loss = bd.total / float(accum)
 
@@ -588,13 +825,7 @@ class Stage2VisionSFTTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
-            if self.scaler is not None:
-                self.optimizer.unscale_(self.scaler)
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in self.model.parameters() if p.requires_grad],
-                self.cfg.max_grad_norm,
-            )
-            self.optimizer.step(scaler=self.scaler)
+            self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
             self.optimizer.zero_grad()
         return bd
 
