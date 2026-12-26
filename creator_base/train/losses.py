@@ -686,9 +686,29 @@ def grpo_policy_loss(
         ref_log_probs: [G] frozen SFT reference policy log-prob (detached)
         rewards:       [G] deterministic PhysicsVerifier RLVR scalar rewards
     """
+    if rewards.numel() < 2 or not torch.isfinite(rewards).all():
+        raise ValueError("GRPO needs at least two finite rewards")
     mean_r = rewards.mean()
     std_r = rewards.std().clamp_min(1e-5)
     advantages = ((rewards - mean_r) / std_r).detach()
+    return grpo_loss_with_advantages(
+        log_probs, old_log_probs, ref_log_probs, advantages, mean_r,
+        critic_pred, critic_target, clip_eps, kl_beta,
+    )
+
+
+def grpo_loss_with_advantages(
+    log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    ref_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    mean_r: torch.Tensor,
+    critic_pred: torch.Tensor | None = None,
+    critic_target: torch.Tensor | None = None,
+    clip_eps: float = 0.2,
+    kl_beta: float = 0.04,
+) -> LossBreakdown:
+    """Allow one transition at a time after normalizing over complete sibling trajectories."""
 
     ratio = torch.exp((log_probs - old_log_probs.detach()).clamp(-20.0, 20.0))
     surr1 = ratio * advantages

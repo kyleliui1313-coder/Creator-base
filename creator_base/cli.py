@@ -500,6 +500,7 @@ def cmd_prep_stage2(args: argparse.Namespace) -> None:
         max_sets=args.max_sets,
         resume=not bool(getattr(args, "no_resume", False)),
         domain_rand_train=bool(getattr(args, "domain_rand_train", False)),
+        stage3_targets=args.stage3_targets,
         seed=args.seed,
     )
     print(json.dumps(meta, indent=2, ensure_ascii=False))
@@ -715,9 +716,11 @@ def cmd_demo_assemble(steps: int, out_jsonl: str | None) -> None:
         print(f"Exported AssemblyActionIR JSONL to {path}")
 
 
-def cmd_export_onnx(out_dir: str, int8: bool) -> None:
-    cfg = Creator2Config()
-    model = Creator2Model(cfg)
+def cmd_export_onnx(out_dir: str, int8: bool, ckpt=None, config=None) -> None:
+    from creator_base.train.stage3 import load_policy
+
+    cfg = Creator2Config.from_yaml(config) if config else Creator2Config()
+    model = load_policy(ckpt, cfg) if ckpt else Creator2Model(cfg)
     bundle = export_creator2_onnx_bundle(model, out_dir)
     print(f"Exported FP32 ONNX bundle to {Path(out_dir).resolve()}")
     if int8:
@@ -963,6 +966,7 @@ def main() -> None:
     p_ps2.add_argument("--max-sets", type=int, default=None)
     p_ps2.add_argument("--domain-rand-train", action="store_true")
     p_ps2.add_argument("--no-resume", action="store_true")
+    p_ps2.add_argument("--stage3-targets", action="store_true")
     p_ps2.add_argument("--seed", type=int, default=42)
 
     p_ts2 = sub.add_parser(
@@ -1061,7 +1065,31 @@ def main() -> None:
     p_demo.add_argument("--steps", type=int, default=6)
     p_demo.add_argument("--out-jsonl", type=str, default=None)
 
-    p_exp = sub.add_parser("export-onnx", help="Export 4 split ONNX packages (+ optional INT8)")
+    for command in ("train-stage3", "eval-stage3"):
+        p3 = sub.add_parser(command, help="Online PLACE trajectories with multi-view and physics rewards")
+        p3.add_argument("--ckpt", required=True)
+        p3.add_argument("--stage1-data-dir", required=True)
+        p3.add_argument("--vision-cache-dir", required=True)
+        p3.add_argument("--ldraw-dir", required=True)
+        p3.add_argument("--connector-dir", default="checkpoints/connectors_v2")
+        p3.add_argument("--out-dir", required=True)
+        p3.add_argument("--config")
+        p3.add_argument("--device", default="cuda")
+        p3.add_argument("--fp16", action="store_true")
+        p3.add_argument("--seed", type=int, default=42)
+        p3.add_argument("--views", type=int, default=4)
+        p3.add_argument("--image-size", type=int, default=640)
+        p3.add_argument("--num-loops", type=int, default=2)
+        p3.add_argument("--steps", type=int, default=20)
+        p3.add_argument("--group-size", type=int, default=4)
+        p3.add_argument("--horizon", type=int, default=4)
+        p3.add_argument("--save-every", type=int, default=10)
+        if command == "eval-stage3":
+            p3.add_argument("--split", choices=["val", "test"], default="val")
+
+    p_exp = sub.add_parser("export-onnx", help="Export split ONNX packages (+ optional INT8)")
+    p_exp.add_argument("--ckpt", help="Trained Stage 2 or Stage 3 weights")
+    p_exp.add_argument("--config")
     p_exp.add_argument("--out-dir", type=str, default="exports/onnx")
     p_exp.add_argument("--int8", action="store_true")
 
@@ -1099,7 +1127,11 @@ def main() -> None:
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":
-        cmd_export_onnx(args.out_dir, args.int8)
+        cmd_export_onnx(args.out_dir, args.int8, args.ckpt, args.config)
+    elif args.command in ("train-stage3", "eval-stage3"):
+        from creator_base.train.stage3 import run_stage3
+
+        run_stage3(args)
 
 
 if __name__ == "__main__":

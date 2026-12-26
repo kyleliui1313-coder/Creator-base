@@ -166,6 +166,7 @@ def prepare_stage2_vision_cache(
     splits: Sequence[str] = ("train", "val", "test"),
     resume: bool = True,
     domain_rand_train: bool = False,
+    stage3_targets: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Offline render finished OMR assemblies from an existing Stage 1 cache with zero split leakage.
@@ -176,6 +177,8 @@ def prepare_stage2_vision_cache(
     s1_root = Path(stage1_data_dir)
     omr_root = Path(omr_dir)
     out_root = Path(out_dir)
+    if stage3_targets and not ldraw_dir:
+        raise ValueError("Stage 3 targets require --ldraw-dir")
     img_root = out_root / "images"
     img_root.mkdir(parents=True, exist_ok=True)
     ldraw_path = Path(ldraw_dir) if ldraw_dir is not None else None
@@ -227,7 +230,7 @@ def prepare_stage2_vision_cache(
         del sp_steps
 
     for sp, sid in targets:
-        if resume and sid in views_meta:
+        if resume and sid in views_meta and (not stage3_targets or "stage3" in views_meta[sid]):
             existing_paths = views_meta[sid].get("image_relpaths", [])
             if len(existing_paths) == int(num_views) and all((out_root / rp).is_file() for rp in existing_paths):
                 reused += 1
@@ -249,6 +252,13 @@ def prepare_stage2_vision_cache(
         part_centers: list[np.ndarray] = []
 
         for idx, p in enumerate(placed):
+            if stage3_targets and p["part_id"] not in mesh_cache:
+                from .stage1 import _resolve_part_dat_path
+
+                path = _resolve_part_dat_path(p["part_id"], ldraw_path)
+                if path is None:
+                    raise FileNotFoundError(p["part_id"])
+                mesh_cache[p["part_id"]] = load_mesh(path, ldraw_search_dirs=[ldraw_path], strict=True)
             local_mesh = _resolve_part_mesh(p["part_id"], ldraw_path, part_bank, mesh_cache)
             rot = quat_to_rotmat_np(p["quat_xyzw"])
             # `p["pos_mm"]` is the world position of the part's centroid matching Stage 1
@@ -306,6 +316,16 @@ def prepare_stage2_vision_cache(
             "dominant_ldraw_color_id": int(dom_cid),
             "num_parts": int(len(placed)),
         }
+        if stage3_targets:
+            # Nearest pixel centers. 0 = background, 1..8 = visible semantic color.
+            roles = np.array([p["color_role"] + 1 for p in placed] + [0], dtype=np.uint8)
+            pixels = ((np.arange(128) + 0.5) * image_size / 128).astype(int)
+            views_meta[sid]["stage3"] = {
+                "role_maps": np.stack([roles[r.part_id_buf[np.ix_(pixels, pixels)]] for r in renders]),
+                "part_ids": [p["part_id"] for p in placed],
+                "quats": np.stack([p["quat_xyzw"] for p in placed]),
+                "roles": roles[:-1] - 1,
+            }
         rendered_new += 1
 
     torch.save(views_meta, views_meta_path)

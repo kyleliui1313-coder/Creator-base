@@ -132,3 +132,30 @@ def test_synthetic_cap_and_blind_bore(engine):
     closed = trimesh.util.concatenate([tube, cap])
     assert len([r for r in detect(tube.vertices,tube.faces) if r["kind"] == "round_bore"]) == 2
     assert not detect(closed.vertices,closed.faces)
+
+
+def test_stage3_real_verified_group(engine, monkeypatch):
+    """Control only the draw, leaving angle decoding, collision checks and backward real."""
+    from copy import deepcopy
+    from creator_base.train.stage3 import Target, run_group
+    from creator_base.train.stages import Stage3RLVRGRPOTrainer
+    from creator_base.vision.renderer import make_lookat_camera
+
+    trainer = Stage3RLVRGRPOTrainer(deepcopy(engine.model))
+    env = Creator2AssemblyEngine(trainer.model, engine.vocab, verifier=trainer.verifier)
+    a, b = env.vocab.get("3001"), env.vocab.get("3003")
+    y = env._collision_body_height_and_y_offset(a)[1]
+    seed = env._make_part_state(a, 0, [0., y, 0.], [0, 0, 0, 1], 0, "grey", 0, True, "a")
+    camera = make_lookat_camera([40, 40, 50], [0, 10, 0], width=128, height=128)
+    target = Target(seed, torch.zeros(1, 1, 3, 128, 128),
+                    torch.tensor(camera.params_16d())[None, None], np.ones((1, 128, 128)), 2)
+    pi = next(i for i, p in enumerate(a.ports) if p["role"] == 1)
+    ci = next(i for i, p in enumerate(b.ports) if p["role"] == 2)
+    wrong = next(i for i, p in enumerate(b.ports) if p["role"] == 1)
+    draws = iter([x for j in (ci, wrong) for x in (0, b.vocab_index, 0, pi * len(b.ports) + j, 0, 1)])
+    monkeypatch.setattr(torch, "multinomial", lambda probs, n: torch.tensor([next(draws)]))
+    before = trainer.model.heads.contact_manifold.angle_mode_head.weight.detach().clone()
+    report = run_group(trainer, env, target, 2, 1, 1, update=True)
+    assert report["reasons"] == {"accepted": 1, "incompatible": 1}
+    assert report["reward_std"] > 0 and report["replay_error"] < 1e-4
+    assert not torch.equal(before, trainer.model.heads.contact_manifold.angle_mode_head.weight)
