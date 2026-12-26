@@ -1,0 +1,722 @@
+"""Unit and end-to-end tests for Stage 2A Multimodal Vision SFT pipeline (PR #19)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from creator_base.config import Creator2Config
+from creator_base.geometry.kinematics import quat_to_rotmat_np, rotmat_to_quat_np
+from creator_base.geometry.mesh_io import make_box_mesh, make_brick_mesh
+from creator_base.inference.engine import Creator2AssemblyEngine
+from creator_base.models.creator2 import Creator2Model
+from creator_base.models.layers import RMSNorm
+from creator_base.models.vision_stem import ConvNeXtPicoBackbone, LayerNorm2d
+from creator_base.train.stage0b import prepare_stage0b_dataset
+from creator_base.train.stage1 import Stage1PartBank, prepare_stage1_dataset
+from creator_base.train.stage2 import (
+    Stage2VisionDataset,
+    ThreadedBatchPrefetcher,
+    collate_stage2_batch,
+    evaluate_stage2_visual_lift,
+    fit_stage2,
+    prepare_stage2_vision_cache,
+)
+from creator_base.train.stages import Stage1MicrostructureTrainer, Stage2VisionSFTTrainer, StageTrainConfig
+from creator_base.vision.renderer import (
+    decode_camera_params_16d,
+    make_lookat_camera,
+    rasterize_assembly_view,
+    render_assembly_multiview,
+    transform_camera_params_se3,
+)
+from creator_base.vocab.dynamic_vocab import DynamicPartVocab
+
+
+def _build_synthetic_timm_convnext_pico_state(backbone: ConvNeXtPicoBackbone) -> dict[str, torch.Tensor]:
+    """Build a synthetic timm `convnext_pico` state dict with 4D `conv_mlp` [out, in, 1, 1] weights."""
+    sd: dict[str, torch.Tensor] = {}
+    rng = torch.Generator().manual_seed(123)
+    # Stem
+    sd["stem.0.weight"] = torch.randn(backbone.downsample_layers[0][0].weight.shape, generator=rng)
+    sd["stem.0.bias"] = torch.randn(backbone.downsample_layers[0][0].bias.shape, generator=rng)
+    sd["stem.1.weight"] = torch.randn(backbone.downsample_layers[0][1].weight.shape, generator=rng)
+    sd["stem.1.bias"] = torch.randn(backbone.downsample_layers[0][1].bias.shape, generator=rng)
+
+    for s_idx in range(4):
+        if s_idx > 0:
+            ds = backbone.downsample_layers[s_idx]
+            sd[f"stages.{s_idx}.downsample.0.weight"] = torch.randn(ds[0].weight.shape, generator=rng)
+            sd[f"stages.{s_idx}.downsample.0.bias"] = torch.randn(ds[0].bias.shape, generator=rng)
+            sd[f"stages.{s_idx}.downsample.1.weight"] = torch.randn(ds[1].weight.shape, generator=rng)
+            sd[f"stages.{s_idx}.downsample.1.bias"] = torch.randn(ds[1].bias.shape, generator=rng)
+        for b_idx, blk in enumerate(backbone.stages[s_idx]):
+            p = f"stages.{s_idx}.blocks.{b_idx}"
+            sd[f"{p}.conv_dw.weight"] = torch.randn(blk.dwconv.weight.shape, generator=rng)
+            sd[f"{p}.conv_dw.bias"] = torch.randn(blk.dwconv.bias.shape, generator=rng)
+            sd[f"{p}.norm.weight"] = torch.randn(blk.norm.weight.shape, generator=rng)
+            sd[f"{p}.norm.bias"] = torch.randn(blk.norm.bias.shape, generator=rng)
+            # Authentic timm convnext_pico uses 4D Conv2d(1x1) weights in mlp.fc1 / mlp.fc2!
+            sd[f"{p}.mlp.fc1.weight"] = torch.randn((*blk.pwconv1.weight.shape, 1, 1), generator=rng)
+            sd[f"{p}.mlp.fc1.bias"] = torch.randn(blk.pwconv1.bias.shape, generator=rng)
+            sd[f"{p}.mlp.fc2.weight"] = torch.randn((*blk.pwconv2.weight.shape, 1, 1), generator=rng)
+            sd[f"{p}.mlp.fc2.bias"] = torch.randn(blk.pwconv2.bias.shape, generator=rng)
+            sd[f"{p}.gamma"] = torch.randn(blk.gamma.shape, generator=rng)
+
+    # Extra classification head keys that must be safely ignored
+    sd["head.norm.weight"] = torch.ones(512)
+    sd["head.fc.weight"] = torch.zeros(1000, 512)
+    return sd
+
+
+def test_convnext_pico_4d_conv_mlp_weight_loading_and_strict_completeness(tmp_path: Path) -> None:
+    cfg = Creator2Config()
+    backbone = Creator2Model(cfg).vision_stem.backbone
+    timm_sd = _build_synthetic_timm_convnext_pico_state(backbone)
+
+    loaded = backbone.load_pretrained_state_dict(timm_sd, strict_complete=True)
+    assert loaded == len(backbone.state_dict())
+    # Verify 4D pwconv1/pwconv2 weights were squeezed and loaded accurately
+    assert torch.allclose(
+        backbone.stages[0][0].pwconv1.weight,
+        timm_sd["stages.0.blocks.0.mlp.fc1.weight"].squeeze(-1).squeeze(-1),
+    )
+    assert torch.allclose(
+        backbone.stages[3][1].pwconv2.weight,
+        timm_sd["stages.3.blocks.1.mlp.fc2.weight"].squeeze(-1).squeeze(-1),
+    )
+
+    # Dropping even a single required tensor must fail loudly under strict_complete=True
+    broken = dict(timm_sd)
+    del broken["stages.2.blocks.0.mlp.fc1.weight"]
+    with pytest.raises(RuntimeError, match="pretrained load incomplete"):
+        backbone.load_pretrained_state_dict(broken, strict_complete=True)
+
+    # Offline local .pt file loading works without timm
+    ckpt_file = tmp_path / "convnext_pico_offline.pt"
+    torch.save({"state_dict": timm_sd}, ckpt_file)
+    backbone2 = Creator2Model(cfg).vision_stem.backbone
+    loaded2 = backbone2.load_pretrained_timm(weights_path=str(ckpt_file), strict_complete=True)
+    assert loaded2 == len(backbone2.state_dict())
+
+
+def test_layernorm2d_and_rmsnorm_fp16_stability() -> None:
+    ln2d = LayerNorm2d(16).half()
+    rms = RMSNorm(16).half()
+
+    # Magnitude 500 -> x^2 = 250,000 > FP16 max (65,504); naive FP16 norm produces Inf/NaN
+    x_2d = (torch.randn(2, 16, 4, 4) * 500.0).half()
+    y_2d = ln2d(x_2d)
+    assert torch.isfinite(y_2d).all()
+
+    x_1d = (torch.randn(2, 8, 16) * 500.0).half()
+    y_1d = rms(x_1d)
+    assert torch.isfinite(y_1d).all()
+
+    # Numerical parity with FP32 reference
+    ln2d_f32 = LayerNorm2d(16)
+    ln2d_f32.load_state_dict({k: v.float() for k, v in ln2d.state_dict().items()})
+    ref_2d = ln2d_f32(x_2d.float())
+    assert torch.allclose(y_2d.float(), ref_2d, atol=2e-2)
+
+
+def test_foveation_full_coverage_wild_camera_and_global_cam_conditioning() -> None:
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    vs = model.vision_stem
+    d = cfg.backbone.d_model
+
+    # Use 320x320 for fast CPU test (same 10x10 global pool & multi-scale pyramid contract)
+    imgs = torch.randn(2, 2, 3, 320, 320)
+    cam_a = torch.randn(2, 2, 16)
+    cam_b = torch.randn(2, 2, 16) * 2.0 + 0.5
+    focus_q = torch.randn(2, d)
+
+    with torch.no_grad():
+        pyr = vs.encode_pyramid(imgs)
+        # 1) Unanchored foveation must reach beyond old [-0.57, +0.57] border blind spot
+        fov_toks, uv = vs.foveation(pyr.feat_40x40, focus_q, camera_params=None, anchor_uv=None)
+        assert fov_toks.shape == (2, 36, d)
+        assert float(uv.abs().max()) > 0.65
+        # ONNX-dynamic sentinel anchor_uv=[-2, -2] must match anchor_uv=None exactly
+        sentinel_anc = torch.full((2, 2), -2.0)
+        fov_sent, uv_sent = vs.foveation(pyr.feat_40x40, focus_q, camera_params=None, anchor_uv=sentinel_anc)
+        assert torch.allclose(fov_toks, fov_sent, atol=1e-6)
+        assert torch.allclose(uv, uv_sent, atol=1e-6)
+
+        # 2) All-zero camera_params must route identically to wild_camera_token (camera_params=None)
+        cam_none = vs.foveation.encode_camera(2, 2, imgs.device, None)
+        cam_zero = vs.foveation.encode_camera(2, 2, imgs.device, torch.zeros(2, 2, 16))
+        cam_real = vs.foveation.encode_camera(2, 2, imgs.device, cam_a)
+        assert torch.allclose(cam_none, cam_zero, atol=1e-6)
+        assert not torch.allclose(cam_none, cam_real, atol=1e-3)
+
+        # 3) Camera conditioning must propagate into global_tokens (first 100 of 136 tokens)
+        toks_a, _ = vs.forward_from_pyramid(pyr, focus_q, camera_params=cam_a)
+        toks_b, _ = vs.forward_from_pyramid(pyr, focus_q, camera_params=cam_b)
+        assert not torch.allclose(toks_a[:, :100], toks_b[:, :100], atol=1e-4)
+
+        # 4) Mixed-dtype grid_sample safety (FP16 feature map with FP32 focus_query/camera_params)
+        fmap_half = pyr.feat_40x40.half()
+        vs_half = Creator2Model(cfg).vision_stem.half().eval()
+        fov_h, _ = vs_half.foveation(fmap_half, focus_q.float(), camera_params=cam_a.float())
+        assert fov_h.dtype == torch.float16
+        assert torch.isfinite(fov_h).all()
+
+
+def test_world_pose_proj_zero_init_and_gradient_flow() -> None:
+    cfg = Creator2Config()
+    model = Creator2Model(cfg)
+    B, M, L = 2, 4, 5
+    d = cfg.backbone.d_model
+
+    vis_tok = torch.randn(B, 136, d)
+    macro_e = torch.randn(B, M, d)
+    macro_m = torch.randn(B, M, cfg.backbone.macro_meta_dim)
+    macro_mask = torch.ones(B, M, dtype=torch.bool)
+    local_e = torch.randn(B, L, d)
+    local_m = torch.randn(B, L, cfg.backbone.part_meta_dim)
+    local_mask = torch.ones(B, L, dtype=torch.bool)
+    pos = torch.randn(B, L, 3) * 20.0
+    quat = torch.tensor([0.0, 0.0, 0.0, 1.0]).view(1, 1, 4).expand(B, L, 4).clone()
+    mode_id = torch.full((B,), 2, dtype=torch.long)
+
+    # Zero-initialized world_pose_proj guarantees bit-identical Stage 1B startup behavior
+    seq_no_pose, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, local_mask, mode_id=mode_id
+    )
+    seq_with_pose, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, local_mask,
+        local_pos_mm=pos, local_quat_xyzw=quat, mode_id=mode_id,
+    )
+    assert torch.allclose(seq_no_pose, seq_with_pose, atol=1e-7)
+
+    # Backward pass must give non-zero gradients to world_pose_proj
+    loss = (seq_with_pose ** 2).mean()
+    loss.backward()
+    assert model.backbone.world_pose_proj.weight.grad is not None
+    assert float(model.backbone.world_pose_proj.weight.grad.abs().sum()) > 0.0
+
+
+def test_muon_excludes_vision_backbone_and_lr_schedule_survives_unfreeze() -> None:
+    cfg = Creator2Config()
+    model = Creator2Model(cfg)
+    trainer = Stage2VisionSFTTrainer(
+        model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, freeze_mesh2token=True),
+        freeze_shallow_vision=True,
+        adapter_warmup=False,
+        vision_backbone_lr=6e-5,
+    )
+
+    vis_backbone_ids = {id(p) for p in model.vision_stem.backbone.parameters()}
+    muon_ids = {id(p) for g in trainer.optimizer.muon.param_groups for p in g["params"]}
+    adamw_ids = {id(p) for g in trainer.optimizer.adamw.param_groups for p in g["params"]}
+
+    # Zero pretrained ConvNeXt backbone tensors in Muon!
+    assert len(vis_backbone_ids & muon_ids) == 0
+    # Trainable deep ConvNeXt stages must live in AdamW with dedicated low LR
+    trainable_vis_ids = {id(p) for p in model.vision_stem.backbone.parameters() if p.requires_grad}
+    assert trainable_vis_ids.issubset(adamw_ids)
+    vis_groups = [g for g in trainer.optimizer.adamw.param_groups if g.get("group_name") == "vision_backbone"]
+    assert len(vis_groups) == 1
+    assert abs(vis_groups[0]["lr"] - 6e-5) < 1e-12
+
+    # Cosine factor scales cleanly relative to base_lr
+    trainer.optimizer.apply_lr_factor(0.5)
+    assert abs(vis_groups[0]["lr"] - 3e-5) < 1e-12
+
+    # Unfreezing shallow stages preserves AdamW object identity and still keeps 0 vision tensors in Muon
+    adamw_obj = trainer.optimizer.adamw
+    added = trainer.unfreeze_vision()
+    assert added > 0
+    assert trainer.optimizer.adamw is adamw_obj
+    muon_ids_after = {id(p) for g in trainer.optimizer.muon.param_groups for p in g["params"]}
+    assert len(vis_backbone_ids & muon_ids_after) == 0
+    trainer.optimizer.apply_lr_factor(0.25)
+    for g in trainer.optimizer.adamw.param_groups:
+        assert abs(g["lr"] - 0.25 * g["base_lr"]) < 1e-12
+
+
+def test_stage2_trainer_load_order_freeze_and_phase_transitions(tmp_path: Path) -> None:
+    cfg = Creator2Config()
+    # Save a mock Stage 1 checkpoint with distinctive no_image_tokens & random vision backbone
+    s1_model = Creator2Model(cfg)
+    with torch.no_grad():
+        s1_model.vision_stem.no_image_tokens.fill_(0.42)
+        s1_model.vision_stem.backbone.downsample_layers[0][0].weight.fill_(-9.0)
+    s1_trainer = Stage1MicrostructureTrainer(s1_model, StageTrainConfig(device="cpu"))
+    s1_ckpt = tmp_path / "stage1.pt"
+    s1_trainer.save_checkpoint(s1_ckpt, epoch=10)
+
+    # Create Stage 2 trainer in Phase 1 warmup, load synthetic pretrained vision, then Stage 1B
+    s2_model = Creator2Model(cfg)
+    s2_trainer = Stage2VisionSFTTrainer(
+        s2_model,
+        StageTrainConfig(device="cpu", freeze_mesh2token=True),
+        adapter_warmup=True,
+    )
+    timm_sd = _build_synthetic_timm_convnext_pico_state(s2_model.vision_stem.backbone)
+    s2_model.vision_stem.backbone.load_pretrained_state_dict(timm_sd, strict_complete=True)
+    expected_stem_w = s2_model.vision_stem.backbone.downsample_layers[0][0].weight.detach().clone()
+
+    bad = tmp_path / "invalid.pt"
+    torch.save({"model": {"bogus": torch.tensor(1)}}, bad)
+    with pytest.raises(ValueError, match="Incompatible Stage 1"):
+        s2_trainer.load_stage1_checkpoint(bad)
+    with pytest.raises(ValueError, match="Stage 2 resume"):
+        s2_trainer.load_checkpoint(s1_ckpt, restore_training_state=True)
+    # The actual pre-PR Stage 1B has no world pose projection or Stage 2 aux heads.
+    legacy = {k: v for k, v in s1_model.state_dict().items() if not k.startswith("backbone.world_pose_proj.")}
+    torch.save({"model": legacy}, s1_ckpt)
+    rep = s2_trainer.load_stage1_checkpoint(s1_ckpt, preserve_vision_backbone=True)
+    assert rep["loaded_stage1"] is True
+    # Stage 1B no_image_tokens restored, while pretrained ConvNeXt stem was NOT clobbered
+    assert torch.allclose(s2_model.vision_stem.no_image_tokens, torch.full_like(s2_model.vision_stem.no_image_tokens, 0.42))
+    assert torch.allclose(s2_model.vision_stem.backbone.downsample_layers[0][0].weight, expected_stem_w)
+
+    # Phase 1: backbone & heads frozen except world_pose_proj; mesh2token frozen; shallow stages stay eval()
+    assert not any(p.requires_grad for p in s2_model.mesh2token.parameters())
+    assert all(p.requires_grad for p in s2_model.backbone.world_pose_proj.parameters())
+    assert not any(p.requires_grad for p in s2_model.heads.parameters())
+    s2_model.train()
+    assert not s2_model.vision_stem.backbone.stages[0].training
+
+    # Phase 2 transition: unfreezes backbone, heads, deep vision stages; keeps mesh2token & stages 0-1 frozen
+    added = s2_trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+    assert added > 0
+    assert all(p.requires_grad for p in s2_model.heads.parameters())
+    assert not any(p.requires_grad for p in s2_model.mesh2token.parameters())
+    assert not any(p.requires_grad for p in s2_model.vision_stem.backbone.stages[0].parameters())
+    assert all(p.requires_grad for p in s2_model.vision_stem.backbone.stages[3].parameters())
+    s2_model.train()
+    assert not s2_model.vision_stem.backbone.stages[0].training
+    assert s2_model.vision_stem.backbone.stages[3].training
+
+
+def test_vision_gradient_checkpointing_and_chunking_parity() -> None:
+    cfg = Creator2Config()
+    torch.manual_seed(7)
+    m_ref = Creator2Model(cfg).vision_stem.train()
+    m_gc = Creator2Model(cfg).vision_stem.train()
+    m_gc.load_state_dict(m_ref.state_dict())
+
+    imgs = torch.randn(2, 2, 3, 160, 160)
+    pyr_ref = m_ref.encode_pyramid(imgs, gradient_checkpointing=False, chunk_size=None)
+    pyr_gc = m_gc.encode_pyramid(imgs, gradient_checkpointing=True, chunk_size=2)
+
+    assert torch.allclose(pyr_ref.feat_40x40, pyr_gc.feat_40x40, atol=1e-4)
+    assert torch.allclose(pyr_ref.global_tokens, pyr_gc.global_tokens, atol=1e-4)
+
+    (pyr_ref.feat_40x40.mean() + pyr_ref.global_tokens.mean()).backward()
+    (pyr_gc.feat_40x40.mean() + pyr_gc.global_tokens.mean()).backward()
+    for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_gc.named_parameters()):
+        if p1.grad is not None:
+            assert p2.grad is not None, f"Missing grad for {n1}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-4), f"Grad mismatch in {n1}"
+
+
+def test_pure_numpy_zbuffer_renderer_occlusion_seams_and_se3_invariance() -> None:
+    # Front large brick completely occludes smaller rear brick along +Z camera axis
+    front = make_box_mesh(size_mm=(32.0, 20.0, 8.0), center_mm=(0.0, 10.0, 20.0), name="front")
+    hidden = make_box_mesh(size_mm=(8.0, 8.0, 8.0), center_mm=(0.0, 10.0, -20.0), name="hidden")
+    centers = np.array([[0.0, 10.0, 20.0], [0.0, 10.0, -20.0]], dtype=np.float32)
+    colors = [(200, 30, 30), (30, 60, 200)]
+
+    cam = make_lookat_camera(
+        eye_mm=np.array([0.0, 10.0, 160.0], dtype=np.float32),
+        target_mm=np.array([0.0, 10.0, 0.0], dtype=np.float32),
+        width=160,
+        height=160,
+    )
+    rr = rasterize_assembly_view([front, hidden], colors, centers, cam, min_visible_px=8)
+    assert rr.rgb.shape == (160, 160, 3)
+    assert rr.part_vis[0] == 1.0 and rr.part_visible_px[0] > 50
+    assert rr.part_vis[1] == 0.0 and rr.part_visible_px[1] == 0
+
+    # Multi-view orbit camera normalization & SE(3) invariance
+    renders = render_assembly_multiview([front, hidden], colors, centers, num_views=6, width=128, height=128)
+    assert len(renders) == 6
+    cam_mat = np.stack([r.camera_params for r in renders], axis=0)
+    assert cam_mat.shape == (6, 16)
+    R0 = cam_mat[0, :9].reshape(3, 3)
+    assert np.allclose(R0.T @ R0, np.eye(3), atol=1e-4)
+
+    # Joint SE(3) transformation leaves projected 2D (u, v) strictly invariant
+    rad = np.deg2rad(90.0)
+    Rw = np.array([[np.cos(rad), 0.0, np.sin(rad)], [0.0, 1.0, 0.0], [-np.sin(rad), 0.0, np.cos(rad)]], dtype=np.float32)
+    tw = np.array([17.5, 0.0, -11.2], dtype=np.float32)
+    cam_aug = transform_camera_params_se3(cam_mat, Rw, tw)
+
+    for v in range(6):
+        R_orig, t_orig, fx, fy, cx, cy = decode_camera_params_16d(cam_mat[v], width=128, height=128)
+        p_c0 = (R_orig @ centers.T).T + t_orig[None, :]
+        u0 = 2.0 * (fx * (p_c0[:, 0] / p_c0[:, 2]) + cx) / 127.0 - 1.0
+        v0 = 2.0 * (fy * (p_c0[:, 1] / p_c0[:, 2]) + cy) / 127.0 - 1.0
+
+        centers_aug = (Rw @ centers.T).T + tw[None, :]
+        R_new, t_new, fx2, fy2, cx2, cy2 = decode_camera_params_16d(cam_aug[v], width=128, height=128)
+        p_c1 = (R_new @ centers_aug.T).T + t_new[None, :]
+        u1 = 2.0 * (fx2 * (p_c1[:, 0] / p_c1[:, 2]) + cx2) / 127.0 - 1.0
+        v1 = 2.0 * (fy2 * (p_c1[:, 1] / p_c1[:, 2]) + cy2) / 127.0 - 1.0
+        assert np.allclose(u0, u1, atol=1e-4)
+        assert np.allclose(v0, v1, atol=1e-4)
+
+
+def _write_ldraw_brick_and_primitives(lib: Path) -> None:
+    p_dir = lib / "p"
+    p_dir.mkdir(parents=True, exist_ok=True)
+    stud_txt = "\n".join(
+        [
+            "0 Stud",
+            "4 16 -6 -4 -6  6 -4 -6  6 -4 6  -6 -4 6",
+            "4 16 -6 0 -6  6 0 -6  6 -4 -6  -6 -4 -6",
+            "4 16 6 0 -6  6 0 6  6 -4 6  6 -4 -6",
+            "4 16 6 0 6  -6 0 6  -6 -4 6  6 -4 6",
+            "4 16 -6 0 6  -6 0 -6  -6 -4 -6  -6 -4 6",
+        ]
+    )
+    (p_dir / "stud.dat").write_text(stud_txt + "\n", encoding="utf-8")
+    (p_dir / "stud4a.dat").write_text("0 Tube\n" + stud_txt + "\n", encoding="utf-8")
+
+    parts_dir = lib / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    for pid, (sx, sz, sh) in [("3001.dat", (2, 4, 3)), ("3003.dat", (2, 2, 3))]:
+        mesh = make_brick_mesh(sx, sz, sh)
+        lines = [f"0 Synthetic {pid}"]
+        for f in mesh.faces:
+            coords = []
+            for v in (mesh.vertices[f[0]], mesh.vertices[f[1]], mesh.vertices[f[2]]):
+                coords.extend([v[0] / 0.4, -v[1] / 0.4, -v[2] / 0.4])
+            lines.append("3 16 " + " ".join(f"{c:.4f}" for c in coords))
+        for ix in range(sx):
+            for iz in range(sz):
+                x_ldu = (ix - (sx - 1) * 0.5) * 20.0
+                z_ldu = (iz - (sz - 1) * 0.5) * 20.0
+                lines.append(f"1 16 {x_ldu:.2f} {-sh * 8.0:.2f} {z_ldu:.2f} 1 0 0 0 1 0 0 0 1 stud.dat")
+                lines.append(f"1 16 {x_ldu:.2f} -1.00 {z_ldu:.2f} 1 0 0 0 1 0 0 0 1 stud4a.dat")
+        (parts_dir / pid).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _make_tiny_stage1_and_omr_workspace(tmp_path: Path) -> tuple[Path, Path, Path, Creator2Config]:
+    """Create a self-contained Stage 0B -> Stage 1 -> OMR workspace with real LDraw meshes."""
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    lib = tmp_path / "ldraw"
+    omr_dir = tmp_path / "omr"
+    s0b_dir = tmp_path / "stage0b_data"
+    s1_dir = tmp_path / "stage1_data"
+    _write_ldraw_brick_and_primitives(lib)
+    omr_dir.mkdir(parents=True)
+    s1_dir.mkdir(parents=True)
+
+    # 4 distinct assemblies with realistic OMR filenames (descriptive titles + mixed-case .MPD/.ldr)
+    assemblies = {
+        "10220-1 - Red Camper.MPD": [(4, 0, 0, 0, "3001.dat"), (4, 0, -24, 0, "3003.dat"), (14, 0, -48, 0, "3003.dat")],
+        "10221-1 - Blue Cruiser.ldr": [(1, 0, 0, 0, "3001.dat"), (1, 20, -24, 0, "3003.dat"), (15, 20, -48, 0, "3003.dat")],
+        "10222-1 - Red Speeder.mpd": [(4, 0, 0, 0, "3001.dat"), (4, -20, -24, 0, "3003.dat"), (14, -20, -48, 0, "3003.dat")],
+        "10223-1 - Blue Racer.LDR": [(1, 0, 0, 0, "3001.dat"), (1, 0, -24, 20, "3003.dat"), (15, 0, -48, 20, "3003.dat")],
+    }
+    for fname, lines in assemblies.items():
+        body = [f"0 {fname}"]
+        for col, x, y, z, pid in lines:
+            body.append(f"1 {col} {x} {y} {z} 1 0 0 0 1 0 0 0 1 {pid}")
+        (omr_dir / fname).write_text("\n".join(body) + "\n", encoding="utf-8")
+
+    prepare_stage0b_dataset(
+        ldraw_dir=lib,
+        omr_dir=omr_dir,
+        out_dir=s0b_dir,
+        num_replay_queries=8,
+        voxel_resolution=16,
+        neg_ratio=0.5,
+        val_fraction=0.25,
+        test_fraction=0.0,
+        seed=7,
+    )
+    # Lock explicit deterministic 2-train / 2-val split using canonical ZeroLeakageFilter set_keys
+    s0b_meta_path = s0b_dir / "metadata.json"
+    meta_obj = json.loads(s0b_meta_path.read_text(encoding="utf-8"))
+    meta_obj["set_ids"] = {"train": ["10220-1", "10221-1"], "val": ["10222-1", "10223-1"], "test": []}
+    s0b_meta_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
+    s0b_ckpt = tmp_path / "stage0b.pt"
+    torch.save({"mesh2token": model.mesh2token.state_dict()}, s0b_ckpt)
+
+    prepare_stage1_dataset(
+        omr_dir=omr_dir,
+        parts_cache_path=s0b_dir / "parts_cache.pt",
+        stage0b_ckpt=s0b_ckpt,
+        out_dir=s1_dir,
+        encoder=model.mesh2token,
+        stage0b_meta_path=s0b_meta_path,
+        ldraw_dir=lib,
+        device="cpu",
+    )
+    return s1_dir, omr_dir, lib, cfg
+
+
+def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: Path) -> None:
+    from functools import partial
+    from torch.utils.data import DataLoader
+    from creator_base.train.stage1 import Stage1SequenceDataset
+
+    s1_dir, omr_dir, ldraw_dir, cfg = _make_tiny_stage1_and_omr_workspace(tmp_path)
+    vis_dir = tmp_path / "stage2_vision_cache"
+
+    # 1. Offline multi-view Z-buffer render inheriting Stage 1 splits (real LDraw meshes + real OMR filenames!)
+    meta = prepare_stage2_vision_cache(
+        stage1_data_dir=s1_dir,
+        omr_dir=omr_dir,
+        out_dir=vis_dir,
+        ldraw_dir=ldraw_dir,
+        num_views=4,
+        image_size=128,
+        jpeg_quality=90,
+    )
+    assert meta["total_sets_cached"] == 4
+    assert meta["split_coverage"]["train"] == 2
+    assert meta["split_coverage"]["val"] == 2
+    assert meta["missing_omr_count"] == 0
+    assert meta["coord_alignment_max_err_mm"] < 1e-3
+
+    # 2. Streaming V=4 + V=1 datasets sharing Stage1PartBank + views_meta + base_dataset
+    shared_bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
+    shared_vmeta = torch.load(vis_dir / "views_meta.pt", map_location="cpu", weights_only=False)
+    assert shared_vmeta["10220-1"]["dominant_ldraw_color_id"] == 4
+    assert shared_vmeta["10221-1"]["dominant_ldraw_color_id"] == 1
+    collate_fn = partial(collate_stage2_batch, e_vocab=shared_bank.e_vocab)
+    shared_train_base = Stage1SequenceDataset(
+        s1_dir, split="train", part_bank=shared_bank, max_local_parts=8, hard_neg_prob=0.25
+    )
+
+    ds_v4 = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=4, image_size=128,
+        part_bank=shared_bank, views_meta=shared_vmeta, base_dataset=shared_train_base,
+        max_local_parts=8, hard_neg_prob=0.25, se3_aug=True, wild_camera_drop_prob=0.5,
+    )
+    ds_v1 = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=1, image_size=128,
+        part_bank=shared_bank, views_meta=shared_vmeta, base_dataset=shared_train_base,
+        max_local_parts=8, hard_neg_prob=0.25, se3_aug=True, wild_camera_drop_prob=0.5,
+    )
+    ds_val = Stage2VisionDataset(
+        s1_dir, vis_dir, split="val", num_views=4, image_size=128,
+        part_bank=shared_bank, views_meta=shared_vmeta, max_local_parts=8,
+        hard_neg_prob=0.0, se3_aug=False,
+    )
+    assert len(ds_v4) > 0 and len(ds_val) > 0
+
+    sid = ds_val.base.steps[ds_val.valid_indices[0]]["set_id"]
+    other = ds_val._pick_distractor_set(sid, 0, False)
+    assert other and other != sid
+    original_cam = shared_vmeta[other]["camera_params"]
+    shared_vmeta[other]["camera_params"] = original_cam + 10
+    true = ds_val[0]
+    ds_val.target_override_mode = "random_wrong"
+    assert torch.equal(true["camera_params"], ds_val[0]["camera_params"])
+    ds_val.target_override_mode = "camera_only"
+    assert not ds_val[0]["images"].any()
+    assert torch.equal(true["camera_params"], ds_val[0]["camera_params"])
+    shared_vmeta[other]["camera_params"] = original_cam
+    ds_val.target_override_mode = "true"
+
+    # Verify ThreadedBatchPrefetcher yields exact batches cleanly and exits cleanly on early break
+    loader_v4 = DataLoader(ds_v4, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
+    loader_v1 = DataLoader(ds_v1, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
+    loader_val = DataLoader(ds_val, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
+    for _ in ThreadedBatchPrefetcher(loader_v4, prefetch_depth=2):
+        break  # early exit must not hang or leak producer thread
+    prefetched = list(ThreadedBatchPrefetcher(loader_v4, prefetch_depth=2))
+    assert len(prefetched) == len(loader_v4)
+    assert prefetched[0]["images"].shape[1:] == (4, 3, 128, 128)
+    assert prefetched[0]["target_proj_uv"].shape[1:] == (4, 8, 2)
+
+    # 3. Two-phase fit_stage2 with include_aux_heads=True (exercises Projection2D3DAuxHead.forward_multiview!)
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer = Stage2VisionSFTTrainer(
+        model,
+        StageTrainConfig(
+            device="cpu",
+            batch_size=2,
+            grad_accum_steps=1,
+            gradient_checkpointing=True,
+            freeze_mesh2token=True,
+            vision_drop_prob=0.25,
+        ),
+        adapter_warmup=True,
+        vision_chunk_size=2,
+    )
+    run_dir = tmp_path / "stage2_run"
+    history = fit_stage2(
+        trainer,
+        loader_v4,
+        train_loader_v1=loader_v1,
+        val_loader=loader_val,
+        warmup_epochs=1,
+        joint_epochs=1,
+        num_loops=1,
+        out_dir=run_dir,
+        max_noimg_drop=1.0,  # tiny random fixture can move by an entire class
+        use_thread_prefetch=True,
+    )
+    assert len(history) == 2
+    assert history[0]["phase"] == "warmup"
+    assert history[1]["phase"] == "joint"
+    assert np.isfinite(history[0]["train_total"]) and np.isfinite(history[1]["train_total"])
+    assert "val_proj_vis_acc" in history[1] and np.isfinite(history[1]["val_proj_vis_acc"])
+    assert "val_proj_uv_mae" in history[1] and np.isfinite(history[1]["val_proj_uv_mae"])
+    assert (run_dir / "best_stage2.pt").is_file()
+    assert (run_dir / "best_visual_stage2.pt").is_file()
+    assert (run_dir / "last_stage2.pt").is_file()
+    assert (run_dir / "history.jsonl").is_file()
+
+    # Verify full resume roundtrip (epoch/phase/global_step/best_score/optimizer preserved)
+    model_res = Creator2Model(cfg, include_aux_heads=True)
+    trainer_res = Stage2VisionSFTTrainer(
+        model_res,
+        StageTrainConfig(device="cpu", batch_size=2, grad_accum_steps=1, freeze_mesh2token=True),
+        adapter_warmup=True,
+        vision_chunk_size=2,
+    )
+    rep_res = trainer_res.load_checkpoint(run_dir / "last_stage2.pt", restore_training_state=True)
+    assert rep_res["selection"]["baseline"]["focus_acc"] == history[0]["baseline_noimg_focus_acc"]
+    assert rep_res["selection"]["best_visual"] == max(r["visual_score"] for r in history)
+    assert rep_res["epoch"] == 2
+    assert rep_res["phase"] == "joint"
+    assert rep_res["global_step"] > 0
+    assert not trainer_res._adapter_warmup
+
+    # Force unique colors to verify unavailable controls are not replaced with unrelated images.
+    for i, set_id in enumerate(ds_val._split_set_ids):
+        shared_vmeta[set_id]["dominant_ldraw_color_id"] = i + 1
+    lift = evaluate_stage2_visual_lift(
+        trainer,
+        s1_dir,
+        vis_dir,
+        split="val",
+        num_views=4,
+        image_size=128,
+        batch_size=2,
+        max_local_parts=8,
+        num_loops=1,
+        part_bank=shared_bank,
+        views_meta=shared_vmeta,
+    )
+    for key in ("true_target", "no_image", "random_wrong_target", "same_palette_wrong_target", "geom_broken_target"):
+        assert key in lift
+    assert "vocab_top1_vs_geom_broken" in lift["visual_lift"]
+    assert lift["visual_lift"]["vocab_top1_vs_same_palette_wrong"] is None
+    assert lift["control_coverage"]["same_palette_steps"] == 0
+    assert lift["control_coverage"]["random_wrong_steps"] == len(ds_val)
+    assert lift["visual_lift"]["vocab_top1_vs_camera_only"] is not None
+
+    for set_id in ds_val._split_set_ids:
+        shared_vmeta[set_id]["dominant_ldraw_color_id"] = 4
+    matched = evaluate_stage2_visual_lift(
+        trainer, s1_dir, vis_dir, split="val", num_views=1, image_size=128,
+        batch_size=2, max_local_parts=8, num_loops=1, max_batches=1,
+        part_bank=shared_bank, views_meta=shared_vmeta,
+    )
+    assert matched["control_coverage"]["same_palette_fraction"] == 1.0
+    assert matched["visual_lift"]["vocab_top1_vs_same_palette_wrong"] is not None
+
+    # 5. Dual-stream engine.assemble with reference_image + camera_params + current_render_fn
+    vocab = DynamicPartVocab(model.mesh2token)
+    vocab.register_mesh("3001_brick_2x4", make_brick_mesh(2, 4, 3, name="3001_brick_2x4"))
+    vocab.register_mesh("3003_brick_2x2", make_brick_mesh(2, 2, 3, name="3003_brick_2x2"))
+    engine = Creator2AssemblyEngine(model=model, vocab=vocab)
+
+    render_calls = 0
+
+    def _mock_current_render(parts):
+        nonlocal render_calls
+        render_calls += 1
+        return torch.randn(1, 3, 128, 128), torch.randn(1, 16)
+
+    ref_img = torch.randn(1, 3, 128, 128)
+    ref_cam = torch.randn(1, 16)
+    res = engine.assemble(
+        reference_image=ref_img,
+        camera_params=ref_cam,
+        current_render_fn=_mock_current_render,
+        num_steps=2,
+    )
+    assert render_calls >= 1
+    assert len(res.parts) >= 2
+
+
+def test_muon_adamw_atomic_fp16_nan_protection_and_empty_grad_safety() -> None:
+    """Verify NaN in one sub-optimizer never poisons the other and empty grads never crash GradScaler."""
+    cfg = Creator2Config()
+    model = Creator2Model(cfg)
+    trainer = Stage2VisionSFTTrainer(
+        model, StageTrainConfig(device="cpu", freeze_mesh2token=True), adapter_warmup=False
+    )
+
+    class _MockScaler:
+        def __init__(self) -> None:
+            self.scale = 1024.0
+            self.unscaled: list[int] = []
+            self.stepped: list[int] = []
+            self.updates: list[float | None] = []
+
+        def unscale_(self, opt) -> None:
+            self.unscaled.append(id(opt))
+
+        def step(self, opt) -> None:
+            self.stepped.append(id(opt))
+            opt.step()
+
+        def get_scale(self) -> float:
+            return self.scale
+
+        def get_backoff_factor(self) -> float:
+            return 0.5
+
+        def update(self, new_scale: float | None = None) -> None:
+            self.updates.append(new_scale)
+            if new_scale is not None:
+                self.scale = float(new_scale)
+
+    # Case A: Inject NaN into a Muon param while AdamW param has finite grad -> BOTH must skip cleanly!
+    muon_p = trainer.optimizer.muon.param_groups[0]["params"][0]
+    adamw_p = trainer.optimizer.adamw.param_groups[0]["params"][0]
+    adamw_before = adamw_p.detach().clone()
+    muon_p.grad = torch.full_like(muon_p, float("nan"))
+    adamw_p.grad = torch.ones_like(adamw_p) * 0.1
+
+    scaler = _MockScaler()
+    did_step = trainer.optimizer.clip_and_step(1.0, scaler=scaler)
+    assert did_step is False
+    assert len(scaler.stepped) == 0  # Neither sub-optimizer stepped!
+    assert torch.isfinite(adamw_p).all()
+    assert torch.allclose(adamw_p, adamw_before)  # Healthy AdamW weights untouched!
+    assert scaler.scale == 512.0  # Backed off cleanly
+
+    # Case B: Only AdamW has grads (Muon has zero grads, e.g., all_dropped Phase 1 step) -> no crash!
+    trainer.optimizer.zero_grad()
+    adamw_p.grad = torch.ones_like(adamw_p) * 0.1
+    scaler2 = _MockScaler()
+    did_step2 = trainer.optimizer.clip_and_step(1.0, scaler=scaler2)
+    assert did_step2 is True
+    assert scaler2.unscaled == [id(trainer.optimizer.adamw)]
+    assert scaler2.stepped == [id(trainer.optimizer.adamw)]
+
+
+
+def test_stage2_selection_cannot_reward_forgetting() -> None:
+    from creator_base.train.stage2 import _selection_scores
+
+    base = dict(focus_acc=0.3, vocab_top1=0.25, pair_top1=0.22)
+    metrics = {f"val_{k}": 0.4 for k in base}
+    metrics.update({f"val_noimg_{k}": v for k, v in base.items()})
+    visual, score, ok = _selection_scores(metrics, base, 0.02)
+    assert ok
+    metrics["val_noimg_vocab_top1"] -= 0.1
+    v2, s2, ok2 = _selection_scores(metrics, base, 0.02)
+    assert v2 == visual and s2 < score and not ok2

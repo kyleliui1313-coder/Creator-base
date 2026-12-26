@@ -32,9 +32,17 @@ from creator_base.train.stage1 import (
     fit_stage1,
     prepare_stage1_dataset,
 )
+from creator_base.train.stage2 import (
+    Stage2VisionDataset,
+    collate_stage2_batch,
+    evaluate_stage2_visual_lift,
+    fit_stage2,
+    prepare_stage2_vision_cache,
+)
 from creator_base.train.stages import (
     Stage0Mesh2TokenTrainer,
     Stage1MicrostructureTrainer,
+    Stage2VisionSFTTrainer,
     StageTrainConfig,
 )
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab
@@ -300,15 +308,18 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         rep = trainer.load_checkpoint(args.resume)
         print(f"Resumed Stage 1 checkpoint: {json.dumps(rep)}")
 
+    shared_bank = Stage1PartBank.load(Path(args.data_dir) / "part_bank.pt")
     train_ds = Stage1SequenceDataset(
         args.data_dir,
         split="train",
+        part_bank=shared_bank,
         max_local_parts=args.max_local_parts,
         hard_neg_prob=args.hard_neg_prob,
     )
     val_ds = Stage1SequenceDataset(
         args.data_dir,
         split="val",
+        part_bank=shared_bank,
         max_local_parts=args.max_local_parts,
         hard_neg_prob=args.hard_neg_prob,
     )
@@ -467,6 +478,218 @@ def cmd_diagnose_stage1_pose(args: argparse.Namespace) -> None:
         device=args.device,
     )
     out = {"checkpoint_load": rep, "split": args.split, **diag}
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def cmd_prep_stage2(args: argparse.Namespace) -> None:
+    meta = prepare_stage2_vision_cache(
+        stage1_data_dir=args.stage1_data_dir,
+        omr_dir=args.omr_dir,
+        out_dir=args.out_dir,
+        ldraw_dir=getattr(args, "ldraw_dir", None),
+        num_views=args.num_views,
+        image_size=args.image_size,
+        jpeg_quality=args.jpeg_quality,
+        fov_deg=args.fov_deg,
+        margin=args.margin,
+        min_visible_px=args.min_visible_px,
+        max_sets=args.max_sets,
+        resume=not bool(getattr(args, "no_resume", False)),
+        domain_rand_train=bool(getattr(args, "domain_rand_train", False)),
+        seed=args.seed,
+    )
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
+def cmd_train_stage2(args: argparse.Namespace) -> None:
+    from functools import partial
+    import torch
+    from torch.utils.data import DataLoader
+
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    # Enable training-only Projection2D3DAuxHead (0 inference params) for multi-view 2D-3D grounding
+    model = Creator2Model(cfg, include_aux_heads=True)
+    s2_cfg = StageTrainConfig(
+        device=args.device,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        fp16=args.fp16,
+        gradient_checkpointing=args.gradient_checkpointing,
+        muon_lr=args.muon_lr,
+        adamw_lr=args.adamw_lr,
+        freeze_mesh2token=args.freeze_mesh2token,
+        vision_drop_prob=args.vision_drop_prob,
+    )
+    use_warmup = int(args.warmup_epochs) > 0
+    trainer = Stage2VisionSFTTrainer(
+        model,
+        s2_cfg,
+        freeze_shallow_vision=True,
+        adapter_warmup=use_warmup,
+        vision_backbone_lr=args.vision_backbone_lr,
+        vision_chunk_size=args.vision_chunk_size,
+    )
+
+    start_epoch = 0
+    start_global_step = 0
+    initial_best_score = -float("inf")
+    if args.resume:
+        rep = trainer.load_checkpoint(args.resume, restore_training_state=True)
+        start_epoch = int(rep.get("epoch", 0))
+        start_global_step = int(rep.get("global_step", 0))
+        initial_best_score = float(rep.get("best_score", -float("inf")))
+        print(f"Resumed Stage 2 checkpoint: {json.dumps(rep)}")
+    else:
+        if args.vision_pretrained or args.vision_weights:
+            vrep = trainer.load_pretrained_vision(
+                model_name=args.vision_model_name,
+                weights_path=args.vision_weights,
+                strict_complete=True,
+            )
+            print(f"Loaded pretrained ConvNeXt-Pico vision backbone: {json.dumps(vrep)}")
+        if args.init_stage1:
+            rep = trainer.load_stage1_checkpoint(
+                args.init_stage1,
+                preserve_vision_backbone=bool(args.vision_pretrained or args.vision_weights),
+            )
+            print(f"Loaded Stage 1 checkpoint: {json.dumps(rep)}")
+
+    # Share a single Stage1PartBank + views_meta + base train Stage1SequenceDataset across V=4/V=1
+    # to avoid loading steps_train.pt twice (saves 1.5-4 GB RAM on 16 GB Windows machines!)
+    shared_bank = Stage1PartBank.load(Path(args.stage1_data_dir) / "part_bank.pt")
+    shared_vmeta = torch.load(
+        Path(args.vision_cache_dir) / "views_meta.pt", map_location="cpu", weights_only=False
+    )
+    collate_fn = partial(collate_stage2_batch, e_vocab=shared_bank.e_vocab)
+    shared_train_base = Stage1SequenceDataset(
+        args.stage1_data_dir,
+        split="train",
+        part_bank=shared_bank,
+        max_local_parts=args.max_local_parts,
+        hard_neg_prob=args.hard_neg_prob,
+    )
+
+    train_ds_v4 = Stage2VisionDataset(
+        args.stage1_data_dir,
+        args.vision_cache_dir,
+        split="train",
+        num_views=args.num_views,
+        image_size=args.image_size,
+        part_bank=shared_bank,
+        views_meta=shared_vmeta,
+        base_dataset=shared_train_base,
+        max_local_parts=args.max_local_parts,
+        hard_neg_prob=args.hard_neg_prob,
+        se3_aug=args.se3_aug,
+        wild_camera_drop_prob=args.wild_camera_drop_prob,
+    )
+    train_loader_v4 = DataLoader(
+        train_ds_v4,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        collate_fn=collate_fn,
+    )
+    train_loader_v1 = None
+    if args.mix_single_view and int(args.num_views) > 1:
+        train_ds_v1 = Stage2VisionDataset(
+            args.stage1_data_dir,
+            args.vision_cache_dir,
+            split="train",
+            num_views=1,
+            image_size=args.image_size,
+            part_bank=shared_bank,
+            views_meta=shared_vmeta,
+            base_dataset=shared_train_base,
+            max_local_parts=args.max_local_parts,
+            hard_neg_prob=args.hard_neg_prob,
+            se3_aug=args.se3_aug,
+            wild_camera_drop_prob=args.wild_camera_drop_prob,
+        )
+        train_loader_v1 = DataLoader(
+            train_ds_v1,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+        )
+
+    val_ds = Stage2VisionDataset(
+        args.stage1_data_dir,
+        args.vision_cache_dir,
+        split="val",
+        num_views=args.num_views,
+        image_size=args.image_size,
+        part_bank=shared_bank,
+        views_meta=shared_vmeta,
+        max_local_parts=args.max_local_parts,
+        hard_neg_prob=0.0,
+        se3_aug=False,
+    )
+    val_loader = (
+        DataLoader(
+            val_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+        )
+        if len(val_ds) > 0
+        else None
+    )
+
+    if val_loader is None or not len(train_loader_v4):
+        raise ValueError("Stage 2 requires nonempty training and validation caches")
+    history = fit_stage2(
+        trainer,
+        train_loader_v4,
+        train_loader_v1=train_loader_v1,
+        val_loader=val_loader,
+        warmup_epochs=args.warmup_epochs,
+        joint_epochs=args.joint_epochs,
+        unfreeze_all_vision_epoch=args.unfreeze_all_vision_epoch,
+        num_loops=args.num_loops,
+        out_dir=args.out_dir,
+        use_thread_prefetch=bool(args.thread_prefetch and args.num_workers == 0),
+        val_max_batches=args.val_max_batches,
+        start_epoch=start_epoch,
+        start_global_step=start_global_step,
+        initial_best_score=initial_best_score,
+        selection=rep["selection"] if args.resume else None,
+        max_noimg_drop=args.max_noimg_drop,
+    )
+    for row in history:
+        print(json.dumps(row))
+
+
+def cmd_eval_stage2_visual_lift(args: argparse.Namespace) -> None:
+    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer = Stage2VisionSFTTrainer(
+        model,
+        StageTrainConfig(device=args.device, freeze_mesh2token=True, fp16=args.fp16),
+        freeze_shallow_vision=False,
+        adapter_warmup=False,
+        vision_chunk_size=args.vision_chunk_size,
+    )
+    rep = trainer.load_checkpoint(args.ckpt)
+    res = evaluate_stage2_visual_lift(
+        trainer=trainer,
+        stage1_data_dir=args.stage1_data_dir,
+        vision_cache_dir=args.vision_cache_dir,
+        split=args.split,
+        num_views=args.num_views,
+        image_size=args.image_size,
+        batch_size=args.batch_size,
+        max_local_parts=args.max_local_parts,
+        num_loops=args.num_loops,
+        max_batches=args.max_batches,
+    )
+    out = {"checkpoint_load": rep, **res}
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out_json, "w", encoding="utf-8") as f:
@@ -723,6 +946,117 @@ def main() -> None:
     p_d1.add_argument("--device", type=str, default="cpu")
     p_d1.add_argument("--out-json", type=str, default=None)
 
+    p_ps2 = sub.add_parser(
+        "prep-stage2",
+        help="Offline render multi-view 640x640 target images + Z-buffer occlusion GT inheriting Stage 1 splits",
+    )
+    p_ps2.add_argument("--stage1-data-dir", type=str, required=True)
+    p_ps2.add_argument("--omr-dir", type=str, required=True)
+    p_ps2.add_argument("--out-dir", type=str, required=True)
+    p_ps2.add_argument("--ldraw-dir", type=str, default=None)
+    p_ps2.add_argument("--num-views", type=int, default=6)
+    p_ps2.add_argument("--image-size", type=int, default=640)
+    p_ps2.add_argument("--jpeg-quality", type=int, default=95)
+    p_ps2.add_argument("--fov-deg", type=float, default=40.0)
+    p_ps2.add_argument("--margin", type=float, default=1.28)
+    p_ps2.add_argument("--min-visible-px", type=int, default=12)
+    p_ps2.add_argument("--max-sets", type=int, default=None)
+    p_ps2.add_argument("--domain-rand-train", action="store_true")
+    p_ps2.add_argument("--no-resume", action="store_true")
+    p_ps2.add_argument("--seed", type=int, default=42)
+
+    p_ts2 = sub.add_parser(
+        "train-stage2",
+        help="Train Stage 2A Multimodal Vision SFT (Phase 1 warmup -> Phase 2 discriminative-LR joint)",
+    )
+    p_ts2.add_argument("--stage1-data-dir", type=str, required=True)
+    p_ts2.add_argument("--vision-cache-dir", type=str, required=True)
+    p_ts2.add_argument("--out-dir", type=str, required=True)
+    source = p_ts2.add_mutually_exclusive_group(required=True)
+    source.add_argument("--init-stage1", type=str)
+    source.add_argument("--resume", type=str)
+    p_ts2.add_argument("--max-noimg-drop", type=float, default=0.02,
+                       help="Maximum absolute drop per blind task from Stage 1 (0.02 = 2 percentage points)")
+    p_ts2.add_argument("--config", type=str, default=None)
+    p_ts2.add_argument(
+        "--vision-pretrained",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Load pretrained ConvNeXt-Pico weights via timm (default: True)",
+    )
+    p_ts2.add_argument("--vision-weights", type=str, default=None)
+    p_ts2.add_argument("--vision-model-name", type=str, default="convnext_pico")
+    p_ts2.add_argument("--warmup-epochs", type=int, default=1)
+    p_ts2.add_argument("--joint-epochs", type=int, default=5)
+    p_ts2.add_argument("--unfreeze-all-vision-epoch", type=int, default=None)
+    p_ts2.add_argument("--num-views", type=int, default=4)
+    p_ts2.add_argument("--image-size", type=int, default=640)
+    p_ts2.add_argument("--batch-size", type=int, default=4)
+    p_ts2.add_argument("--grad-accum-steps", type=int, default=8)
+    p_ts2.add_argument("--muon-lr", type=float, default=1e-2)
+    p_ts2.add_argument("--adamw-lr", type=float, default=3e-4)
+    p_ts2.add_argument("--vision-backbone-lr", type=float, default=6e-5)
+    p_ts2.add_argument("--num-loops", type=int, default=2)
+    p_ts2.add_argument("--max-local-parts", type=int, default=32)
+    p_ts2.add_argument("--hard-neg-prob", type=float, default=0.25)
+    p_ts2.add_argument("--vision-drop-prob", type=float, default=0.25)
+    p_ts2.add_argument(
+        "--mix-single-view",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Interleave V=1 single-view batches with V=4 multi-view batches (default: True)",
+    )
+    p_ts2.add_argument(
+        "--se3-aug",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Jointly rotate/translate 3D world pose & camera extrinsics in SE(3) (default: True)",
+    )
+    p_ts2.add_argument("--wild-camera-drop-prob", type=float, default=0.15)
+    p_ts2.add_argument(
+        "--freeze-mesh2token",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep Stage 0B Mesh2Token frozen during Stage 2 (default: True)",
+    )
+    p_ts2.add_argument("--device", type=str, default="cuda")
+    p_ts2.add_argument("--fp16", action="store_true")
+    p_ts2.add_argument(
+        "--gradient-checkpointing",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable ConvNeXt-Pico & Backbone gradient checkpointing for 12 GB VRAM safety (default: True)",
+    )
+    p_ts2.add_argument("--vision-chunk-size", type=int, default=4)
+    p_ts2.add_argument("--num-workers", type=int, default=0)
+    p_ts2.add_argument(
+        "--thread-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use zero-RAM-duplication background thread prefetcher when num_workers=0 (default: True)",
+    )
+    p_ts2.add_argument("--val-max-batches", type=int, default=None)
+
+    p_ev2 = sub.add_parser(
+        "eval-stage2-visual-lift",
+        help="Run Visual Lift audit (true / no-image / camera-only / random / same-palette / geom-broken)",
+    )
+    p_ev2.add_argument("--ckpt", type=str, required=True)
+    p_ev2.add_argument("--stage1-data-dir", type=str, required=True)
+    p_ev2.add_argument("--vision-cache-dir", type=str, required=True)
+    p_ev2.add_argument("--split", type=str, default="val", choices=["val", "test"])
+    p_ev2.add_argument("--config", type=str, default=None)
+    p_ev2.add_argument("--num-views", type=int, default=4)
+    p_ev2.add_argument("--image-size", type=int, default=640)
+    p_ev2.add_argument("--batch-size", type=int, default=4)
+    p_ev2.add_argument("--max-local-parts", type=int, default=32)
+    p_ev2.add_argument("--num-loops", type=int, default=2)
+    p_ev2.add_argument("--max-batches", type=int, default=None)
+    p_ev2.add_argument("--vision-chunk-size", type=int, default=4)
+    p_ev2.add_argument("--device", type=str, default="cuda")
+    p_ev2.add_argument("--fp16", action="store_true")
+    p_ev2.add_argument("--out-json", type=str, default=None)
+
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")
     p_demo.add_argument("--steps", type=int, default=6)
     p_demo.add_argument("--out-jsonl", type=str, default=None)
@@ -756,6 +1090,12 @@ def main() -> None:
         cmd_eval_stage1_rollout(args)
     elif args.command == "diagnose-stage1-pose":
         cmd_diagnose_stage1_pose(args)
+    elif args.command == "prep-stage2":
+        cmd_prep_stage2(args)
+    elif args.command == "train-stage2":
+        cmd_train_stage2(args)
+    elif args.command == "eval-stage2-visual-lift":
+        cmd_eval_stage2_visual_lift(args)
     elif args.command == "demo-assemble":
         cmd_demo_assemble(args.steps, args.out_jsonl)
     elif args.command == "export-onnx":

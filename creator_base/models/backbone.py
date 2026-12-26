@@ -7,8 +7,9 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
-from creator_base.config import BackboneConfig
+from creator_base.config import PHYSICAL_SCALE_MM, BackboneConfig
 from creator_base.context.multiscale_window import compute_pairwise_3d_features
+from creator_base.geometry.kinematics import quat_to_rotmat_torch, rotmat_to_6d_torch
 from creator_base.models.layers import RMSNorm, TransformerBlock
 
 
@@ -111,6 +112,12 @@ class RecurrentUnifiedBackbone(nn.Module):
             nn.Linear(c.d_model, c.d_model),
             RMSNorm(c.d_model),
         )
+        # Zero-initialized world-pose residual ([pos_mm/50 (3), rot6d (6)] -> d_model, +4,480 params).
+        # Exactly 0.0 at init so Stage 1B checkpoints load with zero step-0 drift, while enabling
+        # SE(3)-aware 2D-3D camera grounding in Stage 2 Vision SFT.
+        self.world_pose_proj = nn.Linear(9, c.d_model)
+        nn.init.zeros_(self.world_pose_proj.weight)
+        nn.init.zeros_(self.world_pose_proj.bias)
 
         # Global macro-block aggregator (64 super-tokens, ~0.8M)
         self.macro_aggregator = GlobalMacroBlockAggregator(
@@ -168,6 +175,8 @@ class RecurrentUnifiedBackbone(nn.Module):
         local_e_part: torch.Tensor,
         local_meta: torch.Tensor,
         local_mask: torch.Tensor,
+        local_pos_mm: torch.Tensor | None = None,
+        local_quat_xyzw: torch.Tensor | None = None,
         mode_id: torch.Tensor | None = None,
         style_latent: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -187,6 +196,12 @@ class RecurrentUnifiedBackbone(nn.Module):
 
         macro_toks = self.macro_aggregator(macro_e_part, macro_meta) + self.segment_emb[2]
         local_toks = self.local_part_proj(torch.cat([local_e_part, local_meta], dim=-1)) + self.segment_emb[3]
+        if local_pos_mm is not None and local_quat_xyzw is not None and local_e_part.shape[1] > 0:
+            rot6d = rotmat_to_6d_torch(quat_to_rotmat_torch(local_quat_xyzw))
+            pose_feat = torch.cat(
+                [local_pos_mm / float(PHYSICAL_SCALE_MM), rot6d], dim=-1
+            ).to(dtype=local_toks.dtype)
+            local_toks = local_toks + self.world_pose_proj(pose_feat)
 
         seq = torch.cat([vis, mode_toks, macro_toks, local_toks], dim=1)
 
@@ -280,6 +295,8 @@ class RecurrentUnifiedBackbone(nn.Module):
             local_e_part=local_e_part,
             local_meta=local_meta,
             local_mask=local_mask,
+            local_pos_mm=local_pos_mm,
+            local_quat_xyzw=local_quat_xyzw,
             mode_id=mode_id,
             style_latent=style_latent,
         )

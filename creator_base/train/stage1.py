@@ -1429,6 +1429,7 @@ class Stage1SequenceDataset(Dataset):
         data_dir: str | Path,
         split: str = "train",
         *,
+        part_bank: Stage1PartBank | None = None,
         max_local_parts: int = 32,
         num_global_blocks: int = 64,
         hard_neg_prob: float = 0.25,
@@ -1437,7 +1438,7 @@ class Stage1SequenceDataset(Dataset):
     ) -> None:
         root = Path(data_dir)
         self.split = split
-        self.part_bank = Stage1PartBank.load(root / "part_bank.pt")
+        self.part_bank = part_bank if part_bank is not None else Stage1PartBank.load(root / "part_bank.pt")
         self.steps: list[dict[str, Any]] = torch.load(
             root / f"steps_{split}.pt", map_location="cpu", weights_only=False
         )

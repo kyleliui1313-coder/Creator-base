@@ -1,0 +1,49 @@
+# Stage 2A training and evaluation
+
+Start a new run in a fresh output directory. Provide exactly one of
+`--init-stage1 <best_stage1.pt>` or `--resume <last_stage2.pt>`.
+Initialization checks the backbone, heads, Mesh2Token and remaining vision tensors
+before copying them. The original Stage 1B model can omit the new world pose
+projection and training-only auxiliary heads. With pretrained vision enabled,
+Stage 1's ConvNeXt weights are ignored.
+
+## Checkpoint selection
+
+Before optimization the trainer evaluates the initial model without images
+on the same validation loader used during training. The reference metrics are
+focus accuracy, vocabulary Top-1 and pair Top-1. Keep the validation data,
+batch size, loop count and optional validation batch limit fixed when resuming.
+The baseline and best scores are saved in the checkpoint. Older Stage 2 snapshots
+without the baseline can be evaluated if their architecture matches, but cannot
+resume training with this selection policy.
+
+| File | Selection |
+| --- | --- |
+| `last_stage2.pt` | Latest completed epoch |
+| `best_visual_stage2.pt` | Highest mean of the three decisions with images |
+| `best_stage2.pt` | Highest mean across all six decisions, subject to the no-image gate |
+
+By default each no-image metric must remain within 2 percentage points of its
+initial value or improve. Set `--max-noimg-drop` as an absolute fraction and
+keep it fixed on resume. If every epoch fails the gate, the run produces no
+combined best file. Inspect `noimg_retained`, `baseline_noimg_*`, `val_noimg_*`,
+`visual_score` and `combined_score` in `history.jsonl`. Image lift is diagnostic
+only. These metrics measure single decisions with teacher forcing. Check
+autonomous rollouts separately before promotion.
+
+## Visual Lift
+
+Run `eval-stage2-visual-lift` on val or test. The audit compares true images,
+no image, camera only, unrelated images, same dominant color distractors and
+geometrically corrupted images. Camera only uses a constant normalized zero
+frame through the vision path to retain the camera and mode inputs. Wrong images
+keep the true camera and view indices. The same-color control requires a
+different set in the split with the same explicit dominant LDraw color.
+Colors 16 and 24 cannot establish this match.
+
+Check `control_coverage` for eligible step counts. Same-color lift compares the
+matched subset against its own true-image result in `same_palette_matched_true`.
+Unavailable comparisons produce JSON null. For a full audit omit `--max-batches`.
+The default dataset supplies target views only. The engine's optional current
+render callback needs separate paired training and evaluation before drawing
+conclusions about visual error correction.
