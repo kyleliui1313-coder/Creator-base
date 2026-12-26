@@ -100,5 +100,5 @@ pytest -v
 - [ ] **Stage 0**：`Mesh2Token` 通用 3D 零件编码器与动态词表预训练（LDraw 14,000+ 零件 + 通用 `.glb/.stl` + 双件接触热图 + Occupancy）
 - [ ] **Stage 1**：通用微结构物理语法底座预训练（程序化任意角结构 + 官方 OMR 多尺度子图切片 + 结构简化/修型/几何原语）
 - [ ] **Stage 2**：原生 `640×640` 视觉融合 + 700 辆多类型 0.05 mm 精修车 SFT 与局部改型
-- [ ] **Stage 3**：确定性物理 Verifier 上的 RLVR（GRPO）自我进化 + QAT 量化感知微调 + ONNX INT8 分拆导出
+- [ ] [**Stage 3**](docs/STAGE3.md)：确定性物理 Verifier 上的 RLVR（GRPO）自我进化 + QAT 量化感知微调 + ONNX INT8 分拆导出
 - [ ] **Future**：异步机械臂执行桥接（消费原生 `Assembly Action IR`）与跨品类（建筑 / 飞机 / 机甲 / 自定义积木体系）扩展

@@ -848,6 +848,8 @@ class Stage3RLVRGRPOTrainer:
         self.model = model.to(self.device)
         for p in self.model.parameters():
             p.requires_grad = True
+        if self.cfg.freeze_mesh2token:
+            self.model.mesh2token.requires_grad_(False)
         self.ref_model = copy.deepcopy(model).to(self.device).eval()
         for p in self.ref_model.parameters():
             p.requires_grad = False
