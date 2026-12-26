@@ -1,5 +1,5 @@
 """Stage 2A Multimodal Vision SFT: offline multi-view rendering, streaming dataset,
-two-phase training (adapter warmup -> discriminative-LR joint fine-tune), and 5-way
+two-phase training (adapter warmup -> discriminative-LR joint fine-tune), and 6-way
 anti-shortcut Visual Lift evaluation.
 
 Hardware-engineered for RTX 3060 12 GB VRAM + 16 GB Windows RAM:
@@ -487,24 +487,18 @@ class Stage2VisionDataset(Dataset):
         self._palette_to_sets: dict[int, list[str]] = {}
         for sid in self._split_set_ids:
             vm_s = self.views_meta[sid]
-            pal_key = int(vm_s.get("dominant_ldraw_color_id", vm_s.get("dominant_color_role", 0)))
-            self._palette_to_sets.setdefault(pal_key, []).append(sid)
+            color = vm_s.get("dominant_ldraw_color_id")
+            if color is not None and int(color) not in (16, 24):
+                self._palette_to_sets.setdefault(int(color), []).append(sid)
 
     def __len__(self) -> int:
         return len(self.valid_indices)
 
-    def _pick_distractor_set(self, true_sid: str, idx: int, same_palette: bool) -> str:
-        if same_palette:
-            vm_t = self.views_meta[true_sid]
-            pal_key = int(vm_t.get("dominant_ldraw_color_id", vm_t.get("dominant_color_role", 0)))
-            pool = [s for s in self._palette_to_sets.get(pal_key, []) if s != true_sid]
-        else:
-            pool = []
-        if not pool:
-            pool = [s for s in self._split_set_ids if s != true_sid]
-        if not pool:
-            return true_sid
-        return pool[(idx * 2654435761) % len(pool)]
+    def _pick_distractor_set(self, true_sid: str, idx: int, same_palette: bool) -> str | None:
+        color = self.views_meta[true_sid].get("dominant_ldraw_color_id")
+        candidates = self._palette_to_sets.get(color, []) if same_palette else self._split_set_ids
+        pool = [s for s in candidates if s != true_sid]
+        return pool[(idx * 2654435761) % len(pool)] if pool else None
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         base_idx = self.valid_indices[idx]
@@ -526,7 +520,12 @@ class Stage2VisionDataset(Dataset):
         else:
             vis_sid = true_sid
 
+        if vis_sid is None:
+            raise ValueError(f"No eligible {mode} distractor for {true_sid}")
         vm = self.views_meta[vis_sid]
+        true_vm = self.views_meta[true_sid]
+        if len(vm["image_relpaths"]) != len(true_vm["image_relpaths"]):
+            raise ValueError("Wrong-image controls require matching view counts")
         relpaths: list[str] = vm["image_relpaths"]
         v_avail = len(relpaths)
         if self.num_views == 1:
@@ -552,17 +551,17 @@ class Stage2VisionDataset(Dataset):
             )
             if mode == "geom_broken":
                 t = torch.flip(t, dims=[-1])
-            imgs.append(t)
+            # Zero after ImageNet normalization gives a constant mean-color frame.
+            imgs.append(torch.zeros_like(t) if mode == "camera_only" else t)
 
         if self.num_views == 1:
             images_t = imgs[0]  # [3, H, W]
-            cam_np = np.asarray(vm["camera_params"][chosen_v[0]], dtype=np.float32)  # [16]
+            cam_np = np.asarray(true_vm["camera_params"][chosen_v[0]], dtype=np.float32)  # [16]
         else:
             images_t = torch.stack(imgs, dim=0)  # [V, 3, H, W]
-            cam_np = np.asarray(vm["camera_params"][chosen_v], dtype=np.float32)  # [V, 16]
+            cam_np = np.asarray(true_vm["camera_params"][chosen_v], dtype=np.float32)  # [V, 16]
 
         # Match local 3D parts to exact Z-buffer occlusion projections from the TRUE set
-        true_vm = self.views_meta[true_sid]
         p_uv, p_vis = _match_local_parts_to_view_projections(
             local_pos_mm=item["local_pos_mm"].numpy(),
             local_mask=item["local_mask"].numpy(),
@@ -881,15 +880,9 @@ def evaluate_stage2_visual_lift(
     part_bank: Stage1PartBank | None = None,
     views_meta: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run 5-way anti-shortcut Visual Lift audit on held-out sets.
-
-    Compares:
-      1. `true_target`: true multi-view / single-view target render
-      2. `no_image`: blind-box Stage 1B baseline
-      3. `random_wrong_target`: unrelated assembly render
-      4. `same_palette_wrong_target`: same dominant color family, different 3D shape (defeats color shortcut)
-      5. `geom_broken_target`: horizontally mirrored + view-reversed same assembly (defeats bag-of-parts shortcut)
-    """
+    """Compare RGB controls at fixed target cameras, on matched held-out steps."""
+    if split == "train" or (max_batches is not None and max_batches < 1):
+        raise ValueError("Visual Lift requires held-out steps and a positive batch limit")
     from functools import partial
 
     bank = part_bank if part_bank is not None else Stage1PartBank.load(Path(stage1_data_dir) / "part_bank.pt")
@@ -900,48 +893,61 @@ def evaluate_stage2_visual_lift(
     )
     collate_fn = partial(collate_stage2_batch, e_vocab=bank.e_vocab)
 
-    def _run(mode: str, force_no_image: bool = False) -> dict[str, float]:
-        ds = Stage2VisionDataset(
-            stage1_data_dir,
-            vision_cache_dir,
-            split=split,
-            num_views=num_views,
-            image_size=image_size,
-            part_bank=bank,
-            views_meta=vmeta,
-            max_local_parts=max_local_parts,
-            hard_neg_prob=0.0,
-            se3_aug=False,
-            target_override_mode=mode,
-        )
-        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, collate_fn=collate_fn)
-        return evaluate_stage2_loader(
-            trainer,
-            loader,
-            num_loops=num_loops,
-            prefix=mode,
-            force_no_image=force_no_image,
-            max_batches=max_batches,
-        )
+    ds = Stage2VisionDataset(
+        stage1_data_dir, vision_cache_dir, split=split, num_views=num_views,
+        image_size=image_size, part_bank=bank, views_meta=vmeta,
+        max_local_parts=max_local_parts, hard_neg_prob=0.0, se3_aug=False,
+    )
+    if not len(ds):
+        raise ValueError("No held-out steps with cached images")
+    count = len(ds) if max_batches is None else min(len(ds), max_batches * batch_size)
+    indices = range(count)
 
-    res_true = _run("true", force_no_image=False)
+    def _run(mode: str, subset: Sequence[int] = indices, force_no_image: bool = False) -> dict[str, float]:
+        if not len(subset):
+            return {}
+        ds.target_override_mode = mode
+        loader = DataLoader(torch.utils.data.Subset(ds, subset), batch_size=batch_size,
+                            shuffle=False, num_workers=0, collate_fn=collate_fn)
+        return evaluate_stage2_loader(trainer, loader, num_loops=num_loops,
+                                      prefix=mode, force_no_image=force_no_image)
+
+    random_indices = list(indices) if len(ds._split_set_ids) > 1 else []
+    matched_sets = {sid for sid in ds._split_set_ids if ds._pick_distractor_set(sid, 0, True) is not None}
+    palette_indices = [
+        i for i in indices if str(ds.base.steps[ds.valid_indices[i]]["set_id"]) in matched_sets
+    ]
+    res_true = _run("true")
     res_none = _run("true", force_no_image=True)
-    res_rand = _run("random_wrong", force_no_image=False)
-    res_pal = _run("same_palette_wrong", force_no_image=False)
-    res_geom = _run("geom_broken", force_no_image=False)
+    res_camera = _run("camera_only")
+    res_rand = _run("random_wrong", random_indices)
+    res_pal = _run("same_palette_wrong", palette_indices)
+    matched_true = res_true if len(palette_indices) == count else _run("true", palette_indices)
+    res_geom = _run("geom_broken")
 
-    def _lift(metric: str, ref: dict[str, float], ref_prefix: str) -> float:
-        return float(res_true.get(f"true_{metric}", 0.0) - ref.get(f"{ref_prefix}_{metric}", 0.0))
+    def _lift(metric: str, ref: dict[str, float], ref_prefix: str) -> float | None:
+        target = matched_true if ref_prefix == "same_palette_wrong" else res_true
+        a, b = target.get(f"true_{metric}"), ref.get(f"{ref_prefix}_{metric}")
+        return None if a is None or b is None else float(a - b)
 
     return {
         "split": split,
         "num_views": int(num_views),
         "true_target": res_true,
         "no_image": res_none,
+        "camera_only": res_camera,
+        "control_coverage": {
+            "steps": count, "random_wrong_steps": len(random_indices),
+            "same_palette_steps": len(palette_indices),
+            "same_palette_fraction": len(palette_indices) / count,
+        },
+        "same_palette_matched_true": matched_true,
         "random_wrong_target": res_rand,
         "same_palette_wrong_target": res_pal,
         "geom_broken_target": res_geom,
         "visual_lift": {
+            "vocab_top1_vs_camera_only": _lift("vocab_top1", res_camera, "camera_only"),
+            "focus_acc_vs_camera_only": _lift("focus_acc", res_camera, "camera_only"),
             "vocab_top1_vs_no_image": _lift("vocab_top1", res_none, "true"),
             "vocab_top1_vs_random_wrong": _lift("vocab_top1", res_rand, "random_wrong"),
             "vocab_top1_vs_same_palette_wrong": _lift("vocab_top1", res_pal, "same_palette_wrong"),
@@ -982,6 +988,18 @@ def _iter_interleaved_loaders(
                 alive_b = False
 
 
+_DECISIONS = ("focus_acc", "vocab_top1", "pair_top1")
+
+
+def _selection_scores(metrics: dict[str, float], baseline: dict[str, float],
+                      max_drop: float) -> tuple[float, float, bool]:
+    """Equal task weights. Losing blind accuracy can never increase either score."""
+    visual = sum(metrics[f"val_{k}"] for k in _DECISIONS) / len(_DECISIONS)
+    blind = [metrics[f"val_noimg_{k}"] for k in _DECISIONS]
+    retained = all(v + max_drop >= baseline[k] for k, v in zip(_DECISIONS, blind))
+    return visual, (visual + sum(blind) / len(blind)) / 2, retained
+
+
 def fit_stage2(
     trainer: Stage2VisionSFTTrainer,
     train_loader_v4: DataLoader | Sequence[dict[str, Any]],
@@ -999,6 +1017,8 @@ def fit_stage2(
     start_epoch: int = 0,
     start_global_step: int = 0,
     initial_best_score: float = -float("inf"),
+    selection: dict[str, Any] | None = None,
+    max_noimg_drop: float = 0.02,
 ) -> list[dict[str, Any]]:
     """Run two-phase Stage 2A Vision SFT (Phase 1 adapter warmup -> Phase 2 discriminative-LR joint)."""
     total_epochs = max(int(warmup_epochs) + int(joint_epochs), 1)
@@ -1017,6 +1037,29 @@ def fit_stage2(
     joint_unfrozen = not trainer._adapter_warmup
     all_vision_unfrozen = not trainer._freeze_shallow_vision and joint_unfrozen
 
+    if val_loader is None or not len(val_loader) or (val_max_batches is not None and val_max_batches < 1):
+        raise ValueError("Checkpoint selection requires a nonempty validation sample")
+    if not 0 <= max_noimg_drop <= 1:
+        raise ValueError("max_noimg_drop must be in [0, 1]")
+    if selection is None:
+        if start_epoch:
+            raise ValueError("Cannot resume without the original blind baseline")
+        if out_path is not None and any((out_path / name).exists() for name in (
+            "best_stage2.pt", "best_visual_stage2.pt", "last_stage2.pt", "history.jsonl"
+        )):
+            raise ValueError("Use a fresh output directory or resume the existing Stage 2 run")
+        before = evaluate_stage2_loader(
+            trainer, val_loader, num_loops=num_loops, prefix="base",
+            force_no_image=True, max_batches=val_max_batches,
+        )
+        if "base_vocab_top1" not in before:
+            raise ValueError("No positive validation actions for the Stage 1 baseline")
+        selection = {
+            "baseline": {k: before[f"base_{k}"] for k in _DECISIONS},
+            "best_visual": -1.0, "max_noimg_drop": max_noimg_drop,
+        }
+    elif selection["max_noimg_drop"] != max_noimg_drop:
+        raise ValueError("Resume with the same --max-noimg-drop as the original run")
     first_epoch = max(1, int(start_epoch) + 1)
     for epoch in range(first_epoch, total_epochs + 1):
         in_warmup_phase = epoch <= int(warmup_epochs)
@@ -1061,56 +1104,37 @@ def fit_stage2(
         trainer.flush_grad()
         train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
 
-        val_summary: dict[str, float] = {}
-        if val_loader is not None and len(val_loader) > 0:
-            val_img = evaluate_stage2_loader(
-                trainer, val_loader, num_loops=num_loops, prefix="val", force_no_image=False, max_batches=val_max_batches
-            )
-            val_noimg = evaluate_stage2_loader(
-                trainer, val_loader, num_loops=num_loops, prefix="val_noimg", force_no_image=True, max_batches=val_max_batches
-            )
-            val_summary.update(val_img)
-            val_summary["val_lift_vocab_top1"] = float(
-                val_img.get("val_vocab_top1", 0.0) - val_noimg.get("val_noimg_vocab_top1", 0.0)
-            )
-            val_summary["val_lift_focus_acc"] = float(
-                val_img.get("val_focus_acc", 0.0) - val_noimg.get("val_noimg_focus_acc", 0.0)
-            )
-            val_summary["val_noimg_vocab_top1"] = float(val_noimg.get("val_noimg_vocab_top1", 0.0))
-
+        val_summary = evaluate_stage2_loader(
+            trainer, val_loader, num_loops=num_loops, prefix="val", max_batches=val_max_batches
+        )
+        val_summary.update(evaluate_stage2_loader(
+            trainer, val_loader, num_loops=num_loops, prefix="val_noimg",
+            force_no_image=True, max_batches=val_max_batches
+        ))
+        for key, base in selection["baseline"].items():
+            val_summary[f"baseline_noimg_{key}"] = base
+            val_summary[f"val_lift_{key}"] = val_summary[f"val_{key}"] - val_summary[f"val_noimg_{key}"]
+        visual, score, retained = _selection_scores(val_summary, selection["baseline"], max_noimg_drop)
+        visual_improved = visual > selection["best_visual"]
+        improved = retained and score > best_score
+        if visual_improved:
+            selection["best_visual"] = visual
+        if improved:
+            best_score = score
+        val_summary.update(visual_score=visual, combined_score=score, noimg_retained=float(retained))
         row: dict[str, Any] = {"epoch": epoch, "phase": phase_name, **train_summary, **val_summary}
         history.append(row)
 
         if out_path is not None:
-            if val_summary:
-                score = (
-                    float(val_summary.get("val_focus_acc", 0.0))
-                    + float(val_summary.get("val_vocab_top1", 0.0))
-                    + float(val_summary.get("val_pair_top1", 0.0))
-                    + 0.5 * float(val_summary.get("val_lift_vocab_top1", 0.0))
-                    + 0.25 * float(val_summary.get("val_proj_vis_acc", 0.0))
-                )
-            else:
-                score = -float(train_summary.get("train_total", 0.0))
-            improved = score > best_score
+            names = ["last_stage2.pt"]
             if improved:
-                best_score = score
-            trainer.save_checkpoint(
-                out_path / "last_stage2.pt",
-                epoch=epoch,
-                phase=phase_name,
-                metrics=val_summary,
-                global_step=global_step,
-                best_score=best_score,
-            )
-            if improved:
+                names.append("best_stage2.pt")
+            if visual_improved:
+                names.append("best_visual_stage2.pt")
+            for name in names:
                 trainer.save_checkpoint(
-                    out_path / "best_stage2.pt",
-                    epoch=epoch,
-                    phase=phase_name,
-                    metrics=val_summary,
-                    global_step=global_step,
-                    best_score=best_score,
+                    out_path / name, epoch=epoch, phase=phase_name, metrics=val_summary,
+                    global_step=global_step, best_score=best_score, selection=selection,
                 )
             with open(out_path / "history.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")

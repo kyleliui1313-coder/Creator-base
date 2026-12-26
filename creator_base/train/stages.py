@@ -553,11 +553,17 @@ class Stage2VisionSFTTrainer:
         """
         raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
-        filtered = {
-            k: v
-            for k, v in sd.items()
-            if not (preserve_vision_backbone and k.startswith("vision_stem.backbone."))
-        }
+        if not isinstance(sd, dict) or "stage2_cfg" in raw:
+            raise ValueError("Expected a Stage 1 model checkpoint")
+        expected = self.model.state_dict()
+        optional = ("stage0_aux.", "proj_2d3d_aux.", "backbone.world_pose_proj.")
+        skip = ("vision_stem.backbone.",) if preserve_vision_backbone else ()
+        filtered = {k: v for k, v in sd.items() if not k.startswith(skip)}
+        missing = [k for k in expected if not k.startswith(optional + skip) and k not in filtered]
+        invalid = [k for k, v in filtered.items() if k not in expected
+                   or not torch.is_tensor(v) or v.shape != expected[k].shape]
+        if missing or invalid:
+            raise ValueError(f"Incompatible Stage 1 checkpoint: missing={missing[:8]}, invalid={invalid[:8]}")
         res = self.model.load_state_dict(filtered, strict=False)
         with torch.no_grad():
             bank = self.model.backbone.mode_tokens_bank
@@ -622,6 +628,7 @@ class Stage2VisionSFTTrainer:
         metrics: dict[str, float] | None = None,
         global_step: int = 0,
         best_score: float = -float("inf"),
+        selection: dict[str, Any] | None = None,
     ) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -631,6 +638,7 @@ class Stage2VisionSFTTrainer:
                 "phase": str(phase),
                 "global_step": int(global_step),
                 "best_score": float(best_score),
+                "selection": selection,
                 "adapter_warmup": bool(self._adapter_warmup),
                 "freeze_shallow_vision": bool(self._freeze_shallow_vision),
                 "model": self.model.state_dict(),
@@ -657,7 +665,9 @@ class Stage2VisionSFTTrainer:
     ) -> dict[str, Any]:
         raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
-        res = self.model.load_state_dict(sd, strict=False)
+        if restore_training_state and not (raw.get("optimizer") and raw.get("selection")):
+            raise ValueError("Stage 2 resume requires optimizer and original no-image baseline")
+        res = self.model.load_state_dict(sd, strict=True)
         phase = str(raw.get("phase", "")) if isinstance(raw, dict) else ""
 
         if restore_training_state and isinstance(raw, dict):
@@ -670,16 +680,9 @@ class Stage2VisionSFTTrainer:
                     self.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
                 if self._freeze_shallow_vision:
                     self.unfreeze_vision()
-            if raw.get("optimizer") is not None:
-                try:
-                    self.optimizer.load_state_dict(raw["optimizer"])
-                except Exception:
-                    pass
+            self.optimizer.load_state_dict(raw["optimizer"])
             if raw.get("scaler") is not None and self.scaler is not None:
-                try:
-                    self.scaler.load_state_dict(raw["scaler"])
-                except Exception:
-                    pass
+                self.scaler.load_state_dict(raw["scaler"])
 
         if self.cfg.freeze_mesh2token:
             for p in self.model.mesh2token.parameters():
@@ -691,6 +694,7 @@ class Stage2VisionSFTTrainer:
             "unexpected": list(res.unexpected_keys),
             "epoch": int(raw.get("epoch", 0)) if isinstance(raw, dict) else 0,
             "phase": phase,
+            "selection": raw.get("selection"),
             "global_step": int(raw.get("global_step", 0)) if isinstance(raw, dict) else 0,
             "best_score": float(raw.get("best_score", -float("inf"))) if isinstance(raw, dict) else -float("inf"),
         }

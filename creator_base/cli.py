@@ -642,6 +642,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         else None
     )
 
+    if val_loader is None or not len(train_loader_v4):
+        raise ValueError("Stage 2 requires nonempty training and validation caches")
     history = fit_stage2(
         trainer,
         train_loader_v4,
@@ -657,6 +659,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         start_epoch=start_epoch,
         start_global_step=start_global_step,
         initial_best_score=initial_best_score,
+        selection=rep["selection"] if args.resume else None,
+        max_noimg_drop=args.max_noimg_drop,
     )
     for row in history:
         print(json.dumps(row))
@@ -968,8 +972,11 @@ def main() -> None:
     p_ts2.add_argument("--stage1-data-dir", type=str, required=True)
     p_ts2.add_argument("--vision-cache-dir", type=str, required=True)
     p_ts2.add_argument("--out-dir", type=str, required=True)
-    p_ts2.add_argument("--init-stage1", type=str, default=None)
-    p_ts2.add_argument("--resume", type=str, default=None)
+    source = p_ts2.add_mutually_exclusive_group(required=True)
+    source.add_argument("--init-stage1", type=str)
+    source.add_argument("--resume", type=str)
+    p_ts2.add_argument("--max-noimg-drop", type=float, default=0.02,
+                       help="Maximum absolute drop per blind task from Stage 1 (0.02 = 2 percentage points)")
     p_ts2.add_argument("--config", type=str, default=None)
     p_ts2.add_argument(
         "--vision-pretrained",
@@ -1032,12 +1039,12 @@ def main() -> None:
 
     p_ev2 = sub.add_parser(
         "eval-stage2-visual-lift",
-        help="Run 5-way anti-shortcut Visual Lift audit (true / no-image / random / same-palette / geom-broken)",
+        help="Run Visual Lift audit (true / no-image / camera-only / random / same-palette / geom-broken)",
     )
     p_ev2.add_argument("--ckpt", type=str, required=True)
     p_ev2.add_argument("--stage1-data-dir", type=str, required=True)
     p_ev2.add_argument("--vision-cache-dir", type=str, required=True)
-    p_ev2.add_argument("--split", type=str, default="val", choices=["train", "val", "test"])
+    p_ev2.add_argument("--split", type=str, default="val", choices=["val", "test"])
     p_ev2.add_argument("--config", type=str, default=None)
     p_ev2.add_argument("--num-views", type=int, default=4)
     p_ev2.add_argument("--image-size", type=int, default=640)

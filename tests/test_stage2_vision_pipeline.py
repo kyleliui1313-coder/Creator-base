@@ -264,6 +264,15 @@ def test_stage2_trainer_load_order_freeze_and_phase_transitions(tmp_path: Path) 
     s2_model.vision_stem.backbone.load_pretrained_state_dict(timm_sd, strict_complete=True)
     expected_stem_w = s2_model.vision_stem.backbone.downsample_layers[0][0].weight.detach().clone()
 
+    bad = tmp_path / "invalid.pt"
+    torch.save({"model": {"bogus": torch.tensor(1)}}, bad)
+    with pytest.raises(ValueError, match="Incompatible Stage 1"):
+        s2_trainer.load_stage1_checkpoint(bad)
+    with pytest.raises(ValueError, match="Stage 2 resume"):
+        s2_trainer.load_checkpoint(s1_ckpt, restore_training_state=True)
+    # The actual pre-PR Stage 1B has no world pose projection or Stage 2 aux heads.
+    legacy = {k: v for k, v in s1_model.state_dict().items() if not k.startswith("backbone.world_pose_proj.")}
+    torch.save({"model": legacy}, s1_ckpt)
     rep = s2_trainer.load_stage1_checkpoint(s1_ckpt, preserve_vision_backbone=True)
     assert rep["loaded_stage1"] is True
     # Stage 1B no_image_tokens restored, while pretrained ConvNeXt stem was NOT clobbered
@@ -502,6 +511,20 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     )
     assert len(ds_v4) > 0 and len(ds_val) > 0
 
+    sid = ds_val.base.steps[ds_val.valid_indices[0]]["set_id"]
+    other = ds_val._pick_distractor_set(sid, 0, False)
+    assert other and other != sid
+    original_cam = shared_vmeta[other]["camera_params"]
+    shared_vmeta[other]["camera_params"] = original_cam + 10
+    true = ds_val[0]
+    ds_val.target_override_mode = "random_wrong"
+    assert torch.equal(true["camera_params"], ds_val[0]["camera_params"])
+    ds_val.target_override_mode = "camera_only"
+    assert not ds_val[0]["images"].any()
+    assert torch.equal(true["camera_params"], ds_val[0]["camera_params"])
+    shared_vmeta[other]["camera_params"] = original_cam
+    ds_val.target_override_mode = "true"
+
     # Verify ThreadedBatchPrefetcher yields exact batches cleanly and exits cleanly on early break
     loader_v4 = DataLoader(ds_v4, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
     loader_v1 = DataLoader(ds_v1, batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn)
@@ -538,6 +561,7 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
         joint_epochs=1,
         num_loops=1,
         out_dir=run_dir,
+        max_noimg_drop=1.0,  # tiny random fixture can move by an entire class
         use_thread_prefetch=True,
     )
     assert len(history) == 2
@@ -547,6 +571,7 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert "val_proj_vis_acc" in history[1] and np.isfinite(history[1]["val_proj_vis_acc"])
     assert "val_proj_uv_mae" in history[1] and np.isfinite(history[1]["val_proj_uv_mae"])
     assert (run_dir / "best_stage2.pt").is_file()
+    assert (run_dir / "best_visual_stage2.pt").is_file()
     assert (run_dir / "last_stage2.pt").is_file()
     assert (run_dir / "history.jsonl").is_file()
 
@@ -559,12 +584,16 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
         vision_chunk_size=2,
     )
     rep_res = trainer_res.load_checkpoint(run_dir / "last_stage2.pt", restore_training_state=True)
+    assert rep_res["selection"]["baseline"]["focus_acc"] == history[0]["baseline_noimg_focus_acc"]
+    assert rep_res["selection"]["best_visual"] == max(r["visual_score"] for r in history)
     assert rep_res["epoch"] == 2
     assert rep_res["phase"] == "joint"
     assert rep_res["global_step"] > 0
     assert not trainer_res._adapter_warmup
 
-    # 4. 5-way anti-shortcut Visual Lift evaluation
+    # Force unique colors to verify unavailable controls are not replaced with unrelated images.
+    for i, set_id in enumerate(ds_val._split_set_ids):
+        shared_vmeta[set_id]["dominant_ldraw_color_id"] = i + 1
     lift = evaluate_stage2_visual_lift(
         trainer,
         s1_dir,
@@ -581,7 +610,20 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     for key in ("true_target", "no_image", "random_wrong_target", "same_palette_wrong_target", "geom_broken_target"):
         assert key in lift
     assert "vocab_top1_vs_geom_broken" in lift["visual_lift"]
-    assert "vocab_top1_vs_same_palette_wrong" in lift["visual_lift"]
+    assert lift["visual_lift"]["vocab_top1_vs_same_palette_wrong"] is None
+    assert lift["control_coverage"]["same_palette_steps"] == 0
+    assert lift["control_coverage"]["random_wrong_steps"] == len(ds_val)
+    assert lift["visual_lift"]["vocab_top1_vs_camera_only"] is not None
+
+    for set_id in ds_val._split_set_ids:
+        shared_vmeta[set_id]["dominant_ldraw_color_id"] = 4
+    matched = evaluate_stage2_visual_lift(
+        trainer, s1_dir, vis_dir, split="val", num_views=1, image_size=128,
+        batch_size=2, max_local_parts=8, num_loops=1, max_batches=1,
+        part_bank=shared_bank, views_meta=shared_vmeta,
+    )
+    assert matched["control_coverage"]["same_palette_fraction"] == 1.0
+    assert matched["visual_lift"]["vocab_top1_vs_same_palette_wrong"] is not None
 
     # 5. Dual-stream engine.assemble with reference_image + camera_params + current_render_fn
     vocab = DynamicPartVocab(model.mesh2token)
@@ -665,3 +707,16 @@ def test_muon_adamw_atomic_fp16_nan_protection_and_empty_grad_safety() -> None:
     assert scaler2.unscaled == [id(trainer.optimizer.adamw)]
     assert scaler2.stepped == [id(trainer.optimizer.adamw)]
 
+
+
+def test_stage2_selection_cannot_reward_forgetting() -> None:
+    from creator_base.train.stage2 import _selection_scores
+
+    base = dict(focus_acc=0.3, vocab_top1=0.25, pair_top1=0.22)
+    metrics = {f"val_{k}": 0.4 for k in base}
+    metrics.update({f"val_noimg_{k}": v for k, v in base.items()})
+    visual, score, ok = _selection_scores(metrics, base, 0.02)
+    assert ok
+    metrics["val_noimg_vocab_top1"] -= 0.1
+    v2, s2, ok2 = _selection_scores(metrics, base, 0.02)
+    assert v2 == visual and s2 < score and not ok2
