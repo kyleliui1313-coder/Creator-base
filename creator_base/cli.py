@@ -403,6 +403,9 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
     )
 
     common_kwargs = dict(
+        episode_start=args.episode_start,
+        max_model_candidates=args.max_model_candidates,
+        trace_steps=args.trace_steps,
         model=model,
         vocab=vocab,
         num_episodes=args.episodes,
@@ -928,6 +931,9 @@ def main() -> None:
     p_r1.add_argument("--connector-dir", type=str, default=None)
     p_r1.add_argument("--config", type=str, default=None)
     p_r1.add_argument("--episodes", type=int, default=5)
+    p_r1.add_argument("--episode-start", type=int, default=0, help="Zero-based first episode ID for replay or resume")
+    p_r1.add_argument("--max-model-candidates", type=int, help="Stop an episode on model search budget exhaustion")
+    p_r1.add_argument("--trace-steps", action="store_true", help="Write step and candidate timings under --export-dir")
     p_r1.add_argument("--steps", type=int, default=30)
     p_r1.add_argument("--num-loops", type=int, default=2)
     p_r1.add_argument("--top-k", type=int, default=4)

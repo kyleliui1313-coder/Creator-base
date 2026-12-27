@@ -112,6 +112,19 @@ def test_strict_compatible_contact_gate_rejects_invalid_port_locks() -> None:
         assert ir_bad is None, f"Incompatible cross_bore->pin bypassed gate with allow_fallback={allow_fb}"
         assert engine.last_step_diagnostics["reject_incompatible_contact"] >= 1
 
+    # With complete geometry and no possible mating pair, stop before the
+    # narrow phase. Settling and incomplete port maps cannot use that proof.
+    vocab.connector = object()
+    for settling in (False, True):
+        blocked, _ = engine.step_build(
+            parts=[seed], step_id=1, force_op="ADD", allow_fallback=False,
+            top_k_candidates=1, top_f_focus=1, top_p_pairs=4,
+            require_compatible_contact=True, enable_compliance_settling=settling,
+        )
+        assert blocked is None
+        assert bool(engine.last_step_diagnostics["precheck_incompatible"]) == (not settling)
+    vocab.connector = None
+
     # 2) Same pose with genuinely compatible roles: stud (1) -> receiver (2) -> ACCEPTED!
     e0.ports = [
         {"role": 1, "kind": "stud", "width": 4.8},

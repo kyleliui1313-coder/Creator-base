@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 
 import numpy as np
@@ -185,6 +186,17 @@ def test_angle_topk_tier1a_rescues_colliding_top1_angle() -> None:
         enable_compliance_settling=False,
     )
     assert ir_fail is None
+    assert not engine.last_step_diagnostics["budget_exhausted"]
+    with pytest.raises(ValueError, match="positive"):
+        engine.step_build(parts=[parent, blocker], step_id=2, max_model_candidates=0)
+    limited, _ = engine.step_build(
+        parts=[parent, blocker], step_id=2, num_loops=1, top_f_focus=1,
+        top_k_candidates=1, top_p_pairs=2, top_a_angles=1, adaptive_search=True,
+        force_op="ADD", allow_fallback=False, max_model_candidates=1,
+    )
+    assert limited is None
+    assert engine.last_step_diagnostics["budget_exhausted"]
+    assert engine.last_step_diagnostics["model_candidates_tried"] == 1
 
     # 2. With adaptive angle expansion (top_a_angles=1, adaptive_max_angles=4), Tier 1a rescues via 90 deg!
     # Compare against the actual unexpanded ordering, not a hardcoded
@@ -287,7 +299,7 @@ def test_vocab_repeat_penalty_and_temperature_reproducibility() -> None:
     assert s1 == s2
 
 
-def test_is_seed_part_buildable_and_dual_rollout_reporting() -> None:
+def test_is_seed_part_buildable_and_dual_rollout_reporting(tmp_path) -> None:
     """Verify pure-geometry buildability audit detects floor tiles & low pins and reports dual rollout stats."""
     torch.manual_seed(5)
     model = Creator2Model(Creator2Config()).eval()
@@ -364,6 +376,21 @@ def test_is_seed_part_buildable_and_dual_rollout_reporting() -> None:
     assert "single_part_episode_count" in res_all
     assert "angle_top2_plus_accept_rate" in res_all
     assert len(res_all["episode_summaries"]) == 3
+    sentinel = tmp_path / "rollout_ep01.jsonl"
+    sentinel.write_text("previous episode")
+    replay = evaluate_stage1_rollout(
+        model, vocab, episode_start=2, num_episodes=1, num_steps=2, num_loops=1,
+        enable_compliance_settling=False, export_dir=tmp_path, trace_steps=True,
+    )
+    assert replay["episode_summaries"] == res_all["episode_summaries"][2:]
+    assert sentinel.read_text() == "previous episode"
+    assert (tmp_path / "rollout_ep02.jsonl").exists()
+    assert not list(tmp_path.glob("*.tmp"))
+    events = [json.loads(line) for line in (tmp_path / "trace_ep02.jsonl").read_text().splitlines()]
+    assert events[0]["event"] == "start" and events[-1]["event"] == "end"
+    assert all(event["episode"] == 2 for event in events)
+    assert replay["step_seconds"]["p99"] >= replay["step_seconds"]["p50"]
+    assert not replay["budget_exhausted_steps"]
 
     # Run rollout with buildable_seeds_only=True -> skips tile & pin
     with pytest.raises(ValueError, match="No buildable seeds"):
