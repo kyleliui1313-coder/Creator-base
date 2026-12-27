@@ -2226,6 +2226,72 @@ def fit_stage1(
     return history
 
 
+def rank_part_ids_by_frequency(
+    part_bank: Stage1PartBank,
+    steps: Sequence[dict[str, Any]],
+) -> list[str]:
+    """Order `part_bank.part_ids` by descending action frequency (`child_vocab_idx`) in `steps`.
+
+    Ties are broken deterministically by original `part_bank.part_ids` index, and parts with zero
+    occurrences are appended at the end so the returned list is always a permutation of
+    `part_bank.part_ids`.
+    """
+    counts: Counter[int] = Counter()
+    n_bank = len(part_bank.part_ids)
+    for rec in steps:
+        vidx = int(rec.get("child_vocab_idx", -1))
+        if 0 <= vidx < n_bank:
+            counts[vidx] += 1
+    order = sorted(range(n_bank), key=lambda i: (-counts.get(i, 0), i))
+    return [part_bank.part_ids[i] for i in order]
+
+
+def select_stratified_steps(
+    steps: Sequence[dict[str, Any]],
+    max_steps: int | None = 64,
+    *,
+    steps_per_set: int | None = None,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Deterministically sample steps round-robin across `set_id`s for unbiased cross-set evaluation."""
+    if len(steps) == 0:
+        return []
+    limit = None if (max_steps is None or int(max_steps) <= 0) else int(max_steps)
+    per_set = None if (steps_per_set is None or int(steps_per_set) <= 0) else int(steps_per_set)
+
+    by_set: dict[str, list[int]] = {}
+    for idx, rec in enumerate(steps):
+        sid = str(rec.get("set_id") or "__default__")
+        by_set.setdefault(sid, []).append(idx)
+
+    rng = np.random.default_rng(int(seed))
+    buckets: list[list[int]] = []
+    for sid in sorted(by_set.keys()):
+        idxs = list(by_set[sid])
+        if len(idxs) > 1:
+            perm = rng.permutation(len(idxs)).tolist()
+            idxs = [idxs[p] for p in perm]
+        if per_set is not None:
+            idxs = idxs[:per_set]
+        if idxs:
+            buckets.append(idxs)
+
+    selected: list[dict[str, Any]] = []
+    round_idx = 0
+    while True:
+        added = False
+        for b in buckets:
+            if round_idx < len(b):
+                selected.append(steps[b[round_idx]])
+                added = True
+                if limit is not None and len(selected) >= limit:
+                    return selected
+        if not added:
+            break
+        round_idx += 1
+    return selected
+
+
 @torch.no_grad()
 def evaluate_stage1_rollout(
     model: Creator2Model,
@@ -2237,6 +2303,7 @@ def evaluate_stage1_rollout(
     top_k_candidates: int = 4,
     top_f_focus: int = 3,
     top_p_pairs: int = 4,
+    top_a_angles: int = 1,
     max_consecutive_stalls: int = 3,
     allow_fallback: bool = False,
     occupied_port_penalty: float = 8.0,
@@ -2245,19 +2312,25 @@ def evaluate_stage1_rollout(
     adaptive_max_focus: int = 6,
     adaptive_max_vocab: int = 8,
     adaptive_max_pairs: int = 16,
+    adaptive_max_angles: int = 4,
+    vocab_repeat_penalty: float = 0.0,
+    vocab_repeat_window: int = 8,
+    vocab_temperature: float = 0.0,
+    buildable_seeds_only: bool = False,
+    seed: int = 42,
     require_compatible_contact: bool = True,
     enable_compliance_settling: bool = True,
     settling_max_angle_deg: float = 5.0,
     device: str = "cpu",
     export_dir: str | Path | None = None,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """Zero-cheat pose-free autonomous closed-loop rollout evaluation (no GT poses or hints).
 
     When `allow_fallback=False` (strict mode), ONLY placements predicted by the Stage 1 model
-    (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x Top-P port pairs,
-    with optional soft occupancy/compatibility deprioritization, tiered pure-model expansion,
-    strict compatible mechanical contact gating, and optional bounded <=5 deg compliance settling)
-    and verified by `PhysicsVerifier` are accepted.
+    (`ContactManifoldHead` over the model's own Top-F focus x Top-K vocab x Top-P port pairs x
+    Top-A angle modes, with optional soft occupancy/compatibility deprioritization, tiered
+    pure-model expansion, strict compatible mechanical contact gating, and optional bounded <=5 deg
+    compliance settling) and verified by `PhysicsVerifier` are accepted.
     """
     model.eval()
     verifier = PhysicsVerifier(model.cfg.verifier)
@@ -2271,6 +2344,29 @@ def evaluate_stage1_rollout(
     if n_vocab == 0:
         raise ValueError("DynamicPartVocab must contain at least one registered part.")
 
+    n_eps = max(1, int(num_episodes))
+    seed_quat_id = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+    def _audit_seed(v_idx: int) -> tuple[Any, np.ndarray, bool, int, str]:
+        ent = vocab.get_by_index(v_idx)
+        _, b2c = engine._collision_body_height_and_y_offset(ent)
+        s_pos = np.array([0.0, b2c, 0.0], dtype=np.float32)
+        ok, n_exp, reason = engine.is_seed_part_buildable(ent, s_pos, seed_quat_id)
+        return ent, s_pos, ok, n_exp, reason
+
+    if buildable_seeds_only:
+        seed_pool: list[int] = []
+        for idx in range(n_vocab):
+            _, _, ok_i, _, _ = _audit_seed(idx)
+            if ok_i:
+                seed_pool.append(idx)
+                if len(seed_pool) >= n_eps:
+                    break
+        if not seed_pool:
+            seed_pool = list(range(n_vocab))
+    else:
+        seed_pool = list(range(n_vocab))
+
     ep_parts_placed: list[float] = []
     settling_max_angle_deg = min(5.0, max(0.0, float(settling_max_angle_deg)))
     ep_steps_succeeded: list[float] = []
@@ -2282,6 +2378,7 @@ def evaluate_stage1_rollout(
     ep_tier2: list[float] = []
     ep_connected: list[float] = []
     ep_unique_parts: list[float] = []
+    ep_unique_placed_parts: list[float] = []
     ep_bbox_spans: list[float] = []
     ep_critics: list[tuple[float, float, float]] = []
     ep_first_stall: list[float] = []
@@ -2298,17 +2395,25 @@ def evaluate_stage1_rollout(
     acc_focus_ranks: list[float] = []
     acc_vocab_ranks: list[float] = []
     acc_pair_ranks: list[float] = []
+    acc_angle_ranks: list[float] = []
 
-    for ep in range(max(1, int(num_episodes))):
+    global_placed_counts: Counter[str] = Counter()
+    single_part_episodes = 0
+    buildable_ep_count = 0
+    buildable_completed_count = 0
+    buildable_steps_ok: list[float] = []
+    non_buildable_seeds: list[dict[str, Any]] = []
+    episode_summaries: list[dict[str, Any]] = []
+
+    for ep in range(n_eps):
         engine.action_queue.clear()
-        seed_idx = ep % n_vocab
-        seed_entry = vocab.get_by_index(seed_idx)
-        _, bottom_to_c = engine._collision_body_height_and_y_offset(seed_entry)
+        seed_idx = seed_pool[ep % len(seed_pool)]
+        seed_entry, seed_pos, seed_buildable, seed_exposed_ports, seed_reason = _audit_seed(seed_idx)
         seed_part = engine._make_part_state(
             entry=seed_entry,
             instance_id=0,
-            pos_mm=np.array([0.0, bottom_to_c, 0.0], dtype=np.float32),
-            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            pos_mm=seed_pos,
+            quat_xyzw=seed_quat_id.copy(),
             color_role=0,
             color_hex="#e85d19",
             step_placed=0,
@@ -2327,6 +2432,10 @@ def evaluate_stage1_rollout(
         last_critic = (0.0, 0.0, 0.0)
         episode_failed: set[tuple] = set()
         episode_occupied_ports: set[tuple[int, int]] = set()
+        ep_rng: torch.Generator | None = None
+        if vocab_temperature > 0.0:
+            ep_rng = torch.Generator(device="cpu")
+            ep_rng.manual_seed(int(seed) + ep * 1009)
 
         for step_id in range(1, int(num_steps) + 1):
             ir, last_critic = engine.step_build(
@@ -2336,6 +2445,7 @@ def evaluate_stage1_rollout(
                 top_k_candidates=top_k_candidates,
                 top_f_focus=top_f_focus,
                 top_p_pairs=top_p_pairs,
+                top_a_angles=top_a_angles,
                 force_op="ADD",
                 allow_fallback=allow_fallback,
                 prefer_model_pose=True,
@@ -2347,6 +2457,11 @@ def evaluate_stage1_rollout(
                 adaptive_max_focus=adaptive_max_focus,
                 adaptive_max_vocab=adaptive_max_vocab,
                 adaptive_max_pairs=adaptive_max_pairs,
+                adaptive_max_angles=adaptive_max_angles,
+                vocab_repeat_penalty=vocab_repeat_penalty,
+                vocab_repeat_window=vocab_repeat_window,
+                vocab_temperature=vocab_temperature,
+                rng=ep_rng,
                 require_compatible_contact=require_compatible_contact,
                 enable_compliance_settling=enable_compliance_settling,
                 settling_max_angle_deg=settling_max_angle_deg,
@@ -2388,12 +2503,55 @@ def evaluate_stage1_rollout(
                     acc_vocab_ranks.append(float(diag["accepted_vocab_rank"]))
                 if diag.get("accepted_pair_rank") is not None:
                     acc_pair_ranks.append(float(diag["accepted_pair_rank"]))
+                if diag.get("accepted_angle_rank") is not None:
+                    acc_angle_ranks.append(float(diag["accepted_angle_rank"]))
             elif engine.last_placement_source in ("fallback_face", "connector_align"):
                 fallback_ok += 1
 
         asm_metrics = verifier.evaluate_assembly(parts)
         pts_all = np.stack([p.pos_mm for p in parts], axis=0)
         span_mm = float(np.linalg.norm(pts_all.max(axis=0) - pts_all.min(axis=0)))
+
+        placed_pids = [p.part_id for p in parts[1:]]
+        ep_placed_counter = Counter(placed_pids)
+        global_placed_counts.update(placed_pids)
+        if steps_ok >= 2 and len(ep_placed_counter) == 1:
+            single_part_episodes += 1
+
+        if seed_buildable:
+            buildable_ep_count += 1
+            buildable_steps_ok.append(float(steps_ok))
+            if steps_ok == num_steps:
+                buildable_completed_count += 1
+        else:
+            non_buildable_seeds.append(
+                {
+                    "episode": ep,
+                    "part_id": seed_entry.part_id,
+                    "reason": seed_reason,
+                    "exposed_ports": int(seed_exposed_ports),
+                    "steps_succeeded": int(steps_ok),
+                }
+            )
+
+        top_ep_pid, top_ep_cnt = (
+            ep_placed_counter.most_common(1)[0] if ep_placed_counter else (None, 0)
+        )
+        episode_summaries.append(
+            {
+                "episode": ep,
+                "seed_part_id": seed_entry.part_id,
+                "seed_buildable": bool(seed_buildable),
+                "seed_reason": seed_reason,
+                "steps_succeeded": int(steps_ok),
+                "unique_parts_placed": int(len(ep_placed_counter)),
+                "top_part_id": top_ep_pid,
+                "top_part_count": int(top_ep_cnt),
+                "tier0": int(tier_counts[0]),
+                "tier1": int(tier_counts[1]),
+                "tier2": int(tier_counts[2]),
+            }
+        )
 
         ep_parts_placed.append(float(len(parts)))
         ep_steps_succeeded.append(float(steps_ok))
@@ -2406,6 +2564,7 @@ def evaluate_stage1_rollout(
         ep_tier2.append(float(tier_counts[2]) / denom_steps)
         ep_connected.append(1.0 if asm_metrics.single_connected else 0.0)
         ep_unique_parts.append(float(len({p.part_id for p in parts})))
+        ep_unique_placed_parts.append(float(len(ep_placed_counter)))
         ep_bbox_spans.append(span_mm)
         ep_critics.append(last_critic)
         ep_first_stall.append(first_stall_step)
@@ -2418,9 +2577,15 @@ def evaluate_stage1_rollout(
     mean_direct = float(np.mean(ep_model_direct))
     mean_settled = float(np.mean(ep_model_settled))
     denom_tried = max(float(total_tried), 1.0)
+    total_placed = int(sum(global_placed_counts.values()))
+    top4_share = (
+        float(sum(c for _, c in global_placed_counts.most_common(4))) / float(total_placed)
+        if total_placed > 0
+        else 0.0
+    )
 
     return {
-        "episodes": float(max(1, int(num_episodes))),
+        "episodes": float(n_eps),
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
         "enable_compliance_settling": 1.0 if enable_compliance_settling else 0.0,
@@ -2432,9 +2597,15 @@ def evaluate_stage1_rollout(
         "top_f_focus": float(top_f_focus),
         "top_k_candidates": float(top_k_candidates),
         "top_p_pairs": float(top_p_pairs),
+        "top_a_angles": float(top_a_angles),
         "adaptive_max_focus": float(adaptive_max_focus),
         "adaptive_max_vocab": float(adaptive_max_vocab),
         "adaptive_max_pairs": float(adaptive_max_pairs),
+        "adaptive_max_angles": float(adaptive_max_angles),
+        "vocab_repeat_penalty": float(vocab_repeat_penalty),
+        "vocab_repeat_window": float(vocab_repeat_window),
+        "vocab_temperature": float(vocab_temperature),
+        "buildable_seeds_only": 1.0 if buildable_seeds_only else 0.0,
         "fine_mesh_ratio": float(n_with_mesh) / float(n_vocab),
         "connector_physics_enabled": 1.0 if vocab.connector is not None else 0.0,
         "max_ports_per_part": float(max(port_counts)) if port_counts else 0.0,
@@ -2444,6 +2615,20 @@ def evaluate_stage1_rollout(
         "full_episode_success_rate": float(np.mean(np.asarray(ep_steps_succeeded) == num_steps)),
         "completed_episodes": int(sum(x == num_steps for x in ep_steps_succeeded)),
         "completion_rate": float(np.mean(ep_steps_succeeded)) / max(float(num_steps), 1.0),
+        "buildable_seed_episodes": int(buildable_ep_count),
+        "buildable_seed_completed_episodes": int(buildable_completed_count),
+        "buildable_seed_full_episode_success_rate": (
+            float(buildable_completed_count) / float(buildable_ep_count)
+            if buildable_ep_count > 0
+            else 0.0
+        ),
+        "buildable_seed_completion_rate": (
+            float(np.mean(buildable_steps_ok)) / max(float(num_steps), 1.0)
+            if buildable_steps_ok
+            else 0.0
+        ),
+        "non_buildable_seed_count": int(len(non_buildable_seeds)),
+        "non_buildable_seeds": non_buildable_seeds,
         "model_direct_accept_rate": mean_direct,
         "model_settled_accept_rate": mean_settled,
         "model_total_accept_rate": mean_direct + mean_settled,
@@ -2453,6 +2638,14 @@ def evaluate_stage1_rollout(
         "fallback_rate": float(np.mean(ep_fallback)),
         "single_connected_rate": float(np.mean(ep_connected)),
         "mean_unique_parts": float(np.mean(ep_unique_parts)),
+        "mean_unique_parts_placed": float(np.mean(ep_unique_placed_parts)),
+        "total_placed_parts": total_placed,
+        "global_unique_parts_used": int(len(global_placed_counts)),
+        "top4_part_share": top4_share,
+        "top_placed_parts": [
+            {"part_id": pid, "count": int(cnt)} for pid, cnt in global_placed_counts.most_common(10)
+        ],
+        "single_part_episode_count": int(single_part_episodes),
         "mean_bbox_span_mm": float(np.mean(ep_bbox_spans)),
         "first_stall_step_mean": float(np.mean(ep_first_stall)),
         "total_model_candidates_tried": float(total_tried),
@@ -2469,9 +2662,16 @@ def evaluate_stage1_rollout(
         "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
         "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
         "mean_accepted_pair_rank": float(np.mean(acc_pair_ranks)) if acc_pair_ranks else -1.0,
+        "mean_accepted_angle_rank": float(np.mean(acc_angle_ranks)) if acc_angle_ranks else -1.0,
+        "angle_top2_plus_accept_rate": (
+            float(sum(1 for r in acc_angle_ranks if r >= 1.0)) / float(len(acc_angle_ranks))
+            if acc_angle_ranks
+            else 0.0
+        ),
         "mean_critic_stability": float(np.mean([c[0] for c in ep_critics])),
         "mean_critic_parsimony": float(np.mean([c[1] for c in ep_critics])),
         "mean_critic_aesthetics": float(np.mean([c[2] for c in ep_critics])),
+        "episode_summaries": episode_summaries,
     }
 
 
@@ -2553,7 +2753,11 @@ def diagnose_stage1_pose(
     top_f_focus: int = 3,
     top_k_candidates: int = 4,
     top_p_pairs: int = 4,
+    top_a_angles: int = 4,
     snap_angle_tol_deg: float = 10.0,
+    stratified: bool = False,
+    steps_per_set: int | None = None,
+    seed: int = 42,
     device: str = "cpu",
 ) -> dict[str, Any]:
     """5-level controlled pose-replay diagnostic isolating OMR physics, round-trip, pose, pair, and policy.
@@ -2561,10 +2765,12 @@ def diagnose_stage1_pose(
     Levels evaluated on identical real OMR prior scenes + PhysicsVerifier:
       - L0_raw_omr:                             Raw OMR world pose directly vs PhysicsVerifier
       - L1_gt_all:                              GT parts + GT ports + GT (cos_sin, delta_mm) round-trip
-      - L2_gt_ports_model_pose:                 GT parts + GT ports + Model (cos_sin, delta_mm)
+      - L2_gt_ports_model_pose:                 GT parts + GT ports + Model Top-1 (cos_sin, delta_mm)
+      - L2_angle_top2 / L2_angle_top4:          GT parts + GT ports + Model Top-2 / Top-4 angle_mode + pred delta
+      - L2_gt_angle_model_delta:                GT parts + GT ports + GT cos_sin + Model delta_mm
       - L2b_gt_ports_model_angle_zero_delta:    GT parts + GT ports + Model cos_sin + zero delta_mm
       - L2c_gt_ports_model_snap90_zero_delta:   GT parts + GT ports + 90-deg snapped cos_sin (±tol) + zero delta_mm
-      - L3_gt_part_model_pair_top1 / topp:      GT parent & child + Model Top-1 / Top-P pairs & poses
+      - L3_gt_part_model_pair_top1 / topp / multi_angle: GT parent & child + Model Top-1 / Top-P / Top-P×Top-A
       - L4_full_model:                          Full autonomous model (zero GT hints, allow_fallback=False)
     """
     dev = torch.device(device)
@@ -2574,6 +2780,13 @@ def diagnose_stage1_pose(
     e_vocab = vocab.e_vocab.to(dev)
     max_local = model.cfg.backbone.max_local_parts
     n_macro = model.cfg.backbone.num_global_blocks
+
+    step_limit = None if (max_steps is None or int(max_steps) <= 0) else int(max_steps)
+    eval_steps: Sequence[dict[str, Any]] = (
+        select_stratified_steps(steps, max_steps=None, steps_per_set=steps_per_set, seed=seed)
+        if stratified
+        else steps
+    )
 
     omr_file_index: dict[str, Path] = {}
     if omr_dir is not None:
@@ -2601,14 +2814,36 @@ def diagnose_stage1_pose(
     b_l0 = _new_bucket()
     b_l1 = _new_bucket()
     b_l2 = _new_bucket()
+    b_l2_top2 = _new_bucket()
+    b_l2_top4 = _new_bucket()
+    b_l2_gt_ang = _new_bucket()
     b_l2b = _new_bucket()
     b_l2c = _new_bucket()
     b_l3_top1 = _new_bucket()
     b_l3_topp = _new_bucket()
+    b_l3_topp_multi = _new_bucket()
     b_l4 = _new_bucket()
     l2_angle_errs: list[float] = []
     l2_delta_norms: list[float] = []
     l2_delta_errs: list[float] = []
+
+    def _new_subset_counts() -> dict[str, int]:
+        return {
+            "count": 0,
+            "L2": 0,
+            "L2_angle_top2": 0,
+            "L2_angle_top4": 0,
+            "L2_gt_angle_model_delta": 0,
+            "L2b": 0,
+            "L2c": 0,
+            "L3_top1": 0,
+            "L3_topp": 0,
+            "L3_topp_multi_angle": 0,
+            "L4": 0,
+        }
+
+    sub_l0_pass = _new_subset_counts()
+    sub_l1_pass = _new_subset_counts()
 
     steps_with_l0 = 0
     l0_pass_l1_pass = 0
@@ -2622,12 +2857,19 @@ def diagnose_stage1_pose(
     l0_collision_skip_reasons: Counter[str] = Counter()
     press_fits = []
     failure_cases: list[dict[str, Any]] = []
+    eval_set_ids: set[str] = set()
 
     evaluated = 0
     skipped_missing_vocab = 0
+    cardinal_cs_list = [
+        np.array([1.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0], dtype=np.float32),
+        np.array([-1.0, 0.0], dtype=np.float32),
+        np.array([0.0, -1.0], dtype=np.float32),
+    ]
 
-    for rec in steps:
-        if evaluated >= int(max_steps):
+    for rec in eval_steps:
+        if step_limit is not None and evaluated >= step_limit:
             break
         vidxs = rec["prior_vocab_idx"]
         focus_j = int(rec["focus_idx_in_prior"])
@@ -2704,11 +2946,13 @@ def diagnose_stage1_pose(
             return _check_world_pose(pw, qw), pw, qw
 
         # Level 1: GT parts + GT ports + GT pose round-trip
+        eval_set_ids.add(str(rec.get("set_id") or "__default__"))
         gt_dnorm = float(np.linalg.norm(gt_delta))
         chk_l1, pw_l1, qw_l1 = _check_pose(gt_cs, gt_delta)
         _record(b_l1, chk_l1, gt_dnorm)
 
         # Level 0: Raw OMR world pose directly vs PhysicsVerifier + L0 vs L1 failure attribution
+        l0_is_pass: bool | None = None
         raw_pose = _lookup_raw_omr_child_pose(rec, part_bank, omr_file_index, omr_seq_cache)
         p_bank_e = part_bank.entries[int(rec["prior_vocab_idx"][focus_j])]
         c_bank_e = part_bank.entries[int(rec["child_vocab_idx"])]
@@ -2724,6 +2968,7 @@ def diagnose_stage1_pose(
             steps_with_l0 += 1
             cand_l0 = _make_cand(pw_l0, qw_l0)
             chk_l0 = verifier.check_placement(cand_l0, prior_parts)
+            l0_is_pass = bool(chk_l0.valid)
             _record(b_l0, chk_l0, 0.0)
             pos_err = float(np.linalg.norm(pw_l1 - pw_l0))
             rot_err = _rot_err_deg(qw_l1, qw_l0)
@@ -2913,8 +3158,44 @@ def diagnose_stage1_pose(
         l2_delta_norms.append(float(np.linalg.norm(pred_delta)))
         l2_delta_errs.append(float(np.linalg.norm(pred_delta - gt_delta)))
 
+        pred_dnorm = float(np.linalg.norm(pred_delta))
         chk_l2, _, _ = _check_pose(pred_cs, pred_delta)
-        _record(b_l2, chk_l2, float(np.linalg.norm(pred_delta)))
+        _record(b_l2, chk_l2, pred_dnorm)
+
+        # Level 2 multi-angle: pure-model Top-2 / Top-4 angle_mode_logits with predicted delta
+        raw_cs_np = (
+            cm.raw_cos_sin[0].cpu().numpy().astype(np.float32)
+            if cm.raw_cos_sin is not None
+            else pred_cs
+        )
+        if cm.angle_mode_logits is not None:
+            am_order = torch.argsort(cm.angle_mode_logits[0], descending=True).cpu().tolist()
+            cand_angles_cs = [
+                cardinal_cs_list[m] if m < 4 else raw_cs_np for m in am_order
+            ]
+        else:
+            cand_angles_cs = [pred_cs]
+
+        chk_l2_top2 = chk_l2
+        if not chk_l2_top2.valid and len(cand_angles_cs) >= 2:
+            c2, _, _ = _check_pose(cand_angles_cs[1], pred_delta)
+            if c2.valid:
+                chk_l2_top2 = c2
+        _record(b_l2_top2, chk_l2_top2, pred_dnorm)
+
+        chk_l2_top4 = chk_l2_top2
+        if not chk_l2_top4.valid and len(cand_angles_cs) >= 3:
+            for cs_alt in cand_angles_cs[2:4]:
+                c_alt, _, _ = _check_pose(cs_alt, pred_delta)
+                if c_alt.valid:
+                    chk_l2_top4 = c_alt
+                    break
+        _record(b_l2_top4, chk_l2_top4, pred_dnorm)
+
+        # Level 2 GT-angle + model-delta oracle ceiling (isolates angle error vs micro-displacement)
+        chk_l2_gt_ang, _, _ = _check_pose(gt_cs, pred_delta)
+        _record(b_l2_gt_ang, chk_l2_gt_ang, pred_dnorm)
+
         # Level 2b: zero delta_mm (isolates delta > 0.1 mm bypassing mating_gap)
         zero_d = np.zeros(3, dtype=np.float32)
         chk_l2b, _, _ = _check_pose(pred_cs, zero_d)
@@ -2924,7 +3205,7 @@ def diagnose_stage1_pose(
         chk_l2c, _, _ = _check_pose(snap_cs, zero_d)
         _record(b_l2c, chk_l2c, 0.0)
 
-        # Level 3: GT parent & child + Model Top-1 / Top-P port pair & pose
+        # Level 3: GT parent & child + Model Top-1 / Top-P port pair & pose (top_a=1 baseline)
         proposals = engine._predict_contact_poses_topk(
             summary_token=out.backbone.summary_token,
             focus_feat=gt_focus_feat,
@@ -2932,6 +3213,7 @@ def diagnose_stage1_pose(
             parent_anchors=p_anc,
             child_anchors=c_anc,
             top_p_pairs=top_p_pairs,
+            top_a_angles=1,
         )
         l3_passed = False
         first_chk = None
@@ -2950,6 +3232,31 @@ def diagnose_stage1_pose(
             if not l3_passed:
                 _record(b_l3_topp, first_chk, first_dnorm)
 
+        # Level 3 multi-angle: GT parent & child + Model Top-P pairs x Top-A angles
+        l3_multi_passed = l3_passed
+        if l3_passed:
+            b_l3_topp_multi["pass"] += 1
+        elif int(top_a_angles) > 1:
+            proposals_ma = engine._predict_contact_poses_topk(
+                summary_token=out.backbone.summary_token,
+                focus_feat=gt_focus_feat,
+                parent_part=parent_part,
+                parent_anchors=p_anc,
+                child_anchors=c_anc,
+                top_p_pairs=top_p_pairs,
+                top_a_angles=max(1, min(int(top_a_angles), 5)),
+            )
+            for pw, qw, _app, _pv, dnorm, _pa, _ca, _pbin in proposals_ma:
+                chk_ma = _check_world_pose(pw, qw)
+                if chk_ma.valid:
+                    l3_multi_passed = True
+                    _record(b_l3_topp_multi, chk_ma, dnorm)
+                    break
+            if not l3_multi_passed and first_chk is not None:
+                _record(b_l3_topp_multi, first_chk, first_dnorm)
+        elif first_chk is not None:
+            _record(b_l3_topp_multi, first_chk, first_dnorm)
+
         # Level 4: Full autonomous model (zero GT hints, allow_fallback=False)
         trial_parts = list(prior_parts)
         engine.action_queue.clear()
@@ -2960,11 +3267,13 @@ def diagnose_stage1_pose(
             top_k_candidates=top_k_candidates,
             top_f_focus=top_f_focus,
             top_p_pairs=top_p_pairs,
+            adaptive_max_angles=max(1, min(int(top_a_angles), 5)),
             force_op="ADD",
             allow_fallback=False,
             prefer_model_pose=True,
         )
-        if ir is not None:
+        l4_passed = ir is not None
+        if l4_passed:
             b_l4["pass"] += 1
         else:
             d4 = engine.last_step_diagnostics
@@ -2977,6 +3286,34 @@ def diagnose_stage1_pose(
             else:
                 b_l4["floating"] += 1
 
+        def _accum_subset(sub: dict[str, int]) -> None:
+            sub["count"] += 1
+            if chk_l2.valid:
+                sub["L2"] += 1
+            if chk_l2_top2.valid:
+                sub["L2_angle_top2"] += 1
+            if chk_l2_top4.valid:
+                sub["L2_angle_top4"] += 1
+            if chk_l2_gt_ang.valid:
+                sub["L2_gt_angle_model_delta"] += 1
+            if chk_l2b.valid:
+                sub["L2b"] += 1
+            if chk_l2c.valid:
+                sub["L2c"] += 1
+            if first_chk is not None and first_chk.valid:
+                sub["L3_top1"] += 1
+            if l3_passed:
+                sub["L3_topp"] += 1
+            if l3_multi_passed:
+                sub["L3_topp_multi_angle"] += 1
+            if l4_passed:
+                sub["L4"] += 1
+
+        if l0_is_pass is True:
+            _accum_subset(sub_l0_pass)
+        if chk_l1.valid:
+            _accum_subset(sub_l1_pass)
+
     def _summarize(bucket: dict[str, int], denom: int | None = None) -> dict[str, Any]:
         d = evaluated if denom is None else denom
         return {
@@ -2984,9 +3321,35 @@ def diagnose_stage1_pose(
             **bucket,
         }
 
+    def _summarize_subset(sub: dict[str, int]) -> dict[str, Any]:
+        n = int(sub["count"])
+        denom = max(float(n), 1.0)
+        return {
+            "count": n,
+            **{
+                f"{k}_pass_rate": (float(sub[k]) / denom if n > 0 else 0.0)
+                for k in (
+                    "L2",
+                    "L2_angle_top2",
+                    "L2_angle_top4",
+                    "L2_gt_angle_model_delta",
+                    "L2b",
+                    "L2c",
+                    "L3_top1",
+                    "L3_topp",
+                    "L3_topp_multi_angle",
+                    "L4",
+                )
+            },
+        }
+
     n_mesh = sum(1 for i in range(len(vocab)) if vocab.get_by_index(i).mesh is not None)
     return {
         "steps_evaluated": evaluated,
+        "sets_covered": len(eval_set_ids),
+        "stratified": bool(stratified),
+        "steps_per_set": steps_per_set,
+        "top_a_angles": int(top_a_angles),
         "steps_with_l0": steps_with_l0,
         "steps_skipped_missing_vocab": skipped_missing_vocab,
         "fine_mesh_ratio": float(n_mesh) / max(float(len(vocab)), 1.0),
@@ -3014,10 +3377,16 @@ def diagnose_stage1_pose(
         },
         "L1_gt_all": _summarize(b_l1),
         "L2_gt_ports_model_pose": _summarize(b_l2),
+        "L2_angle_top2": _summarize(b_l2_top2),
+        "L2_angle_top4": _summarize(b_l2_top4),
+        "L2_gt_angle_model_delta": _summarize(b_l2_gt_ang),
         "L2b_gt_ports_model_angle_zero_delta": _summarize(b_l2b),
         "L2c_gt_ports_model_snap90_zero_delta": _summarize(b_l2c),
         "L3_gt_part_model_pair_top1": _summarize(b_l3_top1),
         "L3_gt_part_model_pair_topp": _summarize(b_l3_topp),
+        "L3_gt_part_model_pair_topp_multi_angle": _summarize(b_l3_topp_multi),
         "L4_full_model": _summarize(b_l4),
+        "L0_pass_subset": _summarize_subset(sub_l0_pass) if steps_with_l0 > 0 else None,
+        "L1_pass_subset": _summarize_subset(sub_l1_pass),
         "failure_cases": failure_cases,
     }

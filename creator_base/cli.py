@@ -31,6 +31,8 @@ from creator_base.train.stage1 import (
     evaluate_stage1_rollout,
     fit_stage1,
     prepare_stage1_dataset,
+    rank_part_ids_by_frequency,
+    select_stratified_steps,
 )
 from creator_base.train.stage2 import (
     Stage2VisionDataset,
@@ -355,6 +357,8 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
 
 
 def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
+    import torch
+
     cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
     model = Creator2Model(cfg)
     trainer = Stage1MicrostructureTrainer(
@@ -362,7 +366,29 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
     )
     rep = trainer.load_checkpoint(args.ckpt)
     bank = Stage1PartBank.load(args.part_bank)
-    part_ids = bank.part_ids[: args.max_vocab_parts] if args.max_vocab_parts else None
+
+    vocab_order_req = str(getattr(args, "vocab_order", "freq"))
+    vocab_order_used = "alpha"
+    ordered_pids = list(bank.part_ids)
+    if vocab_order_req == "freq":
+        freq_path_arg = getattr(args, "freq_steps", None)
+        freq_path = (
+            Path(freq_path_arg)
+            if freq_path_arg
+            else Path(args.part_bank).parent / "steps_train.pt"
+        )
+        if freq_path.exists():
+            freq_steps = torch.load(freq_path, map_location="cpu", weights_only=False)
+            ordered_pids = rank_part_ids_by_frequency(bank, freq_steps)
+            vocab_order_used = "freq"
+
+    if args.max_vocab_parts:
+        part_ids: list[str] | None = ordered_pids[: int(args.max_vocab_parts)]
+    elif vocab_order_used == "freq":
+        part_ids = ordered_pids
+    else:
+        part_ids = None
+
     connector = None
     if getattr(args, "connector_dir", None):
         from creator_base.connectors import Pilot
@@ -376,7 +402,7 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         connector=connector,
     )
 
-    strict = evaluate_stage1_rollout(
+    common_kwargs = dict(
         model=model,
         vocab=vocab,
         num_episodes=args.episodes,
@@ -385,44 +411,43 @@ def cmd_eval_stage1_rollout(args: argparse.Namespace) -> None:
         top_k_candidates=args.top_k,
         top_f_focus=args.top_f,
         top_p_pairs=args.top_p,
+        top_a_angles=int(getattr(args, "top_a", 1)),
         max_consecutive_stalls=args.max_consecutive_stalls,
-        allow_fallback=False,
         occupied_port_penalty=float(getattr(args, "occupied_port_penalty", 8.0)),
         incompatible_pair_penalty=float(getattr(args, "incompatible_pair_penalty", 12.0)),
         adaptive_search=bool(getattr(args, "adaptive_search", True)),
         adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
         adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
         adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
+        adaptive_max_angles=int(getattr(args, "adaptive_max_a", 4)),
+        vocab_repeat_penalty=float(getattr(args, "vocab_repeat_penalty", 0.0)),
+        vocab_repeat_window=int(getattr(args, "vocab_repeat_window", 8)),
+        vocab_temperature=float(getattr(args, "vocab_temperature", 0.0)),
+        buildable_seeds_only=bool(getattr(args, "buildable_seeds_only", False)),
+        seed=int(getattr(args, "seed", 42)),
         require_compatible_contact=bool(getattr(args, "require_compatible_contact", True)),
         enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
         settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
         device=args.device,
+    )
+
+    strict = evaluate_stage1_rollout(
+        **common_kwargs,
+        allow_fallback=False,
         export_dir=Path(args.export_dir) / "strict" if args.export_dir else None,
     )
     assisted = None if getattr(args, "strict_only", False) else evaluate_stage1_rollout(
-        model=model,
-        vocab=vocab,
-        num_episodes=args.episodes,
-        num_steps=args.steps,
-        num_loops=args.num_loops,
-        top_k_candidates=args.top_k,
-        top_f_focus=args.top_f,
-        top_p_pairs=args.top_p,
-        max_consecutive_stalls=args.max_consecutive_stalls,
+        **common_kwargs,
         allow_fallback=True,
-        occupied_port_penalty=float(getattr(args, "occupied_port_penalty", 8.0)),
-        incompatible_pair_penalty=float(getattr(args, "incompatible_pair_penalty", 12.0)),
-        adaptive_search=bool(getattr(args, "adaptive_search", True)),
-        adaptive_max_focus=int(getattr(args, "adaptive_max_f", 6)),
-        adaptive_max_vocab=int(getattr(args, "adaptive_max_k", 8)),
-        adaptive_max_pairs=int(getattr(args, "adaptive_max_p", 16)),
-        require_compatible_contact=bool(getattr(args, "require_compatible_contact", True)),
-        enable_compliance_settling=bool(getattr(args, "compliance_settling", True)),
-        settling_max_angle_deg=float(getattr(args, "settling_max_angle_deg", 5.0)),
-        device=args.device,
         export_dir=Path(args.export_dir) / "assisted" if args.export_dir else None,
     )
-    out = {"checkpoint_load": rep, "strict_model_only": strict, "engine_assisted": assisted}
+    out = {
+        "checkpoint_load": rep,
+        "vocab_order_used": vocab_order_used,
+        "vocab_size": len(vocab),
+        "strict_model_only": strict,
+        "engine_assisted": assisted,
+    }
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out_json, "w", encoding="utf-8") as f:
@@ -442,10 +467,19 @@ def cmd_diagnose_stage1_pose(args: argparse.Namespace) -> None:
     data_dir = Path(args.data_dir)
     bank = Stage1PartBank.load(data_dir / "part_bank.pt")
     steps = torch.load(data_dir / f"steps_{args.split}.pt", map_location="cpu", weights_only=False)
+    stratified = bool(getattr(args, "stratified", True))
+    steps_per_set = getattr(args, "steps_per_set", None)
+    seed = int(getattr(args, "seed", 42))
+    step_limit = None if (args.max_steps is None or int(args.max_steps) <= 0) else int(args.max_steps)
+    target_slice = (
+        select_stratified_steps(steps, max_steps=step_limit, steps_per_set=steps_per_set, seed=seed)
+        if stratified
+        else (steps[:step_limit] if step_limit is not None else steps)
+    )
     # Restrict vocab to parts actually referenced by the diagnostic slice for fast mesh loading
     used_pids: list[str] = []
     seen: set[str] = set()
-    for rec in steps[: args.max_steps]:
+    for rec in target_slice:
         for v in list(rec["prior_vocab_idx"]) + [int(rec["child_vocab_idx"])]:
             pid = bank.part_ids[int(v)]
             if pid not in seen:
@@ -474,7 +508,11 @@ def cmd_diagnose_stage1_pose(args: argparse.Namespace) -> None:
         top_f_focus=args.top_f,
         top_k_candidates=args.top_k,
         top_p_pairs=args.top_p,
+        top_a_angles=int(getattr(args, "top_a", 4)),
         snap_angle_tol_deg=args.snap_angle_tol_deg,
+        stratified=stratified,
+        steps_per_set=steps_per_set,
+        seed=seed,
         device=args.device,
     )
     out = {"checkpoint_load": rep, "split": args.split, **diag}
@@ -895,17 +933,53 @@ def main() -> None:
     p_r1.add_argument("--top-k", type=int, default=4)
     p_r1.add_argument("--top-f", type=int, default=3)
     p_r1.add_argument("--top-p", type=int, default=4)
+    p_r1.add_argument(
+        "--top-a",
+        type=int,
+        default=1,
+        help="Base pure-model angle_mode Top-A candidates per port pair (default: 1)",
+    )
     p_r1.add_argument("--occupied-port-penalty", type=float, default=8.0)
     p_r1.add_argument("--incompatible-pair-penalty", type=float, default=12.0)
     p_r1.add_argument(
         "--adaptive-search",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Adaptively expand pure-model search (Pair first, then Focus/Vocab) when base tier stalls (default: True)",
+        help="Adaptively expand pure-model search (Angle/Pair first, then Focus/Vocab) when base tier stalls (default: True)",
     )
     p_r1.add_argument("--adaptive-max-f", type=int, default=6)
     p_r1.add_argument("--adaptive-max-k", type=int, default=8)
     p_r1.add_argument("--adaptive-max-p", type=int, default=16)
+    p_r1.add_argument(
+        "--adaptive-max-a",
+        type=int,
+        default=4,
+        help="Maximum pure-model angle_mode Top-A candidates during adaptive expansion (default: 4)",
+    )
+    p_r1.add_argument(
+        "--vocab-repeat-penalty",
+        type=float,
+        default=0.0,
+        help="Optional recency logit penalty per repeat in last W placed parts (default: 0.0, off)",
+    )
+    p_r1.add_argument(
+        "--vocab-repeat-window",
+        type=int,
+        default=8,
+        help="Trailing window of placed parts for --vocab-repeat-penalty (default: 8)",
+    )
+    p_r1.add_argument(
+        "--vocab-temperature",
+        type=float,
+        default=0.0,
+        help="Optional Gumbel-Top-K vocab sampling temperature (default: 0.0, deterministic argmax)",
+    )
+    p_r1.add_argument(
+        "--buildable-seeds-only",
+        action="store_true",
+        help="Select only geometry-audited buildable seeds (excluding studless floor tiles & low horizontal pins)",
+    )
+    p_r1.add_argument("--seed", type=int, default=42)
     p_r1.add_argument(
         "--require-compatible-contact",
         action=argparse.BooleanOptionalAction,
@@ -922,13 +996,26 @@ def main() -> None:
     p_r1.add_argument("--strict-only", action="store_true", help="Skip the separate fallback-assisted run")
     p_r1.add_argument("--settling-max-angle-deg", type=float, default=5.0)
     p_r1.add_argument("--max-vocab-parts", type=int, default=None)
+    p_r1.add_argument(
+        "--vocab-order",
+        type=str,
+        default="freq",
+        choices=["freq", "alpha"],
+        help="Order for --max-vocab-parts truncation and seed cycling (default: freq using steps_train.pt if present)",
+    )
+    p_r1.add_argument(
+        "--freq-steps",
+        type=str,
+        default=None,
+        help="Optional path to steps_*.pt for --vocab-order freq (default: <part-bank-dir>/steps_train.pt)",
+    )
     p_r1.add_argument("--device", type=str, default="cuda")
     p_r1.add_argument("--export-dir", type=str, default=None)
     p_r1.add_argument("--out-json", type=str, default=None)
 
     p_d1 = sub.add_parser(
         "diagnose-stage1-pose",
-        help="Run 4-level controlled OMR pose-replay diagnostic (L1 GT -> L2 pose -> L3 pair -> L4 full model)",
+        help="Run 5-level controlled OMR pose-replay diagnostic (L0 raw -> L1 GT -> L2 pose/angles -> L3 pair -> L4 full model)",
     )
     p_d1.add_argument("--ckpt", type=str, required=True)
     p_d1.add_argument("--data-dir", type=str, required=True)
@@ -942,7 +1029,21 @@ def main() -> None:
     p_d1.add_argument("--top-f", type=int, default=3)
     p_d1.add_argument("--top-k", type=int, default=4)
     p_d1.add_argument("--top-p", type=int, default=4)
+    p_d1.add_argument("--top-a", type=int, default=4)
     p_d1.add_argument("--snap-angle-tol-deg", type=float, default=10.0)
+    p_d1.add_argument(
+        "--stratified",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sample steps round-robin across all OMR sets instead of taking the first N steps sequentially (default: True)",
+    )
+    p_d1.add_argument(
+        "--steps-per-set",
+        type=int,
+        default=None,
+        help="Optional maximum steps sampled per set when --stratified is enabled",
+    )
+    p_d1.add_argument("--seed", type=int, default=42)
     p_d1.add_argument("--device", type=str, default="cpu")
     p_d1.add_argument("--out-json", type=str, default=None)
 
