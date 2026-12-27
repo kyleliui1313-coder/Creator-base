@@ -22,10 +22,11 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mean = x.mean(dim=1, keepdim=True)
-        var = (x - mean).pow(2).mean(dim=1, keepdim=True)
-        x = (x - mean) * torch.rsqrt(var + self.eps)
-        return x * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
+        x_f = x.float()
+        mean = x_f.mean(dim=1, keepdim=True)
+        var = (x_f - mean).pow(2).mean(dim=1, keepdim=True)
+        normed = ((x_f - mean) * torch.rsqrt(var + self.eps)).to(dtype=x.dtype)
+        return normed * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)
 
 
 class DropPath(nn.Module):
@@ -72,7 +73,9 @@ class ConvNeXtBlock(nn.Module):
 class ConvNeXtPicoBackbone(nn.Module):
     """Pure PyTorch ConvNeXt-Pico pyramid backbone (~8.5M) taking 640x640 RGB images.
 
-    Supports optional `timm` pretrained `convnext_pico` initialization and stochastic depth.
+    Supports optional `timm` pretrained `convnext_pico` initialization, offline state-dict
+    loading, per-block gradient checkpointing (cuts 640x640 activation VRAM by ~7.7x),
+    and stochastic depth.
 
     Outputs:
         feat_40x40: [B, 256, 40, 40] (stride 16, high-resolution detail map)
@@ -90,6 +93,7 @@ class ConvNeXtPicoBackbone(nn.Module):
         super().__init__()
         self.dims = dims
         self.depths = depths
+        self._frozen_stages: int = 0
         self.downsample_layers = nn.ModuleList()
 
         # Stem: stride 4 (640 -> 160)
@@ -126,24 +130,9 @@ class ConvNeXtPicoBackbone(nn.Module):
         if pretrained:
             self.load_pretrained_timm()
 
-    def load_pretrained_timm(self, model_name: str = "convnext_pico") -> int:
-        """Load pretrained ConvNeXt-Pico weights from `timm` into this ONNX-clean backbone.
-
-        Returns the number of parameter tensors successfully loaded.
-        """
-        try:
-            import timm
-        except ImportError as exc:
-            raise ImportError(
-                "Loading pretrained ConvNeXt-Pico requires `timm` (`pip install timm`)."
-            ) from exc
-
-        ref = timm.create_model(model_name, pretrained=True)
-        ref_sd = ref.state_dict()
+    def _map_timm_state_dict(self, ref_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Map a timm `convnext_pico` state_dict (linear or 1x1 conv_mlp) onto this backbone."""
         my_sd = self.state_dict()
-
-        # Map timm ConvNeXt keys to our ConvNeXtPicoBackbone keys
-        mapped: dict[str, torch.Tensor] = {}
         key_pairs: list[tuple[str, str]] = [
             ("downsample_layers.0.0.weight", "stem.0.weight"),
             ("downsample_layers.0.0.bias", "stem.0.bias"),
@@ -177,32 +166,122 @@ class ConvNeXtPicoBackbone(nn.Module):
                     ]
                 )
 
-        loaded = 0
+        mapped: dict[str, torch.Tensor] = {}
         for dst_k, src_k in key_pairs:
-            if dst_k in my_sd and src_k in ref_sd and my_sd[dst_k].shape == ref_sd[src_k].shape:
-                mapped[dst_k] = ref_sd[src_k]
-                loaded += 1
+            if dst_k not in my_sd or src_k not in ref_sd:
+                continue
+            dst_t = my_sd[dst_k]
+            src_t = ref_sd[src_k]
+            # timm's convnext_pico uses conv_mlp=True (4D [out, in, 1, 1] Conv2d); squeeze to 2D Linear
+            if src_t.ndim == 4 and src_t.shape[2:] == (1, 1) and dst_t.ndim == 2:
+                src_t = src_t.squeeze(-1).squeeze(-1)
+            if dst_t.shape == src_t.shape:
+                mapped[dst_k] = src_t
+        return mapped
+
+    def load_pretrained_state_dict(
+        self,
+        ref_sd: dict[str, torch.Tensor],
+        strict_complete: bool = True,
+    ) -> int:
+        """Load pretrained ConvNeXt-Pico weights from a timm or native state_dict.
+
+        Raises RuntimeError when `strict_complete=True` and any backbone tensor is missing,
+        preventing silent partial-load bugs (e.g., 4D conv_mlp vs 2D Linear mismatch).
+        """
+        my_sd = self.state_dict()
+        # Accept either already-native keys or timm-formatted keys
+        if all(k in ref_sd and ref_sd[k].shape == my_sd[k].shape for k in my_sd):
+            mapped = {k: ref_sd[k] for k in my_sd}
+        else:
+            mapped = self._map_timm_state_dict(ref_sd)
+
+        if strict_complete and len(mapped) != len(my_sd):
+            missing = sorted(set(my_sd.keys()) - set(mapped.keys()))
+            raise RuntimeError(
+                f"ConvNeXtPicoBackbone pretrained load incomplete: matched {len(mapped)}/{len(my_sd)} "
+                f"tensors (first missing: {missing[:6]})."
+            )
         self.load_state_dict(mapped, strict=False)
-        return loaded
+        return len(mapped)
+
+    def load_pretrained_timm(
+        self,
+        model_name: str = "convnext_pico",
+        weights_path: str | None = None,
+        strict_complete: bool = True,
+    ) -> int:
+        """Load pretrained ConvNeXt-Pico weights from `timm` or a local `.pt`/`.safetensors` file.
+
+        Returns the exact number of parameter tensors loaded (124 for ConvNeXt-Pico).
+        """
+        if weights_path is not None:
+            path_str = str(weights_path)
+            if path_str.endswith(".safetensors"):
+                from safetensors.torch import load_file
+
+                raw = load_file(path_str)
+            else:
+                raw = torch.load(path_str, map_location="cpu", weights_only=False)
+            if isinstance(raw, dict) and "state_dict" in raw and isinstance(raw["state_dict"], dict):
+                raw = raw["state_dict"]
+            elif isinstance(raw, dict) and "model" in raw and isinstance(raw["model"], dict):
+                raw = raw["model"]
+            return self.load_pretrained_state_dict(raw, strict_complete=strict_complete)
+
+        try:
+            import timm
+        except ImportError as exc:
+            raise ImportError(
+                "Loading pretrained ConvNeXt-Pico requires `timm` (`pip install timm`) or a local `weights_path`."
+            ) from exc
+
+        ref = timm.create_model(model_name, pretrained=True)
+        return self.load_pretrained_state_dict(ref.state_dict(), strict_complete=strict_complete)
 
     def freeze_shallow(self, num_stages: int = 2) -> None:
-        """Freeze early conv stages during Stage 2 warmup."""
-        for i in range(min(num_stages, 4)):
+        """Freeze early conv stages during Stage 2 warmup and keep them in eval mode."""
+        self._frozen_stages = max(0, min(int(num_stages), 4))
+        for i in range(self._frozen_stages):
             for p in self.downsample_layers[i].parameters():
                 p.requires_grad = False
             for p in self.stages[i].parameters():
                 p.requires_grad = False
+            self.downsample_layers[i].eval()
+            self.stages[i].eval()
 
     def unfreeze_all(self) -> None:
+        self._frozen_stages = 0
         for p in self.parameters():
             p.requires_grad = True
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if mode and self._frozen_stages > 0:
+            for i in range(self._frozen_stages):
+                self.downsample_layers[i].eval()
+                self.stages[i].eval()
+        return self
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        gradient_checkpointing: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # x: [B, 3, 640, 640]
         feat_40x40 = x
+        use_gc = bool(gradient_checkpointing and self.training)
         for i in range(4):
-            x = self.downsample_layers[i](x)
-            x = self.stages[i](x)
+            ds = self.downsample_layers[i]
+            if use_gc and x.requires_grad and any(p.requires_grad for p in ds.parameters()):
+                x = torch.utils.checkpoint.checkpoint(ds, x, use_reentrant=False)
+            else:
+                x = ds(x)
+            for blk in self.stages[i]:
+                if use_gc and (x.requires_grad or any(p.requires_grad for p in blk.parameters())):
+                    x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
+                else:
+                    x = blk(x)
             if i == 2:
                 feat_40x40 = x  # [B, 256, 40, 40]
         feat_20x20 = x          # [B, 512, 20, 20]
@@ -251,11 +330,16 @@ class PoseFreeDeformableFoveation(nn.Module):
         )
         self.wild_camera_token = nn.Parameter(torch.randn(1, 1, d) * 0.02)
 
-        # Symmetric full-coverage base grids: 6x6 (36), 3x6 (18 dual-stream), 3x3 (9 per view for 4-view)
+        # Symmetric base grids:
+        #   - local grids (span=0.22) when `anchor_uv` is explicitly given
+        #   - full-coverage grids (span=0.72) when `anchor_uv is None` so border pixels are reachable
         grid_side = int(round(n_fov ** 0.5))
-        self.register_buffer("base_grid", _make_symmetric_grid(grid_side, grid_side), persistent=False)
-        self.register_buffer("base_grid_dual", _make_symmetric_grid(3, 6), persistent=False)
-        self.register_buffer("base_grid_per_view", _make_symmetric_grid(3, 3), persistent=False)
+        self.register_buffer("base_grid", _make_symmetric_grid(grid_side, grid_side, span=0.22), persistent=False)
+        self.register_buffer("base_grid_dual", _make_symmetric_grid(3, 6, span=0.22), persistent=False)
+        self.register_buffer("base_grid_per_view", _make_symmetric_grid(3, 3, span=0.22), persistent=False)
+        self.register_buffer("base_grid_full", _make_symmetric_grid(grid_side, grid_side, span=0.72), persistent=False)
+        self.register_buffer("base_grid_dual_full", _make_symmetric_grid(3, 6, span=0.72), persistent=False)
+        self.register_buffer("base_grid_per_view_full", _make_symmetric_grid(3, 3, span=0.72), persistent=False)
 
         # Predicts per-sample 2D offsets (du, dv) conditioned on [focus_query, cam_token]
         self.offset_mlp = nn.Sequential(
@@ -274,15 +358,39 @@ class PoseFreeDeformableFoveation(nn.Module):
         num_views: int,
         device: torch.device,
         camera_params: torch.Tensor | None = None,
+        dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Encode camera parameters [B, V, 16] or return learnable wild Camera Token [B, V, d]."""
         if camera_params is None:
-            return self.wild_camera_token.expand(batch_size, num_views, -1).to(device)
+            tok = self.wild_camera_token.expand(batch_size, num_views, -1).to(device=device)
+            return tok.to(dtype=dtype) if dtype is not None else tok
         if camera_params.ndim == 2:
             camera_params = camera_params.unsqueeze(1).expand(-1, num_views, -1)
-        return self.cam_proj(camera_params)
+        cam_in = camera_params.to(device=device, dtype=self.cam_proj[0].weight.dtype)
+        tok = self.cam_proj(cam_in)
+        is_wild = cam_in.abs().sum(dim=-1, keepdim=True) < 1e-6
+        wild = self.wild_camera_token.expand(batch_size, num_views, -1).to(device=device, dtype=tok.dtype)
+        tok = torch.where(is_wild, wild, tok)
+        return tok.to(dtype=dtype) if dtype is not None else tok
 
-    def _get_base_grid(self, n_pts: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    def _get_base_grid(
+        self,
+        n_pts: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        full_coverage: bool = False,
+    ) -> torch.Tensor:
+        if full_coverage:
+            if n_pts == self.cfg.num_fovea_tokens:
+                return self.base_grid_full.to(device=device, dtype=dtype)
+            if n_pts == 18:
+                return self.base_grid_dual_full.to(device=device, dtype=dtype)
+            if n_pts == 9:
+                return self.base_grid_per_view_full.to(device=device, dtype=dtype)
+            rows = max(1, int(round(n_pts ** 0.5)))
+            cols = max(1, (n_pts + rows - 1) // rows)
+            return _make_symmetric_grid(rows, cols, span=0.72).to(device=device, dtype=dtype)[:, :n_pts, :]
+
         if n_pts == self.cfg.num_fovea_tokens:
             return self.base_grid.to(device=device, dtype=dtype)
         if n_pts == 18:
@@ -291,7 +399,7 @@ class PoseFreeDeformableFoveation(nn.Module):
             return self.base_grid_per_view.to(device=device, dtype=dtype)
         rows = max(1, int(round(n_pts ** 0.5)))
         cols = max(1, (n_pts + rows - 1) // rows)
-        return _make_symmetric_grid(rows, cols).to(device=device, dtype=dtype)[:, :n_pts, :]
+        return _make_symmetric_grid(rows, cols, span=0.22).to(device=device, dtype=dtype)[:, :n_pts, :]
 
     def _sample_single_view(
         self,
@@ -303,18 +411,33 @@ class PoseFreeDeformableFoveation(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run deformable bilinear sampling on a single view feature map [B, d, H, W]."""
         B, d, _, _ = fmap.shape
-        cond = torch.cat([focus_query, cam_tok], dim=-1)  # [B, 2d]
-        raw_offsets = torch.tanh(self.offset_mlp(cond)).view(B, self.cfg.num_fovea_tokens, 2) * 0.35
-        offsets = raw_offsets[:, :n_pts, :]
+        fq = focus_query.to(device=fmap.device, dtype=fmap.dtype)
+        ct = cam_tok.to(device=fmap.device, dtype=fmap.dtype)
+        cond = torch.cat([fq, ct], dim=-1)  # [B, 2d]
+        raw_tanh = torch.tanh(self.offset_mlp(cond)).view(B, self.cfg.num_fovea_tokens, 2)[:, :n_pts, :]
 
-        base = self._get_base_grid(n_pts, fmap.device, fmap.dtype)
-        if anchor_uv is not None:
-            anchor = anchor_uv.unsqueeze(1)
-        else:
+        base_local = self._get_base_grid(n_pts, fmap.device, fmap.dtype, full_coverage=False)
+        base_full = self._get_base_grid(n_pts, fmap.device, fmap.dtype, full_coverage=True)
+        if anchor_uv is None:
             anchor = torch.zeros(B, 1, 2, device=fmap.device, dtype=fmap.dtype)
+            base = base_full
+            offsets = (raw_tanh * 0.28).to(dtype=fmap.dtype)
+        else:
+            # Valid anchors lie in [-1, 1]; sentinel |u| > 1.5 or |v| > 1.5 selects pose-free
+            # full-coverage mode dynamically even inside exported ONNX graphs!
+            anc_raw = anchor_uv.to(device=fmap.device, dtype=fmap.dtype).unsqueeze(1)  # [B, 1, 2]
+            is_unanchored = anc_raw.abs().amax(dim=-1, keepdim=True) > 1.5  # [B, 1, 1]
+            anchor = torch.where(is_unanchored, torch.zeros_like(anc_raw), anc_raw)
+            base = torch.where(is_unanchored, base_full, base_local)
+            scale = torch.where(
+                is_unanchored,
+                torch.full_like(anc_raw[:, :, :1], 0.28),
+                torch.full_like(anc_raw[:, :, :1], 0.35),
+            )
+            offsets = (raw_tanh * scale).to(dtype=fmap.dtype)
 
         uv = torch.clamp(anchor + base + offsets, -1.0, 1.0)
-        grid = uv.unsqueeze(2)  # [B, n_pts, 1, 2]
+        grid = uv.unsqueeze(2).to(device=fmap.device, dtype=fmap.dtype)  # [B, n_pts, 1, 2]
         sampled = F.grid_sample(
             fmap,
             grid,
@@ -323,7 +446,7 @@ class PoseFreeDeformableFoveation(nn.Module):
             align_corners=True,
         )  # [B, d, n_pts, 1]
         tokens = sampled.squeeze(-1).transpose(1, 2)  # [B, n_pts, d]
-        tokens = self.out_norm(tokens + self.fovea_pos_proj(uv) + cam_tok.unsqueeze(1))
+        tokens = self.out_norm(tokens + self.fovea_pos_proj(uv).to(dtype=tokens.dtype) + ct.unsqueeze(1))
         return tokens, uv
 
     def forward(
@@ -349,7 +472,9 @@ class PoseFreeDeformableFoveation(nn.Module):
         """
         B, V, _, _, _ = feat_40x40.shape
         n_out = num_tokens or self.cfg.num_fovea_tokens
-        cam_tokens = self.encode_camera(B, V, feat_40x40.device, camera_params)  # [B, V, d]
+        cam_tokens = self.encode_camera(
+            B, V, feat_40x40.device, camera_params, dtype=feat_40x40.dtype
+        )  # [B, V, d]
 
         if V == 1:
             anc0 = anchor_uv[:, 0] if (anchor_uv is not None and anchor_uv.ndim == 3) else anchor_uv
@@ -370,17 +495,18 @@ class PoseFreeDeformableFoveation(nn.Module):
             return torch.cat(tok_list, dim=1), torch.cat(uv_list, dim=1)
 
         # General multi-view budget (e.g. dual-stream V=4, n_out=18): sample independently then view-attend
+        fq = focus_query.to(device=feat_40x40.device, dtype=feat_40x40.dtype)
         per_view_toks: list[torch.Tensor] = []
         per_view_uvs: list[torch.Tensor] = []
         view_logits: list[torch.Tensor] = []
         for v in range(V):
             anc_v = anchor_uv[:, v] if (anchor_uv is not None and anchor_uv.ndim == 3) else anchor_uv
             tv, uvv = self._sample_single_view(
-                feat_40x40[:, v], focus_query, cam_tokens[:, v], anc_v, n_out
+                feat_40x40[:, v], fq, cam_tokens[:, v], anc_v, n_out
             )
             per_view_toks.append(tv)
             per_view_uvs.append(uvv)
-            view_logits.append(self.view_gate(torch.cat([focus_query, cam_tokens[:, v]], dim=-1)))
+            view_logits.append(self.view_gate(torch.cat([fq, cam_tokens[:, v]], dim=-1)))
 
         weights = F.softmax(torch.cat(view_logits, dim=-1), dim=-1)  # [B, V]
         stacked_toks = torch.stack(per_view_toks, dim=1)  # [B, V, n_out, d]
@@ -435,17 +561,37 @@ class VisionStem(nn.Module):
         self.foveation = PoseFreeDeformableFoveation(c)
         self.out_norm = RMSNorm(c.d_model)
 
-    def encode_pyramid(self, images: torch.Tensor) -> CachedVisionPyramid:
+    def encode_pyramid(
+        self,
+        images: torch.Tensor,
+        gradient_checkpointing: bool = False,
+        chunk_size: int | None = None,
+    ) -> CachedVisionPyramid:
         """Run ConvNeXt-Pico ONCE on reference image(s) and cache the feature pyramid.
 
         Args:
             images: [B, 3, 640, 640] (single view) or [B, V, 3, 640, 640] (multi-view, V=1 or 4).
+            gradient_checkpointing: enable per-block activation checkpointing inside ConvNeXt-Pico.
+            chunk_size: optional micro-chunk along B*V to lower peak Stage-0 backward transient VRAM.
         """
         if images.ndim == 4:
             images = images.unsqueeze(1)
         B, V, C, H, W = images.shape
         flat = images.reshape(B * V, C, H, W)
-        f40, f20 = self.backbone(flat)
+        if chunk_size is not None and int(chunk_size) > 0 and flat.shape[0] > int(chunk_size):
+            f40_chunks: list[torch.Tensor] = []
+            f20_chunks: list[torch.Tensor] = []
+            for start in range(0, flat.shape[0], int(chunk_size)):
+                c40, c20 = self.backbone(
+                    flat[start : start + int(chunk_size)],
+                    gradient_checkpointing=gradient_checkpointing,
+                )
+                f40_chunks.append(c40)
+                f20_chunks.append(c20)
+            f40 = torch.cat(f40_chunks, dim=0)
+            f20 = torch.cat(f20_chunks, dim=0)
+        else:
+            f40, f20 = self.backbone(flat, gradient_checkpointing=gradient_checkpointing)
         p40 = self.proj_40x40(f40).view(B, V, self.cfg.d_model, f40.shape[-2], f40.shape[-1])
         p20 = self.proj_20x20(f20).view(B, V, self.cfg.d_model, f20.shape[-2], f20.shape[-1])
 
@@ -500,6 +646,25 @@ class VisionStem(nn.Module):
                 ).transpose(1, 2)
             return toks + self.global_pos_emb[:, :target_tokens, :]
 
+    def inject_camera_into_global(
+        self,
+        global_tokens: torch.Tensor,
+        num_views: int,
+        camera_params: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Condition global visual tokens on per-view camera embeddings (+0 extra params)."""
+        B, N, d = global_tokens.shape
+        cam_tokens = self.foveation.encode_camera(
+            B, num_views, global_tokens.device, camera_params, dtype=global_tokens.dtype
+        )  # [B, V, d]
+        if num_views == 1:
+            return global_tokens + cam_tokens[:, 0:1, :]
+        if N % num_views == 0:
+            per_v = N // num_views
+            cam_exp = cam_tokens.unsqueeze(2).expand(B, num_views, per_v, d).reshape(B, N, d)
+            return global_tokens + cam_exp
+        return global_tokens + cam_tokens.mean(dim=1, keepdim=True)
+
     def forward_from_pyramid(
         self,
         pyramid: CachedVisionPyramid,
@@ -508,6 +673,10 @@ class VisionStem(nn.Module):
         anchor_uv: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Assemble constant 136 visual tokens from a cached pyramid (fast per-step path)."""
+        V = int(pyramid.feat_40x40.shape[1])
+        global_cam = self.inject_camera_into_global(
+            pyramid.global_tokens, num_views=V, camera_params=camera_params
+        )
         fovea_tokens, uv = self.foveation(
             pyramid.feat_40x40,
             focus_query=focus_query,
@@ -515,7 +684,7 @@ class VisionStem(nn.Module):
             anchor_uv=anchor_uv,
             num_tokens=self.cfg.num_fovea_tokens,
         )
-        vis_tokens = torch.cat([pyramid.global_tokens, fovea_tokens], dim=1)  # [B, 136, d]
+        vis_tokens = torch.cat([global_cam, fovea_tokens], dim=1)  # [B, 136, d]
         return self.out_norm(vis_tokens), uv
 
     def forward_dual_stream(
@@ -529,8 +698,18 @@ class VisionStem(nn.Module):
         current_anchor_uv: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Dual-stream equal-weight comparison: Target (68) + Current Render (68) = 136 tokens."""
-        g_tgt = self._pool_global_tokens(target_pyramid.feat_20x20, target_tokens=self.cfg.num_dual_global_tokens)
-        g_cur = self._pool_global_tokens(current_pyramid.feat_20x20, target_tokens=self.cfg.num_dual_global_tokens)
+        V_tgt = int(target_pyramid.feat_40x40.shape[1])
+        V_cur = int(current_pyramid.feat_40x40.shape[1])
+        g_tgt = self.inject_camera_into_global(
+            self._pool_global_tokens(target_pyramid.feat_20x20, target_tokens=self.cfg.num_dual_global_tokens),
+            num_views=V_tgt,
+            camera_params=target_cam,
+        )
+        g_cur = self.inject_camera_into_global(
+            self._pool_global_tokens(current_pyramid.feat_20x20, target_tokens=self.cfg.num_dual_global_tokens),
+            num_views=V_cur,
+            camera_params=current_cam,
+        )
 
         f_tgt, _ = self.foveation(
             target_pyramid.feat_40x40,
@@ -571,6 +750,8 @@ class VisionStem(nn.Module):
         anchor_uv: torch.Tensor | None = None,
         style_latent: torch.Tensor | None = None,
         batch_size: int | None = None,
+        gradient_checkpointing: bool = False,
+        chunk_size: int | None = None,
     ) -> torch.Tensor:
         """Unified forward returning constant [B, 136, d_model] visual tokens."""
         if images is None:
@@ -578,7 +759,11 @@ class VisionStem(nn.Module):
             device = focus_query.device if focus_query is not None else self.no_image_tokens.device
             return self.forward_no_image(B, device, style_latent=style_latent)
 
-        pyramid = self.encode_pyramid(images)
+        pyramid = self.encode_pyramid(
+            images,
+            gradient_checkpointing=gradient_checkpointing,
+            chunk_size=chunk_size,
+        )
         B = pyramid.global_tokens.shape[0]
         if focus_query is None:
             focus_query = torch.zeros(B, self.cfg.d_model, device=images.device, dtype=images.dtype)
@@ -594,8 +779,9 @@ class VisionStem(nn.Module):
 class Projection2D3DAuxHead(nn.Module):
     """Training-only 2D-3D projection & coarse camera pose head (removed at inference/ONNX).
 
-    Predicts (u, v) image coordinates and visibility logit for each 3D local part token
-    in known-pose views, anchoring vision-3D spatial alignment without pixel reconstruction.
+    Supports both single-view `forward(part_tokens) -> ([B, L, 2], [B, L])` and multi-view
+    camera-conditioned `forward_multiview(part_tokens, cam_tokens) -> ([B, V, L, 2], [B, V, L])`
+    so V=4 canonical views receive unambiguous per-view (u, v, visibility) supervision.
     """
 
     def __init__(self, d_model: int = 448, camera_param_dim: int = 16) -> None:
@@ -605,10 +791,24 @@ class Projection2D3DAuxHead(nn.Module):
             nn.SiLU(),
             nn.Linear(256, 3),  # [u, v, vis_logit]
         )
+        self.cam_cond_proj = nn.Linear(d_model, d_model)
         self.coarse_pose_head = nn.Linear(d_model, camera_param_dim)
 
     def forward(self, part_tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         out = self.mlp(part_tokens)
+        uv = torch.tanh(out[..., :2])
+        vis_logit = out[..., 2]
+        return uv, vis_logit
+
+    def forward_multiview(
+        self,
+        part_tokens: torch.Tensor,
+        cam_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict per-view 2D NDC projections `(uv [B, V, L, 2], vis_logit [B, V, L])`."""
+        cam_bias = self.cam_cond_proj(cam_tokens).unsqueeze(2)  # [B, V, 1, d]
+        fused = part_tokens.unsqueeze(1) + cam_bias              # [B, V, L, d]
+        out = self.mlp(fused)
         uv = torch.tanh(out[..., :2])
         vis_logit = out[..., 2]
         return uv, vis_logit

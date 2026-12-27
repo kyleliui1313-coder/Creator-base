@@ -91,6 +91,7 @@ class Creator2Model(nn.Module):
         local_contact_types: torch.Tensor | None = None,
         e_vocab: torch.Tensor | None = None,
         images: torch.Tensor | None = None,
+        current_images: torch.Tensor | None = None,
         cached_pyramid: CachedVisionPyramid | None = None,
         current_render_pyramid: CachedVisionPyramid | None = None,
         camera_params: torch.Tensor | None = None,
@@ -109,6 +110,8 @@ class Creator2Model(nn.Module):
         candidate_cos_sin: torch.Tensor | None = None,
         candidate_delta_mm: torch.Tensor | None = None,
         gradient_checkpointing: bool = False,
+        vision_chunk_size: int | None = None,
+        vision_drop_mask: torch.Tensor | None = None,
     ) -> Creator2StepOutput:
         B = local_e_part.shape[0]
         device = local_e_part.device
@@ -118,7 +121,22 @@ class Creator2Model(nn.Module):
             denom = mask_f.sum(dim=1).clamp_min(1.0)
             focus_query = (local_e_part * mask_f).sum(dim=1) / denom
 
+        # Track view count for training-only multi-view 2D-3D projection alignment
+        num_views_for_proj = 0
+        if cached_pyramid is None and images is not None and current_images is not None:
+            cached_pyramid = self.vision_stem.encode_pyramid(
+                images,
+                gradient_checkpointing=gradient_checkpointing,
+                chunk_size=vision_chunk_size,
+            )
+            current_render_pyramid = self.vision_stem.encode_pyramid(
+                current_images,
+                gradient_checkpointing=gradient_checkpointing,
+                chunk_size=vision_chunk_size,
+            )
+
         if cached_pyramid is not None and current_render_pyramid is not None:
+            num_views_for_proj = int(cached_pyramid.feat_40x40.shape[1])
             vision_tokens = self.vision_stem.forward_dual_stream(
                 target_pyramid=cached_pyramid,
                 current_pyramid=current_render_pyramid,
@@ -129,6 +147,7 @@ class Creator2Model(nn.Module):
                 current_anchor_uv=current_anchor_uv,
             )
         elif cached_pyramid is not None:
+            num_views_for_proj = int(cached_pyramid.feat_40x40.shape[1])
             vision_tokens, _ = self.vision_stem.forward_from_pyramid(
                 cached_pyramid,
                 focus_query=focus_query,
@@ -136,15 +155,26 @@ class Creator2Model(nn.Module):
                 anchor_uv=anchor_uv,
             )
         elif images is not None:
+            num_views_for_proj = 1 if images.ndim == 4 else int(images.shape[1])
             vision_tokens = self.vision_stem(
                 images=images,
                 focus_query=focus_query,
                 camera_params=camera_params,
                 anchor_uv=anchor_uv,
                 style_latent=style_latent,
+                gradient_checkpointing=gradient_checkpointing,
+                chunk_size=vision_chunk_size,
             )
         else:
             vision_tokens = self.vision_stem.forward_no_image(B, device, style_latent=style_latent)
+
+        # Optional per-sample blind-box vision dropout mask ([B] bool: True -> replace with [NO_IMAGE])
+        if vision_drop_mask is not None and bool(vision_drop_mask.any()):
+            no_img_toks = self.vision_stem.forward_no_image(
+                B, device, style_latent=style_latent
+            ).to(dtype=vision_tokens.dtype)
+            drop_b = vision_drop_mask.to(device=device, dtype=torch.bool).view(B, 1, 1)
+            vision_tokens = torch.where(drop_b, no_img_toks, vision_tokens)
 
         bb_out = self.backbone(
             vision_tokens=vision_tokens,
@@ -182,7 +212,19 @@ class Creator2Model(nn.Module):
         proj_uv = None
         proj_vis = None
         if self.proj_2d3d_aux is not None:
-            proj_uv, proj_vis = self.proj_2d3d_aux(bb_out.local_tokens)
+            if num_views_for_proj > 1:
+                cam_toks = self.vision_stem.foveation.encode_camera(
+                    B,
+                    num_views_for_proj,
+                    device,
+                    camera_params,
+                    dtype=bb_out.local_tokens.dtype,
+                )
+                proj_uv, proj_vis = self.proj_2d3d_aux.forward_multiview(
+                    bb_out.local_tokens, cam_toks
+                )
+            else:
+                proj_uv, proj_vis = self.proj_2d3d_aux(bb_out.local_tokens)
 
         return Creator2StepOutput(
             backbone=bb_out,

@@ -618,30 +618,51 @@ def assembly_decision_loss(
         terms["mtp"] = float(mtp_loss.detach().item())
 
     # Stage 2 training-only 2D-3D projection alignment auxiliary loss (strictly masked to valid/visible parts)
+    # Supports both single-view [B, L, 2] and multi-view [B, V, L, 2] projections.
     if (
         proj_uv is not None
         and proj_vis_logit is not None
         and target_proj_uv is not None
         and target_proj_vis is not None
     ):
-        valid_tok = (
-            local_mask.to(dtype=proj_uv.dtype)
-            if local_mask is not None
-            else torch.ones_like(target_proj_vis, dtype=proj_uv.dtype)
-        )
-        vis_tok = (target_proj_vis > 0.5).to(dtype=proj_uv.dtype) * valid_tok
+        p_uv = proj_uv
+        p_vis = proj_vis_logit
+        t_uv = target_proj_uv.to(dtype=p_uv.dtype)
+        t_vis = target_proj_vis.to(dtype=p_uv.dtype)
+        # Align single-view [B, L, 2] vs [B, 1, L, 2] cleanly
+        if p_uv.ndim == 3 and t_uv.ndim == 4 and t_uv.shape[1] == 1:
+            t_uv = t_uv[:, 0]
+            t_vis = t_vis[:, 0]
+        elif p_uv.ndim == 4 and t_uv.ndim == 3:
+            t_uv = t_uv.unsqueeze(1).expand(-1, p_uv.shape[1], -1, -1)
+            t_vis = t_vis.unsqueeze(1).expand(-1, p_vis.shape[1], -1)
 
-        raw_uv = F.smooth_l1_loss(proj_uv, target_proj_uv, reduction="none").mean(dim=-1)
-        uv_err = (raw_uv * vis_tok).sum() / vis_tok.sum().clamp_min(1.0)
+        if local_mask is not None:
+            lm = local_mask.to(dtype=p_uv.dtype)
+            valid_tok = lm.unsqueeze(1).expand_as(t_vis) if t_vis.ndim == 3 else lm
+        else:
+            valid_tok = torch.ones_like(t_vis, dtype=p_uv.dtype)
 
-        raw_vis = F.binary_cross_entropy_with_logits(
-            proj_vis_logit, target_proj_vis.float(), reduction="none"
-        )
-        vis_err = (raw_vis * valid_tok).sum() / valid_tok.sum().clamp_min(1.0)
+        # Allow per-sample/per-view masking via negative target_proj_vis (< -0.5, e.g. dropped images)
+        known_vis = (t_vis >= -0.5).to(dtype=p_uv.dtype)
+        valid_tok = valid_tok * known_vis
+        if bool((valid_tok > 0.5).any()):
+            vis_tok = (t_vis > 0.5).to(dtype=p_uv.dtype) * valid_tok
 
-        loss_proj = uv_err + 0.5 * vis_err
-        total = total + proj_weight * loss_proj
-        terms["proj_2d3d"] = float(loss_proj.detach().item())
+            raw_uv = F.smooth_l1_loss(p_uv, t_uv, reduction="none").mean(dim=-1)
+            if bool((vis_tok > 0.5).any()):
+                uv_err = (raw_uv * vis_tok).sum() / vis_tok.sum().clamp_min(1.0)
+            else:
+                uv_err = p_uv.new_tensor(0.0)
+
+            raw_vis = F.binary_cross_entropy_with_logits(
+                p_vis, t_vis.clamp(0.0, 1.0).float(), reduction="none"
+            )
+            vis_err = (raw_vis * valid_tok).sum() / valid_tok.sum().clamp_min(1.0)
+
+            loss_proj = uv_err + 0.5 * vis_err
+            total = total + proj_weight * loss_proj
+            terms["proj_2d3d"] = float(loss_proj.detach().item())
 
     terms["total"] = float(total.detach().item())
     return LossBreakdown(total=total, terms=terms)

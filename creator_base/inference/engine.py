@@ -695,6 +695,14 @@ class Creator2AssemblyEngine:
         e_vocab = self.vocab.e_vocab.to(self.device)
         adj = self.verifier.build_contact_graph(parts)
 
+        if cached_pyramid is None:
+            step_mode_id = torch.zeros(1, dtype=torch.long, device=self.device)
+        else:
+            n_ref_views = int(cached_pyramid.feat_40x40.shape[1])
+            step_mode_id = torch.full(
+                (1,), 2 if n_ref_views > 1 else 1, dtype=torch.long, device=self.device
+            )
+
         # Model-driven seed placement when scene is empty (respects reference image / mode / style)
         if len(parts) == 0:
             empty_ctx = build_multiscale_context(
@@ -720,6 +728,7 @@ class Creator2AssemblyEngine:
                 current_render_pyramid=current_render_pyramid,
                 camera_params=camera_params,
                 current_camera_params=current_camera_params,
+                mode_id=step_mode_id,
                 num_loops=num_loops,
             )
             seed_vidx = int(torch.argmax(seed_out.actions.vocab_logits[0]).item())
@@ -785,6 +794,7 @@ class Creator2AssemblyEngine:
             current_render_pyramid=current_render_pyramid,
             camera_params=camera_params,
             current_camera_params=current_camera_params,
+            mode_id=step_mode_id,
             num_loops=num_loops,
         )
 
@@ -823,6 +833,7 @@ class Creator2AssemblyEngine:
                     current_render_pyramid=current_render_pyramid,
                     camera_params=camera_params,
                     current_camera_params=current_camera_params,
+                    mode_id=step_mode_id,
                     num_loops=num_loops,
                 )
 
@@ -1531,6 +1542,9 @@ class Creator2AssemblyEngine:
         reference_image: torch.Tensor | None = None,
         system2_critic_threshold: float = 0.65,
         *,
+        camera_params: torch.Tensor | None = None,
+        current_camera_params: torch.Tensor | None = None,
+        current_render_fn: Any | None = None,
         top_f_focus: int = 3,
         top_k_candidates: int = 4,
         top_p_pairs: int = 4,
@@ -1550,13 +1564,19 @@ class Creator2AssemblyEngine:
         """Run System 1 fast assembly -> System 2 slow refinement (R=3..4) closed loop.
 
         Synchronizes explicit occupied-port tracking, failed-action memory, compatibility
-        pre-scoring, strict compatible mechanical contact gating, and tiered pure-model
-        adaptive search with `evaluate_stage1_rollout`.
+        pre-scoring, strict compatible mechanical contact gating, tiered pure-model
+        adaptive search, and multi-view / dual-stream vision conditioning.
         """
         cached_pyramid = (
             self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
             if reference_image is not None
             else None
+        )
+        cam_dev = camera_params.to(self.device) if camera_params is not None else None
+        cur_cam_dev = (
+            current_camera_params.to(self.device)
+            if current_camera_params is not None
+            else cam_dev
         )
         parts: list[AssemblyPartState] = []
         actions: list[AssemblyActionIR] = []
@@ -1568,10 +1588,28 @@ class Creator2AssemblyEngine:
             # Adaptive recurrence depth R=1..2 for System 1, R=3..4 when Critic flags low score
             needs_slow_think = min(last_critic) < system2_critic_threshold and step > 2
             loops = 3 if needs_slow_think else 1
+            current_pyramid = None
+            step_cur_cam = cur_cam_dev
+            if cached_pyramid is not None and current_render_fn is not None and len(parts) > 0:
+                rendered = current_render_fn(parts)
+                if isinstance(rendered, tuple) and len(rendered) == 2:
+                    cur_img, dyn_cam = rendered
+                    if dyn_cam is not None:
+                        step_cur_cam = dyn_cam.to(self.device)
+                else:
+                    cur_img = rendered
+                if cur_img is not None:
+                    current_pyramid = self.model.vision_stem.encode_pyramid(cur_img.to(self.device))
+                    if step_cur_cam is not None and step_cur_cam.ndim == 3:
+                        if int(step_cur_cam.shape[1]) != int(current_pyramid.feat_40x40.shape[1]):
+                            step_cur_cam = None
             ir, last_critic = self.step_build(
                 parts=parts,
                 step_id=step,
                 cached_pyramid=cached_pyramid,
+                current_render_pyramid=current_pyramid,
+                camera_params=cam_dev,
+                current_camera_params=step_cur_cam if current_pyramid is not None else None,
                 num_loops=loops,
                 top_k_candidates=top_k_candidates,
                 top_f_focus=top_f_focus,

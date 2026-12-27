@@ -68,6 +68,9 @@ class _VisionFoveationWrapper(nn.Module):
     ):
         f40_v = feat_40x40.unsqueeze(1)  # [B, 1, d, 40, 40]
         cam_v = camera_params.unsqueeze(1)  # [B, 1, 16]
+        global_cam = self.vision.inject_camera_into_global(
+            global_tokens, num_views=1, camera_params=cam_v
+        )
         fovea_tokens, uv = self.vision.foveation(
             f40_v,
             focus_query=focus_query,
@@ -75,7 +78,7 @@ class _VisionFoveationWrapper(nn.Module):
             anchor_uv=anchor_uv,
             num_tokens=self.vision.cfg.num_fovea_tokens,
         )
-        vis_tokens = self.vision.out_norm(torch.cat([global_tokens, fovea_tokens], dim=1))
+        vis_tokens = self.vision.out_norm(torch.cat([global_cam, fovea_tokens], dim=1))
         return vis_tokens, uv
 
 
@@ -114,6 +117,8 @@ class _AssemblyPreludeWrapper(nn.Module):
             local_e_part=local_e_part,
             local_meta=local_meta,
             local_mask=local_mask,
+            local_pos_mm=local_pos_mm,
+            local_quat_xyzw=local_quat_xyzw,
             mode_id=mode_id,
         )
         pw_feat = compute_pairwise_3d_features(
