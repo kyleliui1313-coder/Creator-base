@@ -419,6 +419,96 @@ class Creator2AssemblyEngine:
                         return True
         return False
 
+    def is_seed_part_buildable(
+        self,
+        entry: VocabPartEntry,
+        pos_mm: np.ndarray,
+        quat_xyzw: np.ndarray,
+        *,
+        min_port_y_mm: float = 0.5,
+        min_horizontal_axis_y_mm: float = 3.5,
+    ) -> tuple[bool, int, str]:
+        """Audit whether a grounded seed part on `y=0` exposes any physically reachable port.
+
+        Pure geometry (zero part-ID hardcoding):
+          - Flat studless smooth tiles (e.g. 3069b/3070b/2431) only expose downward bottom
+            anti-studs pointing into the `y=0` ground plane -> 0 reachable ports.
+          - Thin horizontal axial pins resting flat on `y=0` (e.g. 2780, center y ~ 2.4 mm)
+            have horizontal pin axes too close to the floor for standard Technic beams
+            (half-height ~ 4.0 mm) to attach without `below_ground_plane`.
+        """
+        a_pos, a_nrm, _, _ = entry.active_anchors()
+        if int(a_pos.shape[0]) == 0:
+            return False, 0, "no_ports"
+        a_pos_np = a_pos.detach().cpu().numpy().astype(np.float32)
+        a_nrm_np = a_nrm.detach().cpu().numpy().astype(np.float32)
+        rot = quat_to_rotmat_np(quat_xyzw)
+        world_pos = (rot @ a_pos_np.T).T + np.asarray(pos_mm, dtype=np.float32)[None, :]
+        world_nrm = (rot @ a_nrm_np.T).T
+        norms = np.linalg.norm(world_nrm, axis=-1, keepdims=True)
+        world_nrm = world_nrm / np.maximum(norms, 1e-6)
+
+        exposed_non_ground = 0
+        clearance_ok = 0
+        for i in range(world_pos.shape[0]):
+            py = float(world_pos[i, 1])
+            ny = float(world_nrm[i, 1])
+            # Downward-facing port sitting on or near the y=0 ground plane is blocked by the floor
+            if ny < -0.85 and py <= 2.5:
+                continue
+            if py < float(min_port_y_mm) and ny <= 0.1:
+                continue
+            exposed_non_ground += 1
+            # Horizontal ports (|ny| < 0.3) very close to the floor cannot clear mated beam thickness
+            if abs(ny) < 0.3 and py < float(min_horizontal_axis_y_mm):
+                continue
+            clearance_ok += 1
+
+        if exposed_non_ground == 0:
+            return False, 0, "no_exposed_non_ground_ports"
+        if clearance_ok == 0:
+            return False, 0, "low_horizontal_axis_ground_clearance"
+        return True, clearance_ok, "buildable"
+
+    @staticmethod
+    def _select_vocab_candidates(
+        vocab_logits: torch.Tensor,
+        k: int,
+        parts: Sequence[AssemblyPartState],
+        *,
+        repeat_penalty: float = 0.0,
+        repeat_window: int = 8,
+        temperature: float = 0.0,
+        rng: torch.Generator | None = None,
+    ) -> list[int]:
+        """Rank Top-K vocabulary candidates with optional recency repeat penalty & Gumbel-Top-K sampling."""
+        n_v = int(vocab_logits.shape[-1])
+        k_eff = max(1, min(int(k), n_v))
+        adj = vocab_logits.float().clone()
+        if repeat_penalty > 0.0 and len(parts) > 0 and repeat_window > 0:
+            window_parts = parts[-int(repeat_window) :]
+            counts: dict[int, int] = {}
+            for p in window_parts:
+                v_i = int(p.vocab_index)
+                if 0 <= v_i < n_v:
+                    counts[v_i] = counts.get(v_i, 0) + 1
+            for v_i, cnt in counts.items():
+                adj[v_i] = adj[v_i] - float(repeat_penalty) * float(cnt)
+
+        if temperature > 0.0:
+            t = max(float(temperature), 1e-4)
+            u = torch.rand(
+                adj.shape,
+                generator=rng,
+                device=adj.device if rng is None else rng.device,
+                dtype=torch.float32,
+            ).to(device=adj.device)
+            u = u.clamp(1e-6, 1.0 - 1e-6)
+            gumbel = -torch.log(-torch.log(u))
+            adj = (adj / t) + gumbel
+
+        return torch.topk(adj, k=k_eff).indices.cpu().tolist()
+
     def _predict_contact_poses_topk_detailed(
         self,
         summary_token: torch.Tensor,
@@ -428,6 +518,7 @@ class Creator2AssemblyEngine:
         child_anchors: dict[str, torch.Tensor],
         top_p_pairs: int = 4,
         pair_bias: torch.Tensor | None = None,
+        top_a_angles: int = 1,
     ) -> list[
         tuple[
             np.ndarray,
@@ -441,25 +532,52 @@ class Creator2AssemblyEngine:
             float,
             float,
             np.ndarray,
+            int,
+            int,
         ]
     ]:
-        """Decode Top-P pure-model contact poses + raw `(cos_t, sin_t, delta_i)` for bounded settling."""
-        p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid = (
-            self.model.heads.contact_manifold.decode_topk_pairs(
-                summary_token=summary_token,
-                focus_feat=focus_feat,
-                parent_anchor_pos_mm=parent_anchors["pos_mm"],
-                parent_anchor_normal=parent_anchors["normal"],
-                parent_anchor_type_logits=parent_anchors["type_logits"],
-                parent_anchor_feat=parent_anchors["feat"],
-                child_anchor_pos_mm=child_anchors["pos_mm"],
-                child_anchor_normal=child_anchors["normal"],
-                child_anchor_type_logits=child_anchors["type_logits"],
-                child_anchor_feat=child_anchors["feat"],
-                top_p=max(1, int(top_p_pairs)),
-                pair_bias=pair_bias,
+        """Decode Top-P port pairs x Top-A pure-model angle modes + raw `(cos_t, sin_t, delta_i, angle_rank, pair_rank)`."""
+        a_k = max(1, int(top_a_angles))
+        if a_k == 1:
+            p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid = (
+                self.model.heads.contact_manifold.decode_topk_pairs(
+                    summary_token=summary_token,
+                    focus_feat=focus_feat,
+                    parent_anchor_pos_mm=parent_anchors["pos_mm"],
+                    parent_anchor_normal=parent_anchors["normal"],
+                    parent_anchor_type_logits=parent_anchors["type_logits"],
+                    parent_anchor_feat=parent_anchors["feat"],
+                    child_anchor_pos_mm=child_anchors["pos_mm"],
+                    child_anchor_normal=child_anchors["normal"],
+                    child_anchor_type_logits=child_anchors["type_logits"],
+                    child_anchor_feat=child_anchors["feat"],
+                    top_p=max(1, int(top_p_pairs)),
+                    pair_bias=pair_bias,
+                )
             )
-        )
+            angle_ranks_list = [0] * int(p_idx.shape[0])
+            angle_lp_np = np.zeros(int(p_idx.shape[0]), dtype=np.float32)
+        else:
+            p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid, angle_ranks, angle_lp = (
+                self.model.heads.contact_manifold.decode_topk_pairs_multi_angle(
+                    summary_token=summary_token,
+                    focus_feat=focus_feat,
+                    parent_anchor_pos_mm=parent_anchors["pos_mm"],
+                    parent_anchor_normal=parent_anchors["normal"],
+                    parent_anchor_type_logits=parent_anchors["type_logits"],
+                    parent_anchor_feat=parent_anchors["feat"],
+                    child_anchor_pos_mm=child_anchors["pos_mm"],
+                    child_anchor_normal=child_anchors["normal"],
+                    child_anchor_type_logits=child_anchors["type_logits"],
+                    child_anchor_feat=child_anchors["feat"],
+                    top_p=max(1, int(top_p_pairs)),
+                    top_a=a_k,
+                    pair_bias=pair_bias,
+                )
+            )
+            angle_ranks_list = angle_ranks.cpu().tolist()
+            angle_lp_np = angle_lp.cpu().numpy()
+
         scores_np = _scores.cpu().numpy()
         p_pos_all = parent_anchors["pos_mm"][0].cpu().numpy()
         p_nrm_all = parent_anchors["normal"][0].cpu().numpy()
@@ -471,10 +589,24 @@ class Creator2AssemblyEngine:
         p_idx_list = p_idx.cpu().tolist()
         c_idx_list = c_idx.cpu().tolist()
 
-        # Rank Top-P pairs by joint log-score: pair_logit (+ soft bias) + log(p_valid)
+        # Preserve the single-angle ordering for comparable pair ranks.
+        # Each pair contributes exactly one rank-zero angle before expansion.
+        baseline = sorted(
+            (i for i, rank in enumerate(angle_ranks_list) if rank == 0),
+            key=lambda i: float(scores_np[i]) + float(np.log(max(float(pv_np[i]), 1e-4))),
+            reverse=True,
+        )
+        pair_ranks = {
+            (p_idx_list[i], c_idx_list[i]): rank for rank, i in enumerate(baseline)
+        }
+        # Rank Top-(P x A) candidates by joint log-score: pair_logit (+ bias) + angle_log_prob + log(p_valid)
         order = sorted(
             range(len(p_idx_list)),
-            key=lambda i: float(scores_np[i]) + float(np.log(max(float(pv_np[i]), 1e-4))),
+            key=lambda i: (
+                float(scores_np[i])
+                + float(angle_lp_np[i])
+                + float(np.log(max(float(pv_np[i]), 1e-4)))
+            ),
             reverse=True,
         )
 
@@ -516,6 +648,8 @@ class Creator2AssemblyEngine:
                     cos_t,
                     sin_t,
                     delta_i,
+                    int(angle_ranks_list[i]),
+                    pair_ranks[p_a, c_a],
                 )
             )
         return results
@@ -528,6 +662,7 @@ class Creator2AssemblyEngine:
         parent_anchors: dict[str, torch.Tensor],
         child_anchors: dict[str, torch.Tensor],
         top_p_pairs: int = 4,
+        top_a_angles: int = 1,
     ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int, int, tuple[int, int, int, int]]]:
         """Decode Top-P pure-model contact poses in a single vectorized pass over `pair_logits`."""
         return [
@@ -539,6 +674,7 @@ class Creator2AssemblyEngine:
                 parent_anchors=parent_anchors,
                 child_anchors=child_anchors,
                 top_p_pairs=top_p_pairs,
+                top_a_angles=top_a_angles,
             )
         ]
 
@@ -651,6 +787,7 @@ class Creator2AssemblyEngine:
         prefer_model_pose: bool = False,
         top_f_focus: int = 2,
         top_p_pairs: int = 4,
+        top_a_angles: int = 1,
         failed_actions: set[tuple] | None = None,
         occupied_ports: set[tuple[int, int]] | None = None,
         occupied_port_penalty: float = 8.0,
@@ -659,9 +796,14 @@ class Creator2AssemblyEngine:
         adaptive_max_focus: int = 6,
         adaptive_max_vocab: int = 8,
         adaptive_max_pairs: int = 16,
+        adaptive_max_angles: int = 4,
         require_compatible_contact: bool = False,
         enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
+        vocab_repeat_penalty: float = 0.0,
+        vocab_repeat_window: int = 8,
+        vocab_temperature: float = 0.0,
+        rng: torch.Generator | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
         self.last_placement_source = None
@@ -683,6 +825,8 @@ class Creator2AssemblyEngine:
             "accepted_focus_rank": None,
             "accepted_vocab_rank": None,
             "accepted_pair_rank": None,
+            "accepted_joint_rank": None,
+            "accepted_angle_rank": None,
             "accepted_parent_port_idx": None,
             "accepted_child_port_idx": None,
             "accepted_parent_is_support": None,
@@ -997,29 +1141,44 @@ class Creator2AssemblyEngine:
                             self.action_queue.push(ir)
                             return ir, critic
 
-        # 5. ADD (default or fallback): pure-model tiered Top-F focus x Top-K vocab x Top-P port-pair search
+        # 5. ADD (default or fallback): pure-model tiered Top-F focus x Top-K vocab x Top-P pairs x Top-A angles
         diag = self.last_step_diagnostics
         n_local_avail = len(ctx.local_indices)
         n_vocab_avail = len(self.vocab)
         f_base = max(1, min(int(top_f_focus), n_local_avail))
         k_base = max(1, min(int(top_k_candidates), n_vocab_avail))
         p_base = max(1, int(top_p_pairs))
+        a_base = max(1, min(int(top_a_angles), 5))
 
         if adaptive_search:
             f_max = max(f_base, min(int(adaptive_max_focus), n_local_avail))
             k_max = max(k_base, min(int(adaptive_max_vocab), n_vocab_avail))
             p_max = max(p_base, int(adaptive_max_pairs))
-            search_tiers: list[tuple[int, int, int, int]] = [(0, f_base, k_base, p_base)]
+            a_max = max(a_base, min(int(adaptive_max_angles), 5))
+            search_tiers: list[tuple[int, int, int, int, int]] = [(0, f_base, k_base, p_base, a_base)]
+            # Tier 1a: cheap angle-mode expansion on base pairs before expanding pair count
+            if a_max > a_base:
+                search_tiers.append((1, f_base, k_base, p_base, a_max))
+            # Tier 1b: expand port pairs with full adaptive angle modes
             if p_max > p_base:
-                search_tiers.append((1, f_base, k_base, p_max))
+                search_tiers.append((1, f_base, k_base, p_max, a_max))
+            # Tier 2: expand focus & vocab candidates
             if f_max > f_base or k_max > k_base:
-                search_tiers.append((2, f_max, k_max, p_max))
+                search_tiers.append((2, f_max, k_max, p_max, a_max))
         else:
-            f_max, k_max, p_max = f_base, k_base, p_base
-            search_tiers = [(0, f_base, k_base, p_base)]
+            f_max, k_max, p_max, a_max = f_base, k_base, p_base, a_base
+            search_tiers = [(0, f_base, k_base, p_base, a_base)]
 
         top_focus_slots = torch.topk(local_focus_logits, k=f_max).indices.cpu().tolist()
-        top_vocab_0_full = torch.topk(vocab_logits, k=k_max).indices.cpu().tolist()
+        top_vocab_0_full = self._select_vocab_candidates(
+            vocab_logits,
+            k=k_max,
+            parts=parts,
+            repeat_penalty=vocab_repeat_penalty,
+            repeat_window=vocab_repeat_window,
+            temperature=vocab_temperature,
+            rng=rng,
+        )
 
         def _commit_valid(
             child_entry: VocabPartEntry,
@@ -1033,6 +1192,8 @@ class Creator2AssemblyEngine:
             f_rank: int | None = None,
             v_rank: int | None = None,
             p_rank: int | None = None,
+            a_rank: int | None = None,
+            joint_rank: int | None = None,
             search_tier: int | None = None,
             parent_part_ref: AssemblyPartState | None = None,
             parent_port_idx: int | None = None,
@@ -1103,6 +1264,8 @@ class Creator2AssemblyEngine:
             diag["accepted_focus_rank"] = f_rank
             diag["accepted_vocab_rank"] = v_rank
             diag["accepted_pair_rank"] = p_rank
+            diag["accepted_joint_rank"] = joint_rank
+            diag["accepted_angle_rank"] = a_rank
             diag["accepted_parent_port_idx"] = parent_port_idx
             diag["accepted_child_port_idx"] = child_port_idx
             diag["accepted_parent_is_support"] = bool(parent_is_support)
@@ -1145,7 +1308,15 @@ class Creator2AssemblyEngine:
                 _, v_lg_f, c_lg_f = self.model.heads.vocab_color(
                     out.backbone.summary_token, f_feat_f, e_vocab=e_vocab
                 )
-                v_indices_f = torch.topk(v_lg_f[0], k=k_max).indices.cpu().tolist()
+                v_indices_f = self._select_vocab_candidates(
+                    v_lg_f[0],
+                    k=k_max,
+                    parts=parts,
+                    repeat_penalty=vocab_repeat_penalty,
+                    repeat_window=vocab_repeat_window,
+                    temperature=vocab_temperature,
+                    rng=rng,
+                )
                 c_idx_f = int(torch.argmax(c_lg_f[0]).item())
                 c_hex_f = SEMANTIC_ROLE_COLORS[SEMANTIC_COLOR_ROLES[c_idx_f]]
             bundle = (p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f)
@@ -1185,7 +1356,7 @@ class Creator2AssemblyEngine:
                         int(diag["reject_incompatible_contact"]) + 1
                     )
 
-        # Pass 1: 100% pure-model tiered decoding (Tier 0 base -> Tier 1 Pair expand -> Tier 2 Focus/Vocab expand)
+        # Pass 1: 100% pure-model tiered decoding (Tier 0 -> Tier 1 Angle/Pair -> Tier 2 Focus/Vocab)
         anchors_cache: dict[int, dict[str, torch.Tensor]] = {}
         bias_cache: dict[
             tuple[int, int], tuple[torch.Tensor | None, np.ndarray | None, np.ndarray | None]
@@ -1199,7 +1370,7 @@ class Creator2AssemblyEngine:
                 anchors_cache[v_idx] = anc
             return anc
 
-        for tier_id, tier_f, tier_k, tier_p in search_tiers:
+        for tier_id, tier_f, tier_k, tier_p, tier_a in search_tiers:
             for f_rank in range(tier_f):
                 p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f = _get_focus_bundle(f_rank)
                 parent_entry_f = self.vocab.get_by_index(p_part_f.vocab_index)
@@ -1227,8 +1398,9 @@ class Creator2AssemblyEngine:
                         child_anchors=child_anchors,
                         top_p_pairs=tier_p,
                         pair_bias=pair_bias,
+                        top_a_angles=tier_a,
                     )
-                    for p_rank, (
+                    for joint_rank, (
                         pos_try,
                         quat_try,
                         app_try,
@@ -1240,6 +1412,8 @@ class Creator2AssemblyEngine:
                         cos_t,
                         sin_t,
                         delta_i,
+                        a_rank,
+                        p_rank,
                     ) in enumerate(proposals):
                         action_key = (
                             int(p_part_f.instance_id),
@@ -1294,7 +1468,7 @@ class Creator2AssemblyEngine:
                                 return _commit_valid(
                                     child_entry, c_idx_f, c_hex_f, "model_contact",
                                     pos_try, quat_try, app_try, check,
-                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank, joint_rank=joint_rank,
                                     search_tier=tier_id,
                                     parent_part_ref=p_part_f,
                                     parent_port_idx=pa_i,
@@ -1351,7 +1525,7 @@ class Creator2AssemblyEngine:
                                     return _commit_valid(
                                         child_entry, c_idx_f, c_hex_f, "model_contact_settled",
                                         pos_s, quat_s, app_s, chk_s,
-                                        f_rank=f_rank, v_rank=v_rank, p_rank=p_rank,
+                                        f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank, joint_rank=joint_rank,
                                         search_tier=tier_id,
                                         parent_part_ref=p_part_f,
                                         parent_port_idx=pa_i,
@@ -1548,6 +1722,7 @@ class Creator2AssemblyEngine:
         top_f_focus: int = 3,
         top_k_candidates: int = 4,
         top_p_pairs: int = 4,
+        top_a_angles: int = 1,
         force_op: str | None = None,
         allow_fallback: bool = True,
         prefer_model_pose: bool = True,
@@ -1557,15 +1732,21 @@ class Creator2AssemblyEngine:
         adaptive_max_focus: int = 6,
         adaptive_max_vocab: int = 8,
         adaptive_max_pairs: int = 16,
+        adaptive_max_angles: int = 4,
         require_compatible_contact: bool = True,
         enable_compliance_settling: bool = False,
         settling_max_angle_deg: float = 5.0,
+        vocab_repeat_penalty: float = 0.0,
+        vocab_repeat_window: int = 8,
+        vocab_temperature: float = 0.0,
+        seed: int = 42,
     ) -> AssemblySessionResult:
         """Run System 1 fast assembly -> System 2 slow refinement (R=3..4) closed loop.
 
         Synchronizes explicit occupied-port tracking, failed-action memory, compatibility
         pre-scoring, strict compatible mechanical contact gating, tiered pure-model
-        adaptive search, and multi-view / dual-stream vision conditioning.
+        adaptive search (including Top-A angle modes), optional diversity decoding, and
+        multi-view / dual-stream vision conditioning.
         """
         cached_pyramid = (
             self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
@@ -1583,6 +1764,7 @@ class Creator2AssemblyEngine:
         last_critic = (0.5, 0.5, 0.5)
         session_occupied_ports: set[tuple[int, int]] = set()
         session_failed: set[tuple] = set()
+        rng = torch.Generator(device="cpu").manual_seed(int(seed)) if vocab_temperature > 0.0 else None
 
         for step in range(1, num_steps + 1):
             # Adaptive recurrence depth R=1..2 for System 1, R=3..4 when Critic flags low score
@@ -1614,6 +1796,7 @@ class Creator2AssemblyEngine:
                 top_k_candidates=top_k_candidates,
                 top_f_focus=top_f_focus,
                 top_p_pairs=top_p_pairs,
+                top_a_angles=top_a_angles,
                 force_op=force_op,
                 allow_fallback=allow_fallback,
                 prefer_model_pose=prefer_model_pose,
@@ -1625,9 +1808,14 @@ class Creator2AssemblyEngine:
                 adaptive_max_focus=adaptive_max_focus,
                 adaptive_max_vocab=adaptive_max_vocab,
                 adaptive_max_pairs=adaptive_max_pairs,
+                adaptive_max_angles=adaptive_max_angles,
                 require_compatible_contact=require_compatible_contact,
                 enable_compliance_settling=enable_compliance_settling,
                 settling_max_angle_deg=settling_max_angle_deg,
+                vocab_repeat_penalty=vocab_repeat_penalty,
+                vocab_repeat_window=vocab_repeat_window,
+                vocab_temperature=vocab_temperature,
+                rng=rng,
             )
             if ir is not None:
                 actions.append(ir)

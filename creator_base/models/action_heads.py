@@ -395,6 +395,110 @@ class ContactManifoldHead(nn.Module):
         p_valid = torch.sigmoid(self.valid_head(valid_in).squeeze(-1))
         return p_idx, c_idx, scores, cos_sin, delta_mm, p_valid
 
+    @torch.no_grad()
+    def decode_topk_pairs_multi_angle(
+        self,
+        summary_token: torch.Tensor,
+        focus_feat: torch.Tensor,
+        parent_anchor_pos_mm: torch.Tensor,
+        parent_anchor_normal: torch.Tensor,
+        parent_anchor_type_logits: torch.Tensor,
+        parent_anchor_feat: torch.Tensor,
+        child_anchor_pos_mm: torch.Tensor,
+        child_anchor_normal: torch.Tensor,
+        child_anchor_type_logits: torch.Tensor,
+        child_anchor_feat: torch.Tensor,
+        top_p: int = 4,
+        top_a: int = 2,
+        pair_bias: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Decode Top-P port pairs x Top-A `angle_mode_logits` candidates in one vectorized pass.
+
+        Each candidate's `(cos_sin, delta_mm)` is scored by `valid_head`, returning tensors of
+        leading dim `P * A`:
+            `(p_idx, c_idx, pair_scores, cos_sin, delta_mm, p_valid, angle_ranks, angle_log_probs)`
+        Strictly pure-model (uses only `angle_mode_logits`, `angle_head`, `delta_head`, `valid_head`).
+        """
+        p_raw = self._pack_anchor(
+            parent_anchor_pos_mm, parent_anchor_normal, parent_anchor_type_logits, parent_anchor_feat
+        )
+        c_raw = self._pack_anchor(
+            child_anchor_pos_mm, child_anchor_normal, child_anchor_type_logits, child_anchor_feat
+        )
+        ctx_scale, ctx_shift = self.ctx_to_pair(
+            torch.cat([summary_token, focus_feat], dim=-1)
+        ).chunk(2, dim=-1)
+        p_emb = (
+            self.parent_anchor_proj(p_raw) * (1.0 + torch.tanh(ctx_scale).unsqueeze(1))
+            + ctx_shift.unsqueeze(1)
+        )
+        c_emb = self.child_anchor_proj(c_raw)
+
+        pair_logits = torch.matmul(p_emb, c_emb.transpose(-2, -1)) / math.sqrt(
+            self.cfg.contact_hidden_dim
+        )
+        rank_logits = pair_logits[0]
+        if pair_bias is not None:
+            rank_logits = rank_logits + pair_bias.to(
+                device=rank_logits.device, dtype=rank_logits.dtype
+            )
+        n_c = int(rank_logits.shape[1])
+        flat = rank_logits.flatten()
+        k = max(1, min(int(top_p), int(flat.numel())))
+        scores, flat_idx = torch.topk(flat, k=k)
+        p_idx = torch.div(flat_idx, n_c, rounding_mode="floor")
+        c_idx = flat_idx % n_c
+
+        p_sel = p_emb[0, p_idx]
+        c_sel = c_emb[0, c_idx]
+        focus_rep = focus_feat[0:1].expand(k, -1)
+        m_h = self.manifold_mlp(torch.cat([p_sel, c_sel, focus_rep], dim=-1))
+        raw_cos_sin = F.normalize(self.angle_head(m_h), p=2, dim=-1, eps=1e-6)
+        raw_delta_mm = torch.tanh(self.delta_head(m_h)) * self.cfg.max_delta_mm
+        angle_mode_logits = self.angle_mode_head(m_h)  # [k, 5]
+        zero_delta_logit = self.zero_delta_head(m_h).squeeze(-1)  # [k]
+
+        is_zero_delta = (zero_delta_logit > 0.0).unsqueeze(-1)
+        eff_delta = torch.where(is_zero_delta, torch.zeros_like(raw_delta_mm), raw_delta_mm)  # [k, 3]
+
+        a_k = max(1, min(int(top_a), int(angle_mode_logits.shape[-1])))
+        log_probs = F.log_softmax(angle_mode_logits, dim=-1)
+        top_lp, top_modes = torch.topk(log_probs, k=a_k, dim=-1)  # [k, a_k]
+
+        card_cs = self.cardinal_cos_sin.to(device=raw_cos_sin.device, dtype=raw_cos_sin.dtype)
+        cand_card = card_cs[top_modes.clamp(0, 3)]  # [k, a_k, 2]
+        cand_free = raw_cos_sin.unsqueeze(1).expand(-1, a_k, -1)  # [k, a_k, 2]
+        cand_cs = torch.where((top_modes < 4).unsqueeze(-1), cand_card, cand_free)  # [k, a_k, 2]
+
+        # Expand [k, a_k, ...] -> [k * a_k, ...] and score each candidate angle with valid_head
+        m_h_exp = m_h.unsqueeze(1).expand(-1, a_k, -1).reshape(k * a_k, -1)
+        cs_exp = cand_cs.reshape(k * a_k, 2)
+        delta_exp = eff_delta.unsqueeze(1).expand(-1, a_k, -1).reshape(k * a_k, 3)
+        scale_delta = max(float(self.cfg.max_delta_mm), 1e-4)
+        valid_in = torch.cat([m_h_exp, cs_exp, delta_exp / scale_delta], dim=-1)
+        p_valid = torch.sigmoid(self.valid_head(valid_in).squeeze(-1))
+
+        p_idx_exp = p_idx.unsqueeze(1).expand(-1, a_k).reshape(k * a_k)
+        c_idx_exp = c_idx.unsqueeze(1).expand(-1, a_k).reshape(k * a_k)
+        scores_exp = scores.unsqueeze(1).expand(-1, a_k).reshape(k * a_k)
+        angle_ranks = (
+            torch.arange(a_k, device=raw_cos_sin.device, dtype=torch.long)
+            .unsqueeze(0)
+            .expand(k, -1)
+            .reshape(k * a_k)
+        )
+        angle_lp_exp = top_lp.reshape(k * a_k)
+        return p_idx_exp, c_idx_exp, scores_exp, cs_exp, delta_exp, p_valid, angle_ranks, angle_lp_exp
+
 
 class MTPHead(nn.Module):
     """Lightweight k=2 Multi-Token Prediction lookahead head (<0.8M).
