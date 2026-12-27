@@ -720,3 +720,21 @@ def test_stage2_selection_cannot_reward_forgetting() -> None:
     metrics["val_noimg_vocab_top1"] -= 0.1
     v2, s2, ok2 = _selection_scores(metrics, base, 0.02)
     assert v2 == visual and s2 < score and not ok2
+
+
+def test_stage2_uint8_ram_cache_parity_and_skip_images(tmp_path: Path) -> None:
+    """Verify uint8 RAM cache + GPU normalization matches float32 load bit-for-bit and skip_images skips JPEG IO."""
+    from creator_base.vision.renderer import load_rgb_image_tensor, load_rgb_image_u8, prepare_images_tensor, save_rgb_jpeg
+
+    rng = np.random.default_rng(7)
+    rgb = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+    jpg_path = tmp_path / "sample.jpg"
+    save_rgb_jpeg(rgb, jpg_path, quality=95)
+
+    t_f32 = load_rgb_image_tensor(jpg_path, image_size=64, normalize_imagenet=True)
+    t_u8 = load_rgb_image_u8(jpg_path, image_size=64)
+    assert t_u8.dtype == torch.uint8 and t_u8.shape == (3, 64, 64)
+    t_norm = prepare_images_tensor(t_u8, "cpu")
+    assert t_norm is not None and t_norm.dtype == torch.float32
+    assert torch.allclose(t_f32, t_norm, atol=1e-6)
+

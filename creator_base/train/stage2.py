@@ -16,6 +16,7 @@ import json
 import math
 import queue
 import threading
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -53,6 +54,8 @@ from creator_base.vision.renderer import (
     DomainRandomizationConfig,
     ldraw_color_to_rgb,
     load_rgb_image_tensor,
+    load_rgb_image_u8,
+    prepare_images_tensor,
     render_assembly_multiview,
     save_rgb_jpeg,
     transform_camera_params_se3,
@@ -447,6 +450,9 @@ class Stage2VisionDataset(Dataset):
         wild_camera_drop_prob: float = 0.0,
         seed: int = 42,
         target_override_mode: str = "true",
+        cache_images_ram: bool = False,
+        image_ram_cache: dict[str, torch.Tensor] | None = None,
+        skip_images: bool = False,
     ) -> None:
         self.base = (
             base_dataset
@@ -475,6 +481,9 @@ class Stage2VisionDataset(Dataset):
         self.wild_camera_drop_prob = float(wild_camera_drop_prob if split == "train" else 0.0)
         self.seed = int(seed)
         self.target_override_mode = str(target_override_mode)
+        self.cache_images_ram = bool(cache_images_ram or image_ram_cache is not None)
+        self._image_cache: dict[str, torch.Tensor] = image_ram_cache if image_ram_cache is not None else {}
+        self.skip_images = bool(skip_images)
 
         # Keep only steps whose set_id exists in views_meta
         self.valid_indices: list[int] = [
@@ -538,21 +547,49 @@ class Stage2VisionDataset(Dataset):
             while len(chosen_v) < self.num_views:
                 chosen_v.append(chosen_v[-1])
 
+        if self.skip_images:
+            cam_np = np.asarray(
+                true_vm["camera_params"][chosen_v[0]]
+                if self.num_views == 1
+                else true_vm["camera_params"][chosen_v],
+                dtype=np.float32,
+            )
+            item["camera_params"] = torch.from_numpy(cam_np)
+            item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
+            item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
+            return item
+
         # For `geom_broken`, reverse image view order WITHOUT reversing camera_params AND mirror horizontally:
         # this preserves exact color palette & bag-of-parts while destroying 3D camera-to-image geometry!
         img_views = list(reversed(chosen_v)) if (mode == "geom_broken" and len(chosen_v) > 1) else chosen_v
 
         imgs: list[torch.Tensor] = []
-        for v in img_views:
-            t = load_rgb_image_tensor(
-                self.vision_root / relpaths[v],
-                image_size=self.image_size,
-                normalize_imagenet=True,
-            )
-            if mode == "geom_broken":
-                t = torch.flip(t, dims=[-1])
-            # Zero after ImageNet normalization gives a constant mean-color frame.
-            imgs.append(torch.zeros_like(t) if mode == "camera_only" else t)
+        if mode == "camera_only":
+            # Zero after ImageNet normalization gives a constant mean-color frame (no disk IO needed).
+            imgs = [
+                torch.zeros((3, self.image_size, self.image_size), dtype=torch.float32)
+                for _ in img_views
+            ]
+        elif self.cache_images_ram:
+            for v in img_views:
+                rel = relpaths[v]
+                t = self._image_cache.get(rel)
+                if t is None:
+                    t = load_rgb_image_u8(self.vision_root / rel, image_size=self.image_size)
+                    self._image_cache[rel] = t
+                if mode == "geom_broken":
+                    t = torch.flip(t, dims=[-1])
+                imgs.append(t)
+        else:
+            for v in img_views:
+                t = load_rgb_image_tensor(
+                    self.vision_root / relpaths[v],
+                    image_size=self.image_size,
+                    normalize_imagenet=True,
+                )
+                if mode == "geom_broken":
+                    t = torch.flip(t, dims=[-1])
+                imgs.append(t)
 
         if self.num_views == 1:
             images_t = imgs[0]  # [3, H, W]
@@ -703,13 +740,21 @@ def evaluate_stage2_loader(
     proj_vis_hits = 0.0
     proj_vis_count = 0.0
 
+    ds_target: Any = getattr(loader, "dataset", None)
+    while isinstance(ds_target, torch.utils.data.Subset):
+        ds_target = ds_target.dataset
+    prev_skip_images: bool | None = None
+    if force_no_image and ds_target is not None and hasattr(ds_target, "skip_images"):
+        prev_skip_images = bool(ds_target.skip_images)
+        ds_target.skip_images = True
+
     try:
         for b_idx, batch in enumerate(loader):
             if max_batches is not None and b_idx >= int(max_batches):
                 break
             local_mask = _to_device(batch["local_mask"], dev)
             e_vocab = _to_device(batch["e_vocab"], dev)
-            use_images = None if force_no_image else _to_device(batch.get("images"), dev)
+            use_images = None if force_no_image else prepare_images_tensor(batch.get("images"), dev)
             use_cam = None if force_no_image else _to_device(batch.get("camera_params"), dev)
             raw_mode = _to_device(batch.get("mode_id"), dev)
             use_mode = (
@@ -844,6 +889,8 @@ def evaluate_stage2_loader(
                         proj_uv_abs_sum += float((p_uv - tu).abs().mean(dim=-1)[vis_only].sum().item())
                         proj_uv_count += float(vis_only.sum().item())
     finally:
+        if prev_skip_images is not None and ds_target is not None:
+            ds_target.skip_images = prev_skip_images
         if was_train:
             model.train()
 
@@ -879,6 +926,7 @@ def evaluate_stage2_visual_lift(
     max_batches: int | None = None,
     part_bank: Stage1PartBank | None = None,
     views_meta: dict[str, dict[str, Any]] | None = None,
+    cache_images_ram: bool = False,
 ) -> dict[str, Any]:
     """Compare RGB controls at fixed target cameras, on matched held-out steps."""
     if split == "train" or (max_batches is not None and max_batches < 1):
@@ -897,6 +945,7 @@ def evaluate_stage2_visual_lift(
         stage1_data_dir, vision_cache_dir, split=split, num_views=num_views,
         image_size=image_size, part_bank=bank, views_meta=vmeta,
         max_local_parts=max_local_parts, hard_neg_prob=0.0, se3_aug=False,
+        cache_images_ram=cache_images_ram,
     )
     if not len(ds):
         raise ValueError("No held-out steps with cached images")
@@ -1048,6 +1097,7 @@ def fit_stage2(
             "best_stage2.pt", "best_visual_stage2.pt", "last_stage2.pt", "history.jsonl"
         )):
             raise ValueError("Use a fresh output directory or resume the existing Stage 2 run")
+        t0_base = time.perf_counter()
         before = evaluate_stage2_loader(
             trainer, val_loader, num_loops=num_loops, prefix="base",
             force_no_image=True, max_batches=val_max_batches,
@@ -1058,10 +1108,18 @@ def fit_stage2(
             "baseline": {k: before[f"base_{k}"] for k in _DECISIONS},
             "best_visual": -1.0, "max_noimg_drop": max_noimg_drop,
         }
+        if steps_per_epoch >= 50:
+            print(
+                f"[Stage 2A baseline] done in {time.perf_counter() - t0_base:.1f}s | "
+                f"noimg={json.dumps(selection['baseline'])}",
+                flush=True,
+            )
     elif selection["max_noimg_drop"] != max_noimg_drop:
         raise ValueError("Resume with the same --max-noimg-drop as the original run")
     first_epoch = max(1, int(start_epoch) + 1)
+    log_every = max(steps_per_epoch // 10, 1) if steps_per_epoch >= 50 else 0
     for epoch in range(first_epoch, total_epochs + 1):
+        t0_ep = time.perf_counter()
         in_warmup_phase = epoch <= int(warmup_epochs)
         if not in_warmup_phase and not joint_unfrozen:
             trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
@@ -1100,6 +1158,17 @@ def fit_stage2(
             for k, v in bd.terms.items():
                 term_sums[k] = term_sums.get(k, 0.0) + float(v)
             n_batches += 1
+            if log_every and (n_batches % log_every == 0 or n_batches == steps_per_epoch):
+                elapsed = time.perf_counter() - t0_ep
+                rate = n_batches / max(elapsed, 1e-6)
+                eta = (steps_per_epoch - n_batches) / max(rate, 1e-6)
+                avg_loss = term_sums.get("total", 0.0) / n_batches
+                print(
+                    f"[Stage 2A ep {epoch}/{total_epochs} {phase_name}] "
+                    f"step {n_batches}/{steps_per_epoch} ({100.0 * n_batches / steps_per_epoch:.0f}%) "
+                    f"loss={avg_loss:.3f} {rate:.1f} it/s elapsed={elapsed:.0f}s eta={eta:.0f}s",
+                    flush=True,
+                )
 
         trainer.flush_grad()
         train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}

@@ -777,10 +777,38 @@ def save_rgb_jpeg(rgb_u8: np.ndarray, path: str | Path, quality: int = 95) -> No
 
 
 def normalize_rgb_tensor(rgb_float01: torch.Tensor) -> torch.Tensor:
-    """Apply standard ImageNet RGB normalization to `[..., 3, H, W]` tensor in `[0, 1]`."""
+    """Apply standard ImageNet RGB normalization to `[..., 3, H, W]` float01 or uint8 tensor."""
+    if rgb_float01.dtype == torch.uint8:
+        rgb_float01 = rgb_float01.to(dtype=torch.float32) * (1.0 / 255.0)
     mean = rgb_float01.new_tensor(IMAGENET_MEAN).view(*([1] * (rgb_float01.ndim - 3)), 3, 1, 1)
     std = rgb_float01.new_tensor(IMAGENET_STD).view(*([1] * (rgb_float01.ndim - 3)), 3, 1, 1)
     return (rgb_float01 - mean) / std
+
+
+def prepare_images_tensor(
+    images: torch.Tensor | None,
+    device: torch.device | str,
+) -> torch.Tensor | None:
+    """Move an image tensor to `device`, applying GPU-side ImageNet normalization if `uint8`."""
+    if images is None:
+        return None
+    out = images.to(device, non_blocking=True)
+    if out.dtype == torch.uint8:
+        out = normalize_rgb_tensor(out)
+    return out
+
+
+def load_rgb_image_u8(
+    path: str | Path,
+    image_size: int = 640,
+) -> torch.Tensor:
+    """Load an RGB image from disk as compact `[3, H, W]` contiguous `uint8` tensor."""
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        if im.size != (int(image_size), int(image_size)):
+            im = im.resize((int(image_size), int(image_size)), resample=Image.BILINEAR)
+        arr = np.asarray(im, dtype=np.uint8).copy()
+    return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
 
 
 def load_rgb_image_tensor(
@@ -789,10 +817,7 @@ def load_rgb_image_tensor(
     normalize_imagenet: bool = True,
 ) -> torch.Tensor:
     """Load an RGB image from disk as `[3, H, W]` float32 (optionally ImageNet-normalized)."""
-    with Image.open(path) as im:
-        im = im.convert("RGB")
-        if im.size != (int(image_size), int(image_size)):
-            im = im.resize((int(image_size), int(image_size)), resample=Image.BILINEAR)
-        arr = np.asarray(im, dtype=np.float32) / 255.0
-    t = torch.from_numpy(arr).permute(2, 0, 1).contiguous()
-    return normalize_rgb_tensor(t) if normalize_imagenet else t
+    u8 = load_rgb_image_u8(path, image_size=image_size)
+    if normalize_imagenet:
+        return normalize_rgb_tensor(u8)
+    return u8.to(dtype=torch.float32) * (1.0 / 255.0)

@@ -614,6 +614,10 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         hard_neg_prob=args.hard_neg_prob,
     )
 
+    shared_img_cache: dict[str, torch.Tensor] | None = (
+        {} if bool(getattr(args, "cache_images_ram", False)) else None
+    )
+
     train_ds_v4 = Stage2VisionDataset(
         args.stage1_data_dir,
         args.vision_cache_dir,
@@ -627,6 +631,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         hard_neg_prob=args.hard_neg_prob,
         se3_aug=args.se3_aug,
         wild_camera_drop_prob=args.wild_camera_drop_prob,
+        cache_images_ram=shared_img_cache is not None,
+        image_ram_cache=shared_img_cache,
     )
     train_loader_v4 = DataLoader(
         train_ds_v4,
@@ -650,6 +656,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
             hard_neg_prob=args.hard_neg_prob,
             se3_aug=args.se3_aug,
             wild_camera_drop_prob=args.wild_camera_drop_prob,
+            cache_images_ram=shared_img_cache is not None,
+            image_ram_cache=shared_img_cache,
         )
         train_loader_v1 = DataLoader(
             train_ds_v1,
@@ -670,6 +678,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         max_local_parts=args.max_local_parts,
         hard_neg_prob=0.0,
         se3_aug=False,
+        cache_images_ram=shared_img_cache is not None,
+        image_ram_cache=shared_img_cache,
     )
     val_loader = (
         DataLoader(
@@ -729,6 +739,7 @@ def cmd_eval_stage2_visual_lift(args: argparse.Namespace) -> None:
         max_local_parts=args.max_local_parts,
         num_loops=args.num_loops,
         max_batches=args.max_batches,
+        cache_images_ram=bool(getattr(args, "cache_images_ram", False)),
     )
     out = {"checkpoint_load": rep, **res}
     if args.out_json:
@@ -1142,6 +1153,11 @@ def main() -> None:
         default=True,
         help="Use zero-RAM-duplication background thread prefetcher when num_workers=0 (default: True)",
     )
+    p_ts2.add_argument(
+        "--cache-images-ram",
+        action="store_true",
+        help="Cache decoded unique JPEGs as compact uint8 tensors in RAM and normalize on GPU (ideal for >=32 GB RAM hosts)",
+    )
     p_ts2.add_argument("--val-max-batches", type=int, default=None)
 
     p_ev2 = sub.add_parser(
@@ -1160,6 +1176,11 @@ def main() -> None:
     p_ev2.add_argument("--num-loops", type=int, default=2)
     p_ev2.add_argument("--max-batches", type=int, default=None)
     p_ev2.add_argument("--vision-chunk-size", type=int, default=4)
+    p_ev2.add_argument(
+        "--cache-images-ram",
+        action="store_true",
+        help="Cache decoded unique JPEGs as compact uint8 tensors in RAM and normalize on GPU",
+    )
     p_ev2.add_argument("--device", type=str, default="cuda")
     p_ev2.add_argument("--fp16", action="store_true")
     p_ev2.add_argument("--out-json", type=str, default=None)
