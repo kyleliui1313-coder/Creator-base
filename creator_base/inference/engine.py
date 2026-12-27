@@ -533,9 +533,10 @@ class Creator2AssemblyEngine:
             float,
             np.ndarray,
             int,
+            int,
         ]
     ]:
-        """Decode Top-P port pairs x Top-A pure-model angle modes + raw `(cos_t, sin_t, delta_i, angle_rank)`."""
+        """Decode Top-P port pairs x Top-A pure-model angle modes + raw `(cos_t, sin_t, delta_i, angle_rank, pair_rank)`."""
         a_k = max(1, int(top_a_angles))
         if a_k == 1:
             p_idx, c_idx, _scores, cos_sin, delta_mm, p_valid = (
@@ -588,6 +589,16 @@ class Creator2AssemblyEngine:
         p_idx_list = p_idx.cpu().tolist()
         c_idx_list = c_idx.cpu().tolist()
 
+        # Preserve the single-angle ordering for comparable pair ranks.
+        # Each pair contributes exactly one rank-zero angle before expansion.
+        baseline = sorted(
+            (i for i, rank in enumerate(angle_ranks_list) if rank == 0),
+            key=lambda i: float(scores_np[i]) + float(np.log(max(float(pv_np[i]), 1e-4))),
+            reverse=True,
+        )
+        pair_ranks = {
+            (p_idx_list[i], c_idx_list[i]): rank for rank, i in enumerate(baseline)
+        }
         # Rank Top-(P x A) candidates by joint log-score: pair_logit (+ bias) + angle_log_prob + log(p_valid)
         order = sorted(
             range(len(p_idx_list)),
@@ -638,6 +649,7 @@ class Creator2AssemblyEngine:
                     sin_t,
                     delta_i,
                     int(angle_ranks_list[i]),
+                    pair_ranks[p_a, c_a],
                 )
             )
         return results
@@ -813,6 +825,7 @@ class Creator2AssemblyEngine:
             "accepted_focus_rank": None,
             "accepted_vocab_rank": None,
             "accepted_pair_rank": None,
+            "accepted_joint_rank": None,
             "accepted_angle_rank": None,
             "accepted_parent_port_idx": None,
             "accepted_child_port_idx": None,
@@ -1180,6 +1193,7 @@ class Creator2AssemblyEngine:
             v_rank: int | None = None,
             p_rank: int | None = None,
             a_rank: int | None = None,
+            joint_rank: int | None = None,
             search_tier: int | None = None,
             parent_part_ref: AssemblyPartState | None = None,
             parent_port_idx: int | None = None,
@@ -1250,6 +1264,7 @@ class Creator2AssemblyEngine:
             diag["accepted_focus_rank"] = f_rank
             diag["accepted_vocab_rank"] = v_rank
             diag["accepted_pair_rank"] = p_rank
+            diag["accepted_joint_rank"] = joint_rank
             diag["accepted_angle_rank"] = a_rank
             diag["accepted_parent_port_idx"] = parent_port_idx
             diag["accepted_child_port_idx"] = child_port_idx
@@ -1385,7 +1400,7 @@ class Creator2AssemblyEngine:
                         pair_bias=pair_bias,
                         top_a_angles=tier_a,
                     )
-                    for p_rank, (
+                    for joint_rank, (
                         pos_try,
                         quat_try,
                         app_try,
@@ -1398,6 +1413,7 @@ class Creator2AssemblyEngine:
                         sin_t,
                         delta_i,
                         a_rank,
+                        p_rank,
                     ) in enumerate(proposals):
                         action_key = (
                             int(p_part_f.instance_id),
@@ -1452,7 +1468,7 @@ class Creator2AssemblyEngine:
                                 return _commit_valid(
                                     child_entry, c_idx_f, c_hex_f, "model_contact",
                                     pos_try, quat_try, app_try, check,
-                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank,
+                                    f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank, joint_rank=joint_rank,
                                     search_tier=tier_id,
                                     parent_part_ref=p_part_f,
                                     parent_port_idx=pa_i,
@@ -1509,7 +1525,7 @@ class Creator2AssemblyEngine:
                                     return _commit_valid(
                                         child_entry, c_idx_f, c_hex_f, "model_contact_settled",
                                         pos_s, quat_s, app_s, chk_s,
-                                        f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank,
+                                        f_rank=f_rank, v_rank=v_rank, p_rank=p_rank, a_rank=a_rank, joint_rank=joint_rank,
                                         search_tier=tier_id,
                                         parent_part_ref=p_part_f,
                                         parent_port_idx=pa_i,

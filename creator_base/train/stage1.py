@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -2253,7 +2254,18 @@ def select_stratified_steps(
     steps_per_set: int | None = None,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Deterministically sample steps round-robin across `set_id`s for unbiased cross-set evaluation."""
+    indices = _stratified_indices(steps, max_steps, steps_per_set=steps_per_set, seed=seed)
+    return [steps[i] for i in indices]
+
+
+def _stratified_indices(
+    steps: Sequence[dict[str, Any]],
+    max_steps: int | None = 64,
+    *,
+    steps_per_set: int | None = None,
+    seed: int = 42,
+) -> list[int]:
+    """Sample the same per-set rows as the epoch-6 reference evaluation."""
     if len(steps) == 0:
         return []
     limit = None if (max_steps is None or int(max_steps) <= 0) else int(max_steps)
@@ -2264,25 +2276,20 @@ def select_stratified_steps(
         sid = str(rec.get("set_id") or "__default__")
         by_set.setdefault(sid, []).append(idx)
 
-    rng = np.random.default_rng(int(seed))
-    buckets: list[list[int]] = []
-    for sid in sorted(by_set.keys()):
-        idxs = list(by_set[sid])
-        if len(idxs) > 1:
-            perm = rng.permutation(len(idxs)).tolist()
-            idxs = [idxs[p] for p in perm]
-        if per_set is not None:
-            idxs = idxs[:per_set]
-        if idxs:
-            buckets.append(idxs)
-
-    selected: list[dict[str, Any]] = []
+    rng = random.Random(int(seed))
+    buckets = []
+    for sid in sorted(by_set):
+        ids = by_set[sid]
+        buckets.append(rng.sample(ids, min(per_set or len(ids), len(ids))))
+    # Avoid always choosing the alphabetically first sets for short runs.
+    rng.shuffle(buckets)
+    selected: list[int] = []
     round_idx = 0
     while True:
         added = False
         for b in buckets:
             if round_idx < len(b):
-                selected.append(steps[b[round_idx]])
+                selected.append(b[round_idx])
                 added = True
                 if limit is not None and len(selected) >= limit:
                     return selected
@@ -2354,18 +2361,19 @@ def evaluate_stage1_rollout(
         ok, n_exp, reason = engine.is_seed_part_buildable(ent, s_pos, seed_quat_id)
         return ent, s_pos, ok, n_exp, reason
 
-    if buildable_seeds_only:
-        seed_pool: list[int] = []
-        for idx in range(n_vocab):
-            _, _, ok_i, _, _ = _audit_seed(idx)
-            if ok_i:
-                seed_pool.append(idx)
-                if len(seed_pool) >= n_eps:
-                    break
-        if not seed_pool:
-            seed_pool = list(range(n_vocab))
-    else:
-        seed_pool = list(range(n_vocab))
+    # Audit the requested cohort before filtering. Never replace a blocked
+    # start with a later seed or silently cycle through the survivors.
+    skipped_seeds = []
+    episode_ids = []
+    for ep in range(n_eps):
+        if buildable_seeds_only:
+            ent, _, ok, _, reason = _audit_seed(ep % n_vocab)
+            if not ok:
+                skipped_seeds.append({"episode": ep, "part_id": ent.part_id, "reason": reason})
+                continue
+        episode_ids.append(ep)
+    if not episode_ids:
+        raise ValueError("No buildable seeds in requested cohort; rerun without --buildable-seeds-only")
 
     ep_parts_placed: list[float] = []
     settling_max_angle_deg = min(5.0, max(0.0, float(settling_max_angle_deg)))
@@ -2395,6 +2403,7 @@ def evaluate_stage1_rollout(
     acc_focus_ranks: list[float] = []
     acc_vocab_ranks: list[float] = []
     acc_pair_ranks: list[float] = []
+    acc_joint_ranks: list[float] = []
     acc_angle_ranks: list[float] = []
 
     global_placed_counts: Counter[str] = Counter()
@@ -2405,9 +2414,9 @@ def evaluate_stage1_rollout(
     non_buildable_seeds: list[dict[str, Any]] = []
     episode_summaries: list[dict[str, Any]] = []
 
-    for ep in range(n_eps):
+    for ep in episode_ids:
         engine.action_queue.clear()
-        seed_idx = seed_pool[ep % len(seed_pool)]
+        seed_idx = ep % n_vocab
         seed_entry, seed_pos, seed_buildable, seed_exposed_ports, seed_reason = _audit_seed(seed_idx)
         seed_part = engine._make_part_state(
             entry=seed_entry,
@@ -2503,6 +2512,8 @@ def evaluate_stage1_rollout(
                     acc_vocab_ranks.append(float(diag["accepted_vocab_rank"]))
                 if diag.get("accepted_pair_rank") is not None:
                     acc_pair_ranks.append(float(diag["accepted_pair_rank"]))
+                if diag.get("accepted_joint_rank") is not None:
+                    acc_joint_ranks.append(float(diag["accepted_joint_rank"]))
                 if diag.get("accepted_angle_rank") is not None:
                     acc_angle_ranks.append(float(diag["accepted_angle_rank"]))
             elif engine.last_placement_source in ("fallback_face", "connector_align"):
@@ -2585,7 +2596,10 @@ def evaluate_stage1_rollout(
     )
 
     return {
-        "episodes": float(n_eps),
+        "requested_episodes": n_eps,
+        "episodes": float(len(episode_ids)),
+        "skipped_seeds": skipped_seeds,
+        "cohort": "buildable_only" if buildable_seeds_only else "all_requested",
         "steps_requested": float(num_steps),
         "allow_fallback": 1.0 if allow_fallback else 0.0,
         "enable_compliance_settling": 1.0 if enable_compliance_settling else 0.0,
@@ -2661,6 +2675,7 @@ def evaluate_stage1_rollout(
         "reject_incompatible_contact_count": float(rej_incompat_contact),
         "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
         "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
+        "mean_accepted_joint_rank": float(np.mean(acc_joint_ranks)) if acc_joint_ranks else -1.0,
         "mean_accepted_pair_rank": float(np.mean(acc_pair_ranks)) if acc_pair_ranks else -1.0,
         "mean_accepted_angle_rank": float(np.mean(acc_angle_ranks)) if acc_angle_ranks else -1.0,
         "angle_top2_plus_accept_rate": (
@@ -2782,10 +2797,10 @@ def diagnose_stage1_pose(
     n_macro = model.cfg.backbone.num_global_blocks
 
     step_limit = None if (max_steps is None or int(max_steps) <= 0) else int(max_steps)
-    eval_steps: Sequence[dict[str, Any]] = (
-        select_stratified_steps(steps, max_steps=None, steps_per_set=steps_per_set, seed=seed)
+    sample_indices = (
+        _stratified_indices(steps, step_limit, steps_per_set=steps_per_set, seed=seed)
         if stratified
-        else steps
+        else list(range(len(steps)))[:step_limit]
     )
 
     omr_file_index: dict[str, Path] = {}
@@ -2868,9 +2883,8 @@ def diagnose_stage1_pose(
         np.array([0.0, -1.0], dtype=np.float32),
     ]
 
-    for rec in eval_steps:
-        if step_limit is not None and evaluated >= step_limit:
-            break
+    for sample_index in sample_indices:
+        rec = steps[sample_index]
         vidxs = rec["prior_vocab_idx"]
         focus_j = int(rec["focus_idx_in_prior"])
         child_pid = part_bank.part_ids[int(rec["child_vocab_idx"])]
@@ -3347,6 +3361,7 @@ def diagnose_stage1_pose(
     return {
         "steps_evaluated": evaluated,
         "sets_covered": len(eval_set_ids),
+        "sample_indices": sample_indices,
         "stratified": bool(stratified),
         "steps_per_set": steps_per_set,
         "top_a_angles": int(top_a_angles),

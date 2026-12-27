@@ -977,7 +977,7 @@ def main() -> None:
     p_r1.add_argument(
         "--buildable-seeds-only",
         action="store_true",
-        help="Select only geometry-audited buildable seeds (excluding studless floor tiles & low horizontal pins)",
+        help="Filter the original episode cohort without replacements. Omit for both raw and buildable rates.",
     )
     p_r1.add_argument("--seed", type=int, default=42)
     p_r1.add_argument(

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import random
+
 import numpy as np
+import pytest
 import torch
 
 from creator_base.config import Creator2Config
@@ -184,6 +187,17 @@ def test_angle_topk_tier1a_rescues_colliding_top1_angle() -> None:
     assert ir_fail is None
 
     # 2. With adaptive angle expansion (top_a_angles=1, adaptive_max_angles=4), Tier 1a rescues via 90 deg!
+    # Compare against the actual unexpanded ordering, not a hardcoded
+    # winning port pair (the two orientations may have different scores).
+    proposals = []
+    decode = engine._predict_contact_poses_topk_detailed
+
+    def capture(*args, **kwargs):
+        result = decode(*args, **kwargs)
+        proposals.append(result)
+        return result
+
+    engine._predict_contact_poses_topk_detailed = capture
     parts_expand = [parent, blocker]
     ir_ok, _ = engine.step_build(
         parts=parts_expand,
@@ -206,6 +220,13 @@ def test_angle_topk_tier1a_rescues_colliding_top1_angle() -> None:
     assert engine.last_placement_source == "model_contact"
     assert engine.last_step_diagnostics["accepted_search_tier"] == 1
     assert int(engine.last_step_diagnostics["accepted_angle_rank"]) == 1
+    diag = engine.last_step_diagnostics
+    pair = (diag["accepted_parent_port_idx"], diag["accepted_child_port_idx"])
+    baseline_pairs = [row[5:7] for row in proposals[0]]
+    assert diag["accepted_pair_rank"] == baseline_pairs.index(pair)
+    selected = proposals[-1][diag["accepted_joint_rank"]]
+    assert selected[5:7] == pair and selected[11] == diag["accepted_angle_rank"]
+    assert all(row[12] == baseline_pairs.index(row[5:7]) for row in proposals[-1])
     assert len(parts_expand) == 3
 
 
@@ -237,6 +258,15 @@ def test_vocab_repeat_penalty_and_temperature_reproducibility() -> None:
         logits, k=3, parts=parts_rep, repeat_penalty=0.5, repeat_window=4, temperature=0.0
     )
     assert penalized[0] == 1
+    combined = [
+        Creator2AssemblyEngine._select_vocab_candidates(
+            logits, k=3, parts=parts_rep, repeat_penalty=0.5, repeat_window=4,
+            temperature=0.3, rng=torch.Generator().manual_seed(42),
+        )
+        for _ in range(2)
+    ]
+    assert combined[0] == combined[1]
+    assert len(set(combined[0])) == 3
 
     # Parts older than repeat_window are NOT penalized
     parts_old = [_dummy_part(0), _dummy_part(0), _dummy_part(0), _dummy_part(3), _dummy_part(3)]
@@ -336,10 +366,12 @@ def test_is_seed_part_buildable_and_dual_rollout_reporting() -> None:
     assert len(res_all["episode_summaries"]) == 3
 
     # Run rollout with buildable_seeds_only=True -> skips tile & pin
+    with pytest.raises(ValueError, match="No buildable seeds"):
+        evaluate_stage1_rollout(model, vocab, num_episodes=2, buildable_seeds_only=True)
     res_buildable = evaluate_stage1_rollout(
         model=model,
         vocab=vocab,
-        num_episodes=2,
+        num_episodes=3,
         num_steps=2,
         num_loops=1,
         allow_fallback=False,
@@ -348,7 +380,12 @@ def test_is_seed_part_buildable_and_dual_rollout_reporting() -> None:
         device="cpu",
     )
     assert res_buildable["non_buildable_seed_count"] == 0
-    assert res_buildable["buildable_seed_episodes"] == 2
+    assert res_buildable["buildable_seed_episodes"] == 1
+    assert res_buildable["requested_episodes"] == 3
+    assert res_buildable["episodes"] == 1
+    assert res_buildable["episode_summaries"][0]["episode"] == 2
+    assert [s["episode"] for s in res_buildable["skipped_seeds"]] == [0, 1]
+    assert res_all["cohort"] == "all_requested" and res_all["episodes"] == 3
     assert all(ep["seed_part_id"] == "std_brick" for ep in res_buildable["episode_summaries"])
 
 
@@ -425,7 +462,10 @@ def test_rank_part_ids_by_frequency_and_stratified_diagnosis() -> None:
     assert len(strat) == 6
     assert {r["set_id"] for r in strat} == {"set_1", "set_2", "set_3"}
     # Round-robin order: first 3 steps cover all 3 distinct sets
-    assert [r["set_id"] for r in strat[:3]] == ["set_1", "set_2", "set_3"]
+    assert sorted(r["set_id"] for r in strat[:3]) == ["set_1", "set_2", "set_3"]
+    rng = random.Random(7)
+    reference = [i for start in (0, 5, 10) for i in rng.sample(range(start, start + 5), 2)]
+    assert {id(r) for r in strat} == {id(steps[i]) for i in reference}
     # Determinism check
     assert strat == select_stratified_steps(steps, max_steps=6, steps_per_set=2, seed=7)
 
@@ -446,6 +486,7 @@ def test_rank_part_ids_by_frequency_and_stratified_diagnosis() -> None:
         device="cpu",
     )
     assert diag["steps_evaluated"] == 6
+    assert [steps[i] for i in diag["sample_indices"]] == strat
     assert diag["sets_covered"] == 3
     assert diag["stratified"] is True
     assert diag["L2_angle_top2"]["pass_rate"] >= diag["L2_gt_ports_model_pose"]["pass_rate"]
