@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from threading import local
 
 import numpy as np
 import trimesh
@@ -10,7 +11,11 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 from trimesh.ray.ray_pyembree import RayMeshIntersector
 
+from creator_base.rollout_trace import count, timed
+
 _rays = OrderedDict()
+_grids = local()
+_GRID_BYTES = 32 * 1024 * 1024
 
 
 def _caster(entry):
@@ -19,13 +24,48 @@ def _caster(entry):
     key = id(mesh)
     item = _rays.pop(key, None)
     if item is None:
+        count("bvh_builds")
         item = (mesh, RayMeshIntersector(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
+    else:
+        count("bvh_hits")
     _rays[key] = item
     if len(_rays) > 32:
         _rays.popitem(last=False)
     return item[1]
 
 
+def _grid(entry, rot, off, vertices, origin, dims, pitch):
+    """Reuse only identical crops of an immutable mesh, never rounded poses.
+
+    A neighbour often changes without changing the base crop. Keep both the
+    flood-filled grid and the shell, packed to one bit per cell each.
+    """
+    if not hasattr(_grids, "items"):
+        _grids.items = OrderedDict()
+        _grids.size = 0
+    items = _grids.items
+    arrays = (np.asarray(x) for x in (entry.centroid_mm, rot, off, origin))
+    frame = tuple((a.dtype.str, a.shape, a.tobytes()) for a in arrays)
+    key = (id(entry.mesh), frame, tuple(dims), pitch)
+    cached = items.get(key)
+    if cached is not None:
+        count("grid_hits")
+        items.move_to_end(key)
+        size = int(np.prod(dims))
+        return tuple(np.unpackbits(bits, count=size).view(bool).reshape(dims) for bits in cached[1:])
+    count("grid_misses")
+    result = _occupancy(entry, rot, off, vertices, origin, dims, pitch)
+    packed = tuple(np.packbits(grid) for grid in result)
+    # Retaining the mesh prevents id reuse, as in _caster.
+    items[key] = (entry.mesh, *packed)
+    _grids.size += sum(bits.nbytes for bits in packed)
+    while _grids.size > _GRID_BYTES or len(items) > 64:
+        _, (_, filled, shell) = items.popitem(last=False)
+        _grids.size -= filled.nbytes + shell.nbytes
+    return result
+
+
+@timed
 def _occupancy(entry, rot, off, vertices, origin, dims, pitch):
     """Flood air from all directly visible cells, including across the cropped ROI.
 
@@ -70,6 +110,7 @@ def _occupancy(entry, rot, off, vertices, origin, dims, pitch):
     return ~outside, shell
 
 
+@timed
 def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05, *, rib_contacts=None):
     """Signed grid estimate. Refuse oversize queries rather than coarsen the grid."""
     pitch = min(pitch, tolerance)
@@ -86,8 +127,8 @@ def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05, *, rib_contacts=Non
     dims = np.ceil((hi - lo + 1.2) / pitch).astype(int) + 1
     if np.any(dims <= 0) or np.prod(dims) > 24_000_000:
         return None
-    aa, sa = _occupancy(a, np.eye(3), np.zeros(3), va, origin, dims, pitch)
-    bb, sb = _occupancy(b, rotation, offset, vb, origin, dims, pitch)
+    aa, sa = _grid(a, np.eye(3), np.zeros(3), va, origin, dims, pitch)
+    bb, sb = _grid(b, rotation, offset, vb, origin, dims, pitch)
     overlap = aa & bb
     if not overlap.any():
         if not sa.any() or not sb.any():

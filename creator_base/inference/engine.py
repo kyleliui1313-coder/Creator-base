@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from creator_base import rollout_trace
 from creator_base.config import ASSEMBLY_OPS, SEMANTIC_COLOR_ROLES
 from creator_base.context.multiscale_window import (
     AssemblyPartState,
@@ -804,10 +805,15 @@ class Creator2AssemblyEngine:
         vocab_repeat_window: int = 8,
         vocab_temperature: float = 0.0,
         rng: torch.Generator | None = None,
+        max_model_candidates: int | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
+        if max_model_candidates is not None and max_model_candidates <= 0:
+            raise ValueError("max_model_candidates must be positive")
         self.last_placement_source = None
         self.last_step_diagnostics = {
+            "budget_exhausted": False,
+            "precheck_incompatible": 0,
             "model_candidates_tried": 0,
             "skipped_failed_memory": 0,
             "occupied_pair_candidates_tried": 0,
@@ -1370,6 +1376,18 @@ class Creator2AssemblyEngine:
                 anchors_cache[v_idx] = anc
             return anc
 
+        # The exact port gate is monotonic over nonempty support subsets
+        # only when every possible support has a complete Pilot port map.
+        # Missing port maps and compliant settling need the regular path.
+        def has_ports(entry):
+            return bool(entry.ports) and len(entry.ports) == len(entry.active_anchors()[0])
+
+        precheck_ports = (
+            require_compatible_contact and not enable_compliance_settling
+            and self.vocab.connector is not None and 0 < len(parts) <= 64
+            and all(0 <= p.vocab_index < len(self.vocab)
+                    and has_ports(self.vocab.get_by_index(p.vocab_index)) for p in parts)
+        )
         for tier_id, tier_f, tier_k, tier_p, tier_a in search_tiers:
             for f_rank in range(tier_f):
                 p_part_f, f_feat_f, v_indices_f, c_idx_f, c_hex_f = _get_focus_bundle(f_rank)
@@ -1428,6 +1446,10 @@ class Creator2AssemblyEngine:
                         if failed_actions is not None and action_key in failed_actions:
                             diag["skipped_failed_memory"] = int(diag["skipped_failed_memory"]) + 1
                             continue
+                        if max_model_candidates is not None and diag["model_candidates_tried"] >= max_model_candidates:
+                            diag["budget_exhausted"] = True
+                            return None, critic
+                        rollout_trace.candidate(tier_id, p_part_f.part_id, child_entry.part_id, pa_i, ca_i, a_rank)
                         diag["model_candidates_tried"] = int(diag["model_candidates_tried"]) + 1
                         if occ_mask is not None and 0 <= pa_i < len(occ_mask) and bool(occ_mask[pa_i]):
                             diag["occupied_pair_candidates_tried"] = (
@@ -1454,7 +1476,16 @@ class Creator2AssemblyEngine:
                             grounded=False,
                             subassembly_id=subassembly_id,
                         )
-                        check = self.verifier.check_placement(cand_part, parts)
+                        if precheck_ports and has_ports(child_entry) and not self._verify_compatible_contact(
+                            cand_part, child_entry, parts, list(range(len(parts))),
+                            parent_part_ref=p_part_f, parent_port_idx=pa_i, child_port_idx=ca_i,
+                        ):
+                            diag["precheck_incompatible"] += 1
+                            rollout_trace.count("early_incompatible")
+                            if failed_actions is not None:
+                                failed_actions.add(action_key)
+                            continue
+                        check = self.verifier.check_placement(cand_part, parts, fail_fast=True)
                         if check.valid:
                             if (not require_compatible_contact) or self._verify_compatible_contact(
                                 cand_part,

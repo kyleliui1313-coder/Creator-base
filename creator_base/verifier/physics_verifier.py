@@ -277,8 +277,14 @@ class PhysicsVerifier:
         candidate: AssemblyPartState,
         existing_parts: Sequence[AssemblyPartState],
         ignore_indices: set[int] | None = None,
+        *,
+        fail_fast: bool = False,
     ) -> PlacementCheckResult:
-        """Verify candidate placement against all existing parts at 0.05 mm tolerance."""
+        """Verify at the configured tolerance. Fast rejects have partial diagnostics.
+
+        Only stop after the same narrow phase used by a full check proves a
+        collision. Valid placements always retain all supports, in order.
+        """
         ignore = ignore_indices or set()
         cand_obbs = part_to_obbs(candidate)
         cand_lo, cand_hi = _part_world_aabb(cand_obbs)
@@ -303,6 +309,7 @@ class PhysicsVerifier:
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         active_count = 0
+        neighbours = []
         for idx, other in enumerate(existing_parts):
             if idx in ignore:
                 continue
@@ -325,6 +332,16 @@ class PhysicsVerifier:
                     min_gap = approx_gap
                 continue
 
+            # Order only: AABB overlap must never reject a placement.
+            volume = 0.0
+            if fail_fast:
+                extent = np.minimum(cand_hi, o_hi) - np.maximum(cand_lo, o_lo)
+                volume = float(np.prod(np.maximum(extent, 0.0)))
+            neighbours.append((volume, idx, other, other_obbs))
+
+        if fail_fast:
+            neighbours.sort(key=lambda row: row[0], reverse=True)
+        for _, idx, other, other_obbs in neighbours:
             pen, gap, press_fit = self._pair_gap(candidate, other, cand_obbs, other_obbs)
             if press_fit:
                 compliant.append(idx)
@@ -334,9 +351,14 @@ class PhysicsVerifier:
                 min_gap = gap
             if pen > self.cfg.penetration_tolerance_mm:
                 collisions.append(idx)
+                if fail_fast:
+                    break
             elif gap <= self.cfg.contact_snap_tolerance_mm:
                 supports.append(idx)
 
+        if fail_fast:
+            supports.sort()
+            compliant.sort()
         if collisions:
             return PlacementCheckResult(
                 valid=False,

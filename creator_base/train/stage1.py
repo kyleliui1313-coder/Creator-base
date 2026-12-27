@@ -27,6 +27,7 @@ import random
 from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -35,6 +36,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
 from creator_base.context.multiscale_window import AssemblyPartState, build_multiscale_context
+from creator_base.rollout_trace import trace_step
 from creator_base.geometry.kinematics import (
     contact_manifold_to_world_pose,
     quat_to_rotmat_np,
@@ -2305,6 +2307,9 @@ def evaluate_stage1_rollout(
     vocab: DynamicPartVocab,
     *,
     num_episodes: int = 5,
+    episode_start: int = 0,
+    max_model_candidates: int | None = None,
+    trace_steps: bool = False,
     num_steps: int = 20,
     num_loops: int = 2,
     top_k_candidates: int = 4,
@@ -2352,6 +2357,12 @@ def evaluate_stage1_rollout(
         raise ValueError("DynamicPartVocab must contain at least one registered part.")
 
     n_eps = max(1, int(num_episodes))
+    if episode_start < 0:
+        raise ValueError("episode_start must be non-negative")
+    if trace_steps and out_dir is None:
+        raise ValueError("trace_steps requires export_dir")
+    step_times = []
+    exhausted_steps = []
     seed_quat_id = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
 
     def _audit_seed(v_idx: int) -> tuple[Any, np.ndarray, bool, int, str]:
@@ -2365,7 +2376,7 @@ def evaluate_stage1_rollout(
     # start with a later seed or silently cycle through the survivors.
     skipped_seeds = []
     episode_ids = []
-    for ep in range(n_eps):
+    for ep in range(episode_start, episode_start + n_eps):
         if buildable_seeds_only:
             ent, _, ok, _, reason = _audit_seed(ep % n_vocab)
             if not ok:
@@ -2399,6 +2410,7 @@ def evaluate_stage1_rollout(
     rej_float = 0
     rej_ground = 0
     rej_incompat_contact = 0
+    precheck_incompatible = 0
     delta_samples: list[float] = []
     acc_focus_ranks: list[float] = []
     acc_vocab_ranks: list[float] = []
@@ -2415,6 +2427,9 @@ def evaluate_stage1_rollout(
     episode_summaries: list[dict[str, Any]] = []
 
     for ep in episode_ids:
+        trace_path = out_dir / f"trace_ep{ep:02d}.jsonl" if trace_steps else None
+        if trace_path is not None:
+            trace_path.write_text("", encoding="utf8")
         engine.action_queue.clear()
         seed_idx = ep % n_vocab
         seed_entry, seed_pos, seed_buildable, seed_exposed_ports, seed_reason = _audit_seed(seed_idx)
@@ -2447,35 +2462,44 @@ def evaluate_stage1_rollout(
             ep_rng.manual_seed(int(seed) + ep * 1009)
 
         for step_id in range(1, int(num_steps) + 1):
-            ir, last_critic = engine.step_build(
-                parts=parts,
-                step_id=step_id,
-                num_loops=num_loops,
-                top_k_candidates=top_k_candidates,
-                top_f_focus=top_f_focus,
-                top_p_pairs=top_p_pairs,
-                top_a_angles=top_a_angles,
-                force_op="ADD",
-                allow_fallback=allow_fallback,
-                prefer_model_pose=True,
-                failed_actions=episode_failed,
-                occupied_ports=episode_occupied_ports,
-                occupied_port_penalty=occupied_port_penalty,
-                incompatible_pair_penalty=incompatible_pair_penalty,
-                adaptive_search=adaptive_search,
-                adaptive_max_focus=adaptive_max_focus,
-                adaptive_max_vocab=adaptive_max_vocab,
-                adaptive_max_pairs=adaptive_max_pairs,
-                adaptive_max_angles=adaptive_max_angles,
-                vocab_repeat_penalty=vocab_repeat_penalty,
-                vocab_repeat_window=vocab_repeat_window,
-                vocab_temperature=vocab_temperature,
-                rng=ep_rng,
-                require_compatible_contact=require_compatible_contact,
-                enable_compliance_settling=enable_compliance_settling,
-                settling_max_angle_deg=settling_max_angle_deg,
-            )
-            diag = engine.last_step_diagnostics
+            start = perf_counter()
+            with trace_step(trace_path, ep, step_id) as trace:
+                ir, last_critic = engine.step_build(
+                    parts=parts,
+                    max_model_candidates=max_model_candidates,
+                    step_id=step_id,
+                    num_loops=num_loops,
+                    top_k_candidates=top_k_candidates,
+                    top_f_focus=top_f_focus,
+                    top_p_pairs=top_p_pairs,
+                    top_a_angles=top_a_angles,
+                    force_op="ADD",
+                    allow_fallback=allow_fallback,
+                    prefer_model_pose=True,
+                    failed_actions=episode_failed,
+                    occupied_ports=episode_occupied_ports,
+                    occupied_port_penalty=occupied_port_penalty,
+                    incompatible_pair_penalty=incompatible_pair_penalty,
+                    adaptive_search=adaptive_search,
+                    adaptive_max_focus=adaptive_max_focus,
+                    adaptive_max_vocab=adaptive_max_vocab,
+                    adaptive_max_pairs=adaptive_max_pairs,
+                    adaptive_max_angles=adaptive_max_angles,
+                    vocab_repeat_penalty=vocab_repeat_penalty,
+                    vocab_repeat_window=vocab_repeat_window,
+                    vocab_temperature=vocab_temperature,
+                    rng=ep_rng,
+                    require_compatible_contact=require_compatible_contact,
+                    enable_compliance_settling=enable_compliance_settling,
+                    settling_max_angle_deg=settling_max_angle_deg,
+                )
+                diag = engine.last_step_diagnostics
+                if trace is not None:
+                    trace.row.update(accepted=ir is not None, budget_exhausted=diag.get("budget_exhausted", False),
+                                     candidates=diag.get("model_candidates_tried", 0))
+            step_times.append(perf_counter() - start)
+            if diag.get("budget_exhausted"):
+                exhausted_steps.append({"episode": ep, "step": step_id})
             total_tried += int(diag.get("model_candidates_tried", 0))
             total_occ_tried += int(diag.get("occupied_pair_candidates_tried", 0))
             total_incompat_tried += int(diag.get("incompatible_pair_candidates_tried", 0))
@@ -2484,10 +2508,15 @@ def evaluate_stage1_rollout(
             rej_float += int(diag.get("reject_floating", 0))
             rej_ground += int(diag.get("reject_below_ground", 0))
             rej_incompat_contact += int(diag.get("reject_incompatible_contact", 0))
+            precheck_incompatible += int(diag.get("precheck_incompatible", 0))
             d_list = diag.get("model_delta_mm_samples", [])
             if isinstance(d_list, list):
                 delta_samples.extend(float(x) for x in d_list)
 
+            if diag.get("budget_exhausted"):
+                # A bounded search is inconclusive. Do not silently retry the
+                # same state under a new step ID or count it as a physics stall.
+                break
             if ir is None:
                 consec_stalls += 1
                 if first_stall_step > float(num_steps):
@@ -2553,6 +2582,7 @@ def evaluate_stage1_rollout(
                 "episode": ep,
                 "seed_part_id": seed_entry.part_id,
                 "seed_buildable": bool(seed_buildable),
+                "budget_exhausted": bool(exhausted_steps and exhausted_steps[-1]["episode"] == ep),
                 "seed_reason": seed_reason,
                 "steps_succeeded": int(steps_ok),
                 "unique_parts_placed": int(len(ep_placed_counter)),
@@ -2581,7 +2611,10 @@ def evaluate_stage1_rollout(
         ep_first_stall.append(first_stall_step)
 
         if out_dir is not None:
-            engine.action_queue.export_jsonl(out_dir / f"rollout_ep{ep:02d}.jsonl")
+            final = out_dir / f"rollout_ep{ep:02d}.jsonl"
+            tmp = final.with_suffix(".jsonl.tmp")
+            engine.action_queue.export_jsonl(tmp)
+            tmp.replace(final)
 
     n_with_mesh = sum(1 for i in range(n_vocab) if vocab.get_by_index(i).mesh is not None)
     port_counts = [int(vocab.get_by_index(i).active_anchors()[0].shape[0]) for i in range(n_vocab)]
@@ -2597,6 +2630,10 @@ def evaluate_stage1_rollout(
 
     return {
         "requested_episodes": n_eps,
+        "episode_start": episode_start,
+        "max_model_candidates": max_model_candidates,
+        "budget_exhausted_steps": exhausted_steps,
+        "step_seconds": {f"p{q}": float(np.percentile(step_times, q)) for q in (50, 95, 99)} if step_times else {},
         "episodes": float(len(episode_ids)),
         "skipped_seeds": skipped_seeds,
         "cohort": "buildable_only" if buildable_seeds_only else "all_requested",
@@ -2673,6 +2710,7 @@ def evaluate_stage1_rollout(
         "reject_floating_count": float(rej_float),
         "reject_below_ground_count": float(rej_ground),
         "reject_incompatible_contact_count": float(rej_incompat_contact),
+        "precheck_incompatible_count": precheck_incompatible,
         "mean_accepted_focus_rank": float(np.mean(acc_focus_ranks)) if acc_focus_ranks else -1.0,
         "mean_accepted_vocab_rank": float(np.mean(acc_vocab_ranks)) if acc_vocab_ranks else -1.0,
         "mean_accepted_joint_rank": float(np.mean(acc_joint_ranks)) if acc_joint_ranks else -1.0,

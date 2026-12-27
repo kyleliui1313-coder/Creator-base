@@ -2,20 +2,38 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 import torch
 import trimesh
 from trimesh.ray.ray_pyembree import RayMeshIntersector
 
 from creator_base.geometry.kinematics import quat_to_rotmat_np
+from creator_base.rollout_trace import count
 
 from .solid import solid_gap
 
 
+@lru_cache(maxsize=16)
+def _framed_caster(vertices, faces):
+    # Input is already in the contact frame. Avoid another transform or
+    # quantization even on a cache hit. Both arrays have three columns.
+    count("bvh_builds")
+    mesh = trimesh.Trimesh(np.frombuffer(vertices, dtype=np.float64).reshape(-1, 3),
+                          np.frombuffer(faces, dtype=np.int64).reshape(-1, 3), process=False)
+    return RayMeshIntersector(mesh)
+
+
+def _ray_index(vertices, faces):
+    count("framed_bvh_queries")
+    return _framed_caster(np.asarray(vertices, dtype=np.float64).tobytes(),
+                          np.asarray(faces, dtype=np.int64).tobytes())
+
+
 def _surface(vertices, faces, xy, side):
     # Look toward the mating plane. Use the outer envelope of each part.
-    mesh = trimesh.Trimesh(vertices, faces, process=False)
-    ray = RayMeshIntersector(mesh)
+    ray = _ray_index(vertices, faces)
     z = vertices[:, 2].max() + 1 if side == 1 else vertices[:, 2].min() - 1
     starts = np.column_stack((xy, np.full(len(xy), z)))
     dirs = np.zeros_like(starts)
@@ -151,7 +169,7 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
         return None
 
     def radii(vertices, faces, inward):
-        ray = RayMeshIntersector(trimesh.Trimesh(vertices, faces, process=False))
+        ray = _ray_index(vertices, faces)
         out = np.full((len(depths), len(dirs)), np.nan)
         for i in range(0, len(depths), 128):
             origins = np.repeat(depths[i : i + 128, None] * axis, len(dirs), axis=0)
@@ -310,6 +328,7 @@ def _evaluate(vocab, first, second, tolerance, info):
     if info["axial_gate"] == "incompatible_profile":
         info["method"] = "incompatible_profile"
         return None
+    sampled = set()
     for dist, dot, stud, receiver, rot, off, site, socket in studs:
         if dist > 0.35:
             break
@@ -317,6 +336,12 @@ def _evaluate(vocab, first, second, tolerance, info):
             info["stud_gate"] = "normal_angle"
             continue
         info["stud_gate"] = "matched"
+        # A stud may match multiple sockets. Reuse only the exact same
+        # frame, since translating the sampling lattice can change rounding.
+        frame = (id(stud), id(receiver), id(rot), id(site))
+        if frame in sampled:
+            continue
+        sampled.add(frame)
         gap = _mesh_gap(stud, receiver, rot, off, site, tolerance)
         if gap is not None:
             info.update(mating_gap_triggered=True, method="stud", selected_dist_mm=dist)
