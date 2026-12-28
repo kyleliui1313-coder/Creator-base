@@ -14,6 +14,8 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import hashlib
+import json
 import os
 from pathlib import Path
 from time import perf_counter
@@ -21,6 +23,12 @@ from typing import Any
 
 import numpy as np
 import torch
+
+# Sentinel |u| > 1.5 selects pose-free full-coverage foveation inside vision_foveation.onnx
+# (matching PyTorch VisionStem.forward_from_pyramid(..., anchor_uv=None)).
+UNANCHORED_UV_SENTINEL: float = 2.0
+_EXPORT_MANIFEST_VERSION = 1
+_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.")
 
 from creator_base.config import Creator2Config
 from creator_base.context.multiscale_window import AssemblyPartState
@@ -147,6 +155,65 @@ def _cosine_vocab_logits(query: np.ndarray, e_vocab: np.ndarray, scale: float) -
     return (q_norm @ v_norm.T) * np.float32(scale)
 
 
+def compute_onnx_export_fingerprint(
+    model: Creator2Model,
+    *,
+    local_parts_export_len: int,
+    opset_version: int,
+    precision: str,
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint binding model weights, config & export args."""
+    h = hashlib.sha256()
+    meta = {
+        "v": _EXPORT_MANIFEST_VERSION,
+        "precision": precision.strip().lower(),
+        "local_parts_export_len": int(local_parts_export_len),
+        "opset_version": int(opset_version),
+        "d_model": int(model.cfg.backbone.d_model),
+        "num_vision_tokens": int(model.cfg.backbone.num_vision_tokens),
+        "num_global_blocks": int(model.cfg.backbone.num_global_blocks),
+        "max_recurrence": int(model.cfg.backbone.max_recurrence),
+        "num_anchors": int(model.cfg.heads.num_anchors),
+    }
+    h.update(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf8"))
+    for name, tensor in sorted(model.state_dict().items()):
+        if name.startswith(_AUX_HEAD_PREFIXES):
+            continue
+        arr = tensor.detach().cpu().contiguous().numpy()
+        h.update(name.encode("utf8"))
+        h.update(str(arr.shape).encode("utf8"))
+        h.update(arr.dtype.str.encode("utf8"))
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def _manifest_matches(manifest_path: Path, expected_fingerprint: str) -> bool:
+    if not manifest_path.is_file():
+        return False
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return False
+    return data.get("export_fingerprint") == expected_fingerprint
+
+
+def _write_manifest(manifest_path: Path, fingerprint: str, *, precision: str, opset_version: int, local_parts_export_len: int) -> None:
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "version": _EXPORT_MANIFEST_VERSION,
+                "precision": precision,
+                "opset_version": int(opset_version),
+                "local_parts_export_len": int(local_parts_export_len),
+                "export_fingerprint": fingerprint,
+            },
+            indent=2,
+        ),
+        encoding="utf8",
+    )
+
+
 class ORTCreator2Backend:
     """Pluggable ONNX Runtime backend executing the composable Creator 2 ONNX bundle."""
 
@@ -207,12 +274,31 @@ class ORTCreator2Backend:
         out_root = Path(export_dir)
         fp32_dir = out_root / "fp32"
         fp32_bundle = ExportedONNXBundle.from_dir(fp32_dir, int8=False)
-        if not (reuse_existing and all(p.is_file() for p in fp32_bundle.all_paths())):
+        fp32_fp = compute_onnx_export_fingerprint(
+            model,
+            local_parts_export_len=local_parts_export_len,
+            opset_version=opset_version,
+            precision="fp32",
+        )
+        fp32_manifest = fp32_dir / "export_manifest.json"
+        fp32_valid = (
+            reuse_existing
+            and all(p.is_file() for p in fp32_bundle.all_paths())
+            and _manifest_matches(fp32_manifest, fp32_fp)
+        )
+        if not fp32_valid:
             fp32_bundle = export_creator2_onnx_bundle(
                 model,
                 fp32_dir,
                 local_parts_export_len=local_parts_export_len,
                 opset_version=opset_version,
+            )
+            _write_manifest(
+                fp32_manifest,
+                fp32_fp,
+                precision="fp32",
+                opset_version=opset_version,
+                local_parts_export_len=local_parts_export_len,
             )
         save_onnx_runtime_meta(model, fp32_dir)
 
@@ -222,8 +308,28 @@ class ORTCreator2Backend:
         elif prec == "int8":
             int8_dir = out_root / "int8"
             int8_bundle = ExportedONNXBundle.from_dir(int8_dir, int8=True)
-            if not (reuse_existing and all(p.is_file() for p in int8_bundle.all_paths())):
+            int8_fp = compute_onnx_export_fingerprint(
+                model,
+                local_parts_export_len=local_parts_export_len,
+                opset_version=opset_version,
+                precision="int8",
+            )
+            int8_manifest = int8_dir / "export_manifest.json"
+            int8_valid = (
+                reuse_existing
+                and fp32_valid
+                and all(p.is_file() for p in int8_bundle.all_paths())
+                and _manifest_matches(int8_manifest, int8_fp)
+            )
+            if not int8_valid:
                 int8_bundle = quantize_onnx_bundle_int8(fp32_bundle, int8_dir)
+                _write_manifest(
+                    int8_manifest,
+                    int8_fp,
+                    precision="int8",
+                    opset_version=opset_version,
+                    local_parts_export_len=local_parts_export_len,
+                )
             save_onnx_runtime_meta(model, int8_dir)
             active_bundle = int8_bundle
         else:
@@ -316,14 +422,26 @@ class ORTCreator2Backend:
         global_tokens: np.ndarray,
         focus_query: np.ndarray,
         camera_params: np.ndarray,
-        anchor_uv: np.ndarray,
+        anchor_uv: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         f40 = np.asarray(feat_40x40, dtype=np.float32)
         if f40.ndim == 5:
+            if f40.shape[1] != 1:
+                raise NotImplementedError(
+                    f"Single-view ONNX vision_foveation supports V=1 only; got V={f40.shape[1]}"
+                )
             f40 = f40[:, 0]
         cam = np.asarray(camera_params, dtype=np.float32)
         if cam.ndim == 3:
+            if cam.shape[1] != 1:
+                raise NotImplementedError(
+                    f"Single-view ONNX vision_foveation supports V=1 camera_params only; got V={cam.shape[1]}"
+                )
             cam = cam[:, 0]
+        if anchor_uv is None:
+            uv = np.full((f40.shape[0], 2), UNANCHORED_UV_SENTINEL, dtype=np.float32)
+        else:
+            uv = np.asarray(anchor_uv, dtype=np.float32)
         outs = self.sess_fovea.run(
             None,
             {
@@ -331,7 +449,7 @@ class ORTCreator2Backend:
                 "global_tokens": np.asarray(global_tokens, dtype=np.float32),
                 "focus_query": np.asarray(focus_query, dtype=np.float32),
                 "camera_params": cam,
-                "anchor_uv": np.asarray(anchor_uv, dtype=np.float32),
+                "anchor_uv": uv,
             },
         )
         return outs[0], outs[1]
@@ -427,7 +545,7 @@ class ORTCreator2Backend:
             uv_np = (
                 np.asarray(anchor_uv, dtype=np.float32)
                 if anchor_uv is not None
-                else np.zeros((B, 2), dtype=np.float32)
+                else np.full((B, 2), UNANCHORED_UV_SENTINEL, dtype=np.float32)
             )
             vis_np, _ = self.foveate_vision(feat_40x40, global_tokens, fq_np, cam_np, uv_np)
         else:
@@ -562,6 +680,11 @@ class ORTCreator2Backend:
             raise NotImplementedError(
                 "Dual-stream current_render_pyramid is not yet part of the 4-package ONNX bundle."
             )
+        if cached_pyramid is not None and int(cached_pyramid.feat_40x40.shape[1]) != 1:
+            raise NotImplementedError(
+                f"Single-view ONNX vision_foveation supports V=1 cached_pyramid only; "
+                f"got V={int(cached_pyramid.feat_40x40.shape[1])}"
+            )
         out_dev = torch.device(device) if device is not None else local_e_part.device
         feat_40 = cached_pyramid.feat_40x40.detach().cpu().numpy() if cached_pyramid is not None else None
         glob_t = cached_pyramid.global_tokens.detach().cpu().numpy() if cached_pyramid is not None else None
@@ -677,7 +800,7 @@ def make_benchmark_step_inputs(
         "global_feat": rng.standard_normal((1, cfg.mesh2token.global_feat_dim)).astype(np.float32),
         "image_640": rng.standard_normal((1, 3, cfg.vision.image_size, cfg.vision.image_size)).astype(np.float32),
         "camera_params": rng.standard_normal((1, cfg.vision.camera_param_dim)).astype(np.float32),
-        "anchor_uv": np.zeros((1, 2), dtype=np.float32),
+        "anchor_uv": np.full((1, 2), UNANCHORED_UV_SENTINEL, dtype=np.float32),
         "macro_e_part": rng.standard_normal((1, n_macro, d)).astype(np.float32),
         "macro_meta": rng.standard_normal((1, n_macro, cfg.backbone.macro_meta_dim)).astype(np.float32),
         "macro_mask": np.ones((1, n_macro), dtype=bool),

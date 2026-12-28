@@ -79,8 +79,14 @@ class Creator2AssemblyEngine:
         self.last_step_diagnostics: dict[str, object] = {}
 
     def _run_forward_step(self, **kwargs):
-        """Dispatch single-step forward to pluggable ORT backend when attached, else PyTorch."""
-        if self.inference_backend is not None and kwargs.get("current_render_pyramid") is None:
+        """Dispatch single-step forward to pluggable ORT backend when attached & compatible, else PyTorch."""
+        cached_pyr = kwargs.get("cached_pyramid")
+        single_view_ok = cached_pyr is None or int(cached_pyr.feat_40x40.shape[1]) == 1
+        if (
+            self.inference_backend is not None
+            and kwargs.get("current_render_pyramid") is None
+            and single_view_ok
+        ):
             out = self.inference_backend.forward_step(device=self.device, **kwargs)
             self.last_step_diagnostics["backend_timings_ms"] = dict(
                 getattr(self.inference_backend, "last_timings_ms", {})

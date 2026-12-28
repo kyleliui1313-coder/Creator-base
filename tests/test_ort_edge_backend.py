@@ -134,3 +134,117 @@ def test_pluggable_ort_backend_inside_assembly_engine(tmp_path):
     metrics = engine.verifier.evaluate_assembly(res.parts)
     assert metrics.zero_penetration
     assert metrics.single_connected
+
+
+def test_ort_visual_unanchored_full_coverage_parity_and_multiview_guard(tmp_path):
+    """When anchor_uv=None, ORT must use full-coverage sentinel (>1.5) matching PyTorch to <1e-4."""
+    pytest.importorskip("onnxruntime")
+    torch.manual_seed(123)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    ort_be = ORTCreator2Backend.from_model(
+        model, tmp_path / "vis_parity", precision="fp32", provider="cpu", local_parts_export_len=8
+    )
+    inp = make_benchmark_step_inputs(cfg, local_parts_len=8, vocab_size=32, seed=99)
+    with torch.no_grad():
+        img = torch.from_numpy(inp["image_640"])
+        pyr = model.vision_stem.encode_pyramid(img)
+        cam = torch.from_numpy(inp["camera_params"]).unsqueeze(1)
+        out_pt = model.forward_step(
+            macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+            macro_meta=torch.from_numpy(inp["macro_meta"]),
+            macro_mask=torch.from_numpy(inp["macro_mask"]),
+            local_e_part=torch.from_numpy(inp["local_e_part"]),
+            local_meta=torch.from_numpy(inp["local_meta"]),
+            local_pos_mm=torch.from_numpy(inp["local_pos_mm"]),
+            local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+            local_mask=torch.from_numpy(inp["local_mask"]),
+            local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+            e_vocab=torch.from_numpy(inp["e_vocab"]),
+            cached_pyramid=pyr,
+            camera_params=cam,
+            anchor_uv=None,
+            mode_id=torch.from_numpy(inp["mode_id"]),
+            num_loops=2,
+        )
+        out_ort = ort_be.forward_step(
+            macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+            macro_meta=torch.from_numpy(inp["macro_meta"]),
+            macro_mask=torch.from_numpy(inp["macro_mask"]),
+            local_e_part=torch.from_numpy(inp["local_e_part"]),
+            local_meta=torch.from_numpy(inp["local_meta"]),
+            local_pos_mm=torch.from_numpy(inp["local_pos_mm"]),
+            local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+            local_mask=torch.from_numpy(inp["local_mask"]),
+            local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+            e_vocab=torch.from_numpy(inp["e_vocab"]),
+            cached_pyramid=pyr,
+            camera_params=cam,
+            anchor_uv=None,
+            mode_id=torch.from_numpy(inp["mode_id"]),
+            num_loops=2,
+        )
+    assert np.max(np.abs(out_ort.actions.focus_logits.numpy() - out_pt.actions.focus_logits.numpy())) < 1e-4
+    assert np.max(np.abs(out_ort.actions.vocab_logits.numpy() - out_pt.actions.vocab_logits.numpy())) < 1e-4
+
+    # Multi-view (V=4) must fail explicitly rather than silently truncating to view 0
+    mv_f40 = np.repeat(pyr.feat_40x40.numpy(), 4, axis=1)
+    with pytest.raises(NotImplementedError, match="V=1"):
+        ort_be.foveate_vision(
+            mv_f40,
+            pyr.global_tokens.numpy(),
+            np.zeros((1, cfg.backbone.d_model), dtype=np.float32),
+            inp["camera_params"],
+            None,
+        )
+
+
+def test_ort_reuse_existing_invalidates_on_weight_change(tmp_path):
+    """reuse_existing=True must check weight fingerprint and re-export when weights change."""
+    pytest.importorskip("onnxruntime")
+    cfg = Creator2Config()
+    torch.manual_seed(1)
+    model_a = Creator2Model(cfg).eval()
+    torch.manual_seed(2)
+    model_b = Creator2Model(cfg).eval()
+
+    export_dir = tmp_path / "shared_cache"
+    ORTCreator2Backend.from_model(
+        model_a, export_dir, precision="fp32", reuse_existing=True, local_parts_export_len=8
+    )
+    be_b = ORTCreator2Backend.from_model(
+        model_b, export_dir, precision="fp32", reuse_existing=True, local_parts_export_len=8
+    )
+
+    inp = make_benchmark_step_inputs(cfg, local_parts_len=8, vocab_size=16, seed=5)
+    with torch.no_grad():
+        out_b_pt = model_b.forward_step(
+            macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+            macro_meta=torch.from_numpy(inp["macro_meta"]),
+            macro_mask=torch.from_numpy(inp["macro_mask"]),
+            local_e_part=torch.from_numpy(inp["local_e_part"]),
+            local_meta=torch.from_numpy(inp["local_meta"]),
+            local_pos_mm=torch.from_numpy(inp["local_pos_mm"]),
+            local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+            local_mask=torch.from_numpy(inp["local_mask"]),
+            local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+            e_vocab=torch.from_numpy(inp["e_vocab"]),
+            mode_id=torch.from_numpy(inp["mode_id"]),
+            num_loops=1,
+        )
+        out_b_ort = be_b.forward_step(
+            macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+            macro_meta=torch.from_numpy(inp["macro_meta"]),
+            macro_mask=torch.from_numpy(inp["macro_mask"]),
+            local_e_part=torch.from_numpy(inp["local_e_part"]),
+            local_meta=torch.from_numpy(inp["local_meta"]),
+            local_pos_mm=torch.from_numpy(inp["local_pos_mm"]),
+            local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+            local_mask=torch.from_numpy(inp["local_mask"]),
+            local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+            e_vocab=torch.from_numpy(inp["e_vocab"]),
+            mode_id=torch.from_numpy(inp["mode_id"]),
+            num_loops=1,
+        )
+    assert np.allclose(out_b_ort.actions.focus_logits.numpy(), out_b_pt.actions.focus_logits.numpy(), atol=1e-4)
+    assert np.allclose(out_b_ort.actions.vocab_logits.numpy(), out_b_pt.actions.vocab_logits.numpy(), atol=1e-3)
