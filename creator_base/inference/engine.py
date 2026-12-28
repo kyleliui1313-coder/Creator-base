@@ -65,6 +65,7 @@ class Creator2AssemblyEngine:
         vocab: DynamicPartVocab,
         verifier: PhysicsVerifier | None = None,
         device: str = "cpu",
+        inference_backend: Any | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
@@ -72,9 +73,26 @@ class Creator2AssemblyEngine:
         self.verifier = verifier or PhysicsVerifier(model.cfg.verifier)
         if self.vocab.connector is not None:
             self.verifier.bind_connector_vocab(self.vocab)
+        self.inference_backend = inference_backend
         self.action_queue = AsyncAssemblyQueue()
         self.last_placement_source: str | None = None
         self.last_step_diagnostics: dict[str, object] = {}
+
+    def _run_forward_step(self, **kwargs):
+        """Dispatch single-step forward to pluggable ORT backend when attached & compatible, else PyTorch."""
+        cached_pyr = kwargs.get("cached_pyramid")
+        single_view_ok = cached_pyr is None or int(cached_pyr.feat_40x40.shape[1]) == 1
+        if (
+            self.inference_backend is not None
+            and kwargs.get("current_render_pyramid") is None
+            and single_view_ok
+        ):
+            out = self.inference_backend.forward_step(device=self.device, **kwargs)
+            self.last_step_diagnostics["backend_timings_ms"] = dict(
+                getattr(self.inference_backend, "last_timings_ms", {})
+            )
+            return out
+        return self.model.forward_step(**kwargs)
 
     def connector_pose(self, parent: AssemblyPartState, child: VocabPartEntry):
         """Map a cached local stud/socket proposal into the parent's world frame."""
@@ -843,7 +861,7 @@ class Creator2AssemblyEngine:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
 
         e_vocab = self.vocab.e_vocab.to(self.device)
-        adj = self.verifier.build_contact_graph(parts)
+        adj = self.verifier.sync_contact_graph(parts)
 
         if cached_pyramid is None:
             step_mode_id = torch.zeros(1, dtype=torch.long, device=self.device)
@@ -864,7 +882,7 @@ class Creator2AssemblyEngine:
                 current_step=step_id,
                 device=self.device,
             )
-            seed_out = self.model.forward_step(
+            seed_out = self._run_forward_step(
                 macro_e_part=empty_ctx.macro_e_part,
                 macro_meta=empty_ctx.macro_meta,
                 macro_mask=empty_ctx.macro_mask,
@@ -900,6 +918,7 @@ class Creator2AssemblyEngine:
                 subassembly_id=subassembly_id,
             )
             parts.append(seed_part)
+            self.verifier.notify_contact_graph_append(parts, 0, [])
             critic = tuple(float(x) for x in seed_out.actions.critic_scores[0].cpu().tolist())
             ir = AssemblyActionIR(
                 step_id=step_id,
@@ -929,7 +948,7 @@ class Creator2AssemblyEngine:
             device=self.device,
         )
 
-        out = self.model.forward_step(
+        out = self._run_forward_step(
             macro_e_part=ctx.macro_e_part,
             macro_meta=ctx.macro_meta,
             macro_mask=ctx.macro_mask,
@@ -968,7 +987,7 @@ class Creator2AssemblyEngine:
                     current_step=step_id,
                     device=self.device,
                 )
-                out = self.model.forward_step(
+                out = self._run_forward_step(
                     macro_e_part=ctx.macro_e_part,
                     macro_meta=ctx.macro_meta,
                     macro_mask=ctx.macro_mask,
@@ -1042,6 +1061,7 @@ class Creator2AssemblyEngine:
             metrics = self.verifier.evaluate_assembly(remaining)
             if metrics.single_connected and metrics.zero_penetration:
                 removed = parts.pop(parent_scene_idx)
+                self.verifier.notify_contact_graph_remove(parts, parent_scene_idx)
                 ir = AssemblyActionIR(
                     step_id=step_id,
                     subassembly_id=subassembly_id,
@@ -1085,6 +1105,9 @@ class Creator2AssemblyEngine:
                     metrics = self.verifier.evaluate_assembly(trial)
                     if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
                         parts[parent_scene_idx] = cand_part
+                        self.verifier.notify_contact_graph_replace(
+                            parts, parent_scene_idx, check.support_indices
+                        )
                         ir = AssemblyActionIR(
                             step_id=step_id,
                             subassembly_id=cand_part.subassembly_id,
@@ -1128,9 +1151,24 @@ class Creator2AssemblyEngine:
                         trial.append(cand_part)
                         metrics = self.verifier.evaluate_assembly(trial)
                         if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
+                            old_to_new: dict[int, int] = {}
+                            new_i = 0
+                            for old_i in range(len(parts)):
+                                if old_i not in ignore_set:
+                                    old_to_new[old_i] = new_i
+                                    new_i += 1
+                            mapped_supports = [
+                                old_to_new[int(si)]
+                                for si in check.support_indices
+                                if int(si) in old_to_new
+                            ]
                             for rm_idx in sorted(ignore_set, reverse=True):
                                 parts.pop(rm_idx)
+                                self.verifier.notify_contact_graph_remove(parts, rm_idx)
                             parts.append(cand_part)
+                            self.verifier.notify_contact_graph_append(
+                                parts, len(parts) - 1, mapped_supports
+                            )
                             ir = AssemblyActionIR(
                                 step_id=step_id,
                                 subassembly_id=cand_part.subassembly_id,
@@ -1246,6 +1284,7 @@ class Creator2AssemblyEngine:
                     pair_is_compatible = True
 
             parts.append(cand_part)
+            self.verifier.notify_contact_graph_append(parts, len(parts) - 1, check.support_indices)
             marked_occ = False
             if (
                 occupied_ports is not None
@@ -1650,7 +1689,7 @@ class Creator2AssemblyEngine:
             return emitted, critic
 
         e_vocab = self.vocab.e_vocab.to(self.device)
-        adj = self.verifier.build_contact_graph(parts)
+        adj = self.verifier.sync_contact_graph(parts)
         ctx = build_multiscale_context(
             parts=parts,
             e_vocab=e_vocab,
@@ -1661,7 +1700,7 @@ class Creator2AssemblyEngine:
             current_step=start_step_id,
             device=self.device,
         )
-        out = self.model.forward_step(
+        out = self._run_forward_step(
             macro_e_part=ctx.macro_e_part,
             macro_meta=ctx.macro_meta,
             macro_mask=ctx.macro_mask,
@@ -1721,6 +1760,7 @@ class Creator2AssemblyEngine:
                 break
             cand_part.grounded = check.grounded
             parts.append(cand_part)
+            self.verifier.notify_contact_graph_append(parts, len(parts) - 1, check.support_indices)
             deps = [parts[i].step_placed for i in check.support_indices]
             ir_k = AssemblyActionIR(
                 step_id=step_k,
@@ -1779,11 +1819,13 @@ class Creator2AssemblyEngine:
         adaptive search (including Top-A angle modes), optional diversity decoding, and
         multi-view / dual-stream vision conditioning.
         """
-        cached_pyramid = (
-            self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
-            if reference_image is not None
-            else None
-        )
+        if reference_image is not None:
+            if self.inference_backend is not None and reference_image.ndim == 4:
+                cached_pyramid = self.inference_backend.encode_vision_pyramid_cached(reference_image)
+            else:
+                cached_pyramid = self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
+        else:
+            cached_pyramid = None
         cam_dev = camera_params.to(self.device) if camera_params is not None else None
         cur_cam_dev = (
             current_camera_params.to(self.device)
