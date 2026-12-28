@@ -26,7 +26,6 @@ import torch
 from PIL import Image
 
 from creator_base.geometry.mesh_io import TriangleMesh
-from creator_base.train.omr_steps import ldraw_color_to_semantic_role
 
 CAMERA_TRANS_SCALE_MM: float = 500.0
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
@@ -108,6 +107,8 @@ def ldraw_color_to_rgb(color_id: int | None, color_role: int = 0) -> tuple[int, 
     if color_id is not None and int(color_id) in LDRAW_COLOR_RGB:
         return LDRAW_COLOR_RGB[int(color_id)]
     if color_id is not None:
+        from creator_base.train.omr_steps import ldraw_color_to_semantic_role
+
         role = ldraw_color_to_semantic_role(int(color_id))
         return SEMANTIC_ROLE_RGB.get(role, (170, 174, 180))
     return SEMANTIC_ROLE_RGB.get(int(color_role) % 8, (170, 174, 180))
@@ -199,6 +200,25 @@ def decode_camera_params_16d(
     cx = float(p[14]) * float(width)
     cy = float(p[15]) * float(height)
     return R_cam, t_cam_mm, fx, fy, cx, cy
+
+
+def camera_from_params_16d(
+    params: np.ndarray,
+    width: int = 640,
+    height: int = 640,
+) -> CameraView:
+    """Reconstruct a `CameraView` directly from a normalized 16D camera descriptor."""
+    R_cam, t_cam_mm, fx, fy, cx, cy = decode_camera_params_16d(params, width=width, height=height)
+    return CameraView(
+        R_cam=R_cam,
+        t_cam_mm=t_cam_mm,
+        fx=fx,
+        fy=fy,
+        cx=cx,
+        cy=cy,
+        width=int(width),
+        height=int(height),
+    )
 
 
 def transform_camera_params_se3(
@@ -436,6 +456,13 @@ def _rasterize_chunk_zbuffer(
             t_flat[flat[closer]] = tidx_t[closer]
 
     big = valid & (~tiny)
+    if np.any(big):
+        # Pre-compute 2D signed triangle areas once per triangle so edge-on / zero-area
+        # triangles are culled BEFORE expanding bounding-box pixels.
+        denom_all = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        big = big & (np.abs(denom_all) > 1e-6)
+    else:
+        denom_all = None
     big_ids = np.flatnonzero(big)
     if len(big_ids) == 0:
         return
@@ -467,6 +494,20 @@ def _rasterize_chunk_zbuffer(
         if total_p <= 0:
             continue
 
+        # Pre-compute per-triangle inverse area and barycentric linear edge slopes once per triangle
+        # instead of repeating division & edge deltas across every bounding-box pixel.
+        ax_t = x0[sel]
+        ay_t = y0[sel]
+        bx_t = x1[sel]
+        by_t = y1[sel]
+        cx_t = x2[sel]
+        cy_t = y2[sel]
+        inv_d_t = (1.0 / denom_all[sel]).astype(np.float32)  # type: ignore[index]
+        a0_t = (by_t - cy_t) * inv_d_t
+        b0_t = (cx_t - bx_t) * inv_d_t
+        a1_t = (cy_t - ay_t) * inv_d_t
+        b1_t = (ax_t - cx_t) * inv_d_t
+
         rep_tri = np.repeat(np.arange(len(sel), dtype=np.int32), c_area)
         offsets = np.arange(total_p, dtype=np.int64) - np.repeat(
             np.cumsum(c_area) - c_area, c_area
@@ -476,31 +517,11 @@ def _rasterize_chunk_zbuffer(
         px = c_xmin[rep_tri] + local_x
         py = c_ymin[rep_tri] + local_y
 
-        px_f = px.astype(np.float32) + 0.5
-        py_f = py.astype(np.float32) + 0.5
+        dx = (px.astype(np.float32) + 0.5) - cx_t[rep_tri]
+        dy = (py.astype(np.float32) + 0.5) - cy_t[rep_tri]
 
-        ax = x0[sel][rep_tri]
-        ay = y0[sel][rep_tri]
-        bx = x1[sel][rep_tri]
-        by = y1[sel][rep_tri]
-        cx = x2[sel][rep_tri]
-        cy = y2[sel][rep_tri]
-
-        denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        nz = np.abs(denom) > 1e-6
-        if not np.any(nz):
-            continue
-
-        px = px[nz]
-        py = py[nz]
-        px_f = px_f[nz]
-        py_f = py_f[nz]
-        ax, ay, bx, by, cx, cy = ax[nz], ay[nz], bx[nz], by[nz], cx[nz], cy[nz]
-        inv_d = 1.0 / denom[nz]
-        rt = rep_tri[nz]
-
-        w0 = ((by - cy) * (px_f - cx) + (cx - bx) * (py_f - cy)) * inv_d
-        w1 = ((cy - ay) * (px_f - cx) + (ax - cx) * (py_f - cy)) * inv_d
+        w0 = a0_t[rep_tri] * dx + b0_t[rep_tri] * dy
+        w1 = a1_t[rep_tri] * dx + b1_t[rep_tri] * dy
         w2 = 1.0 - w0 - w1
 
         inside = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
@@ -510,8 +531,7 @@ def _rasterize_chunk_zbuffer(
         px = px[inside]
         py = py[inside]
         w0, w1, w2 = w0[inside], w1[inside], w2[inside]
-        rt = rt[inside]
-        sel_idx = sel[rt]
+        sel_idx = sel[rep_tri[inside]]
 
         # Perspective-correct-like linear z interpolation (accurate under narrow 40-deg FOV)
         z_val = (w0 * z0[sel_idx] + w1 * z1[sel_idx] + w2 * z2[sel_idx]).astype(np.float32)
@@ -526,9 +546,64 @@ def _rasterize_chunk_zbuffer(
         z_c = z_val[closer]
         tri_c = tri_indices[sel_idx[closer]]
 
-        ord_z = np.argsort(-z_c)
-        z_flat[flat_c[ord_z]] = z_c[ord_z]
-        t_flat[flat_c[ord_z]] = tri_c[ord_z]
+        if len(flat_c) > 1:
+            ord_z = np.argsort(-z_c)
+            z_flat[flat_c[ord_z]] = z_c[ord_z]
+            t_flat[flat_c[ord_z]] = tri_c[ord_z]
+        else:
+            z_flat[flat_c] = z_c
+            t_flat[flat_c] = tri_c
+
+
+@dataclass
+class PackedSceneGeometry:
+    """Pre-concatenated scene geometry reused across multi-view renders without copying."""
+
+    vertices: np.ndarray      # [V, 3] float32 unique vertices across all parts
+    faces: np.ndarray         # [F, 3] int32 shifted vertex indices
+    tri_part_id: np.ndarray   # [F] int32 owning part index per triangle
+    tri_base_rgb: np.ndarray  # [F, 3] float32 per-triangle base RGB [0..255]
+    num_parts: int
+
+
+def pack_scene_geometry(
+    part_meshes_world: Sequence[TriangleMesh],
+    part_colors_rgb: Sequence[tuple[int, int, int]],
+) -> PackedSceneGeometry:
+    """Concatenate per-part meshes once into a flat vertex/face representation for fast rendering."""
+    all_verts: list[np.ndarray] = []
+    all_faces: list[np.ndarray] = []
+    all_pid: list[np.ndarray] = []
+    all_col: list[np.ndarray] = []
+    v_offset = 0
+    for p_idx, mesh in enumerate(part_meshes_world):
+        if len(mesh.faces) == 0 or len(mesh.vertices) == 0:
+            continue
+        verts = np.asarray(mesh.vertices, dtype=np.float32)
+        faces = np.asarray(mesh.faces, dtype=np.int32)
+        all_verts.append(verts)
+        all_faces.append(faces + v_offset)
+        v_offset += int(verts.shape[0])
+        n_f = int(faces.shape[0])
+        all_pid.append(np.full(n_f, p_idx, dtype=np.int32))
+        rgb_f = np.asarray(part_colors_rgb[p_idx], dtype=np.float32)
+        all_col.append(np.broadcast_to(rgb_f, (n_f, 3)).copy())
+
+    if not all_faces:
+        return PackedSceneGeometry(
+            vertices=np.zeros((0, 3), dtype=np.float32),
+            faces=np.zeros((0, 3), dtype=np.int32),
+            tri_part_id=np.zeros((0,), dtype=np.int32),
+            tri_base_rgb=np.zeros((0, 3), dtype=np.float32),
+            num_parts=len(part_meshes_world),
+        )
+    return PackedSceneGeometry(
+        vertices=np.concatenate(all_verts, axis=0),
+        faces=np.concatenate(all_faces, axis=0),
+        tri_part_id=np.concatenate(all_pid, axis=0),
+        tri_base_rgb=np.concatenate(all_col, axis=0),
+        num_parts=len(part_meshes_world),
+    )
 
 
 def rasterize_assembly_view(
@@ -541,6 +616,7 @@ def rasterize_assembly_view(
     seam_darken: float = 0.62,
     domain_rand: DomainRandomizationConfig | None = None,
     rng: np.random.Generator | None = None,
+    packed_scene: PackedSceneGeometry | None = None,
 ) -> RenderResult:
     """Render an assembled 3D scene from `camera` with pure NumPy Z-buffer + brick seam outlines.
 
@@ -548,7 +624,8 @@ def rasterize_assembly_view(
     16D `camera_params`, and occlusion-verified `(part_uv, part_vis, part_visible_px)`.
     """
     W, H = int(camera.width), int(camera.height)
-    n_parts = len(part_meshes_world)
+    packed = packed_scene if packed_scene is not None else pack_scene_geometry(part_meshes_world, part_colors_rgb)
+    n_parts = packed.num_parts
     dr = domain_rand or DomainRandomizationConfig(enabled=False)
 
     bg = np.array(dr.bg_rgb_base, dtype=np.float32)
@@ -558,49 +635,35 @@ def rasterize_assembly_view(
     z_buf = np.full((H, W), np.inf, dtype=np.float32)
     tri_buf = np.full((H, W), -1, dtype=np.int32)
 
-    # Concatenate all parts into one flat triangle array for vectorized projection & shading
-    all_v0: list[np.ndarray] = []
-    all_v1: list[np.ndarray] = []
-    all_v2: list[np.ndarray] = []
-    all_pid: list[np.ndarray] = []
-    all_col: list[np.ndarray] = []
-    for p_idx, mesh in enumerate(part_meshes_world):
-        if len(mesh.faces) == 0:
-            continue
-        verts = mesh.vertices.astype(np.float32, copy=False)
-        faces = mesh.faces
-        all_v0.append(verts[faces[:, 0]])
-        all_v1.append(verts[faces[:, 1]])
-        all_v2.append(verts[faces[:, 2]])
-        n_f = int(faces.shape[0])
-        all_pid.append(np.full(n_f, p_idx, dtype=np.int32))
-        rgb_f = np.asarray(part_colors_rgb[p_idx], dtype=np.float32)
-        all_col.append(np.broadcast_to(rgb_f, (n_f, 3)).copy())
-
-    if all_v0:
-        v0 = np.concatenate(all_v0, axis=0)
-        v1 = np.concatenate(all_v1, axis=0)
-        v2 = np.concatenate(all_v2, axis=0)
-        tri_part_id = np.concatenate(all_pid, axis=0)
-        tri_base_rgb = np.concatenate(all_col, axis=0)
+    if len(packed.faces) > 0:
+        faces = packed.faces
+        tri_part_id = packed.tri_part_id
+        tri_base_rgb = packed.tri_base_rgb
 
         R = camera.R_cam.astype(np.float32)
         t = camera.t_cam_mm.astype(np.float32)
-        c0 = v0 @ R.T + t[None, :]
-        c1 = v1 @ R.T + t[None, :]
-        c2 = v2 @ R.T + t[None, :]
+        # Transform & project each unique vertex ONCE instead of 3x per triangle face.
+        verts_cam = packed.vertices @ R.T + t[None, :]
+        vz = verts_cam[:, 2]
+        v_front = vz > 1.0
 
-        # Keep triangles strictly in front of camera near plane
-        front = (c0[:, 2] > 1.0) & (c1[:, 2] > 1.0) & (c2[:, 2] > 1.0)
+        f0 = faces[:, 0]
+        f1 = faces[:, 1]
+        f2 = faces[:, 2]
+        front = v_front[f0] & v_front[f1] & v_front[f2]
+
         if np.any(front):
+            inv_z = np.where(v_front, 1.0 / np.where(v_front, vz, 1.0), 0.0)
+            vx_px = (camera.fx * (verts_cam[:, 0] * inv_z) + camera.cx).astype(np.float32)
+            vy_px = (camera.fy * (verts_cam[:, 1] * inv_z) + camera.cy).astype(np.float32)
+
             f_idx = np.flatnonzero(front).astype(np.int32)
-            c0f, c1f, c2f = c0[f_idx], c1[f_idx], c2[f_idx]
-            x0 = camera.fx * (c0f[:, 0] / c0f[:, 2]) + camera.cx
-            y0 = camera.fy * (c0f[:, 1] / c0f[:, 2]) + camera.cy
-            x1 = camera.fx * (c1f[:, 0] / c1f[:, 2]) + camera.cx
-            y1 = camera.fy * (c1f[:, 1] / c1f[:, 2]) + camera.cy
-            x2 = camera.fx * (c2f[:, 0] / c2f[:, 2]) + camera.cx
-            y2 = camera.fy * (c2f[:, 1] / c2f[:, 2]) + camera.cy
+            i0 = f0[f_idx]
+            i1 = f1[f_idx]
+            i2 = f2[f_idx]
+            x0, y0, z0 = vx_px[i0], vy_px[i0], vz[i0]
+            x1, y1, z1 = vx_px[i1], vy_px[i1], vz[i1]
+            x2, y2, z2 = vx_px[i2], vy_px[i2], vz[i2]
 
             # Screen frustum cull
             on_screen = (
@@ -614,13 +677,13 @@ def rasterize_assembly_view(
                 _rasterize_chunk_zbuffer(
                     x0[on_screen],
                     y0[on_screen],
-                    c0f[on_screen, 2],
+                    z0[on_screen],
                     x1[on_screen],
                     y1[on_screen],
-                    c1f[on_screen, 2],
+                    z1[on_screen],
                     x2[on_screen],
                     y2[on_screen],
-                    c2f[on_screen, 2],
+                    z2[on_screen],
                     f_vis,
                     z_buf,
                     tri_buf,
@@ -628,7 +691,8 @@ def rasterize_assembly_view(
                     H,
                 )
 
-        # Compute 3-point + hemisphere double-sided plastic shading per visible triangle
+        # Compute 3-point + hemisphere double-sided plastic shading ONLY for Z-buffer-visible
+        # triangles (typically 1%-5% of total scene faces; mathematically bit-identical output).
         light_dir = np.array([0.42, -0.75, -0.51], dtype=np.float32)  # camera-space top-right key light
         if dr.enabled and rng is not None and dr.light_azimuth_jitter_deg > 0.0:
             ang = np.deg2rad(float(rng.uniform(-dr.light_azimuth_jitter_deg, dr.light_azimuth_jitter_deg)))
@@ -639,30 +703,37 @@ def rasterize_assembly_view(
         fill_dir = np.array([-0.60, -0.35, -0.72], dtype=np.float32)
         fill_dir = fill_dir / max(float(np.linalg.norm(fill_dir)), 1e-6)
 
-        e1 = c1 - c0
-        e2 = c2 - c0
-        fn = np.cross(e1, e2)
-        fn_norm = np.linalg.norm(fn, axis=1, keepdims=True)
-        fn = fn / np.where(fn_norm > 1e-8, fn_norm, 1.0)
-        # Double-sided diffuse + subtle specular sheen (non-watertight LDraw shells have mixed winding)
-        ndotl = np.abs(fn @ light_dir)
-        ndotf = np.abs(fn @ fill_dir)
-        # Hemisphere sky/ground tint based on camera-up (-Y_cam)
-        hemi = 0.5 * (1.0 - fn[:, 1])
-        intensity = 0.28 + 0.14 * hemi + 0.56 * ndotl + 0.16 * ndotf
-        # Subtle specular highlight along half-vector toward camera (-Z_cam)
-        view_dir = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-        half_vec = light_dir + view_dir
-        half_vec = half_vec / max(float(np.linalg.norm(half_vec)), 1e-6)
-        spec = np.power(np.abs(fn @ half_vec), 24.0) * 28.0
-        tri_shaded_rgb = np.clip(tri_base_rgb * intensity[:, None] + spec[:, None], 0.0, 255.0)
-
         rgb_f = np.broadcast_to(bg, (H, W, 3)).copy()
         part_id_buf = np.full((H, W), -1, dtype=np.int32)
         hit = tri_buf >= 0
         if np.any(hit):
             hit_t = tri_buf[hit]
-            rgb_f[hit] = tri_shaded_rgb[hit_t]
+            vis_tris, inv_vis = np.unique(hit_t, return_inverse=True)
+            vc0 = verts_cam[f0[vis_tris]]
+            vc1 = verts_cam[f1[vis_tris]]
+            vc2 = verts_cam[f2[vis_tris]]
+
+            e1 = vc1 - vc0
+            e2 = vc2 - vc0
+            fn = np.cross(e1, e2)
+            fn_norm = np.linalg.norm(fn, axis=1, keepdims=True)
+            fn = fn / np.where(fn_norm > 1e-8, fn_norm, 1.0)
+            # Double-sided diffuse + subtle specular sheen (non-watertight LDraw shells have mixed winding)
+            ndotl = np.abs(fn @ light_dir)
+            ndotf = np.abs(fn @ fill_dir)
+            # Hemisphere sky/ground tint based on camera-up (-Y_cam)
+            hemi = 0.5 * (1.0 - fn[:, 1])
+            intensity = 0.28 + 0.14 * hemi + 0.56 * ndotl + 0.16 * ndotf
+            # Subtle specular highlight along half-vector toward camera (-Z_cam)
+            view_dir = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+            half_vec = light_dir + view_dir
+            half_vec = half_vec / max(float(np.linalg.norm(half_vec)), 1e-6)
+            spec = np.power(np.abs(fn @ half_vec), 24.0) * 28.0
+            vis_shaded_rgb = np.clip(
+                tri_base_rgb[vis_tris] * intensity[:, None] + spec[:, None], 0.0, 255.0
+            )
+
+            rgb_f[hit] = vis_shaded_rgb[inv_vis]
             part_id_buf[hit] = tri_part_id[hit_t]
 
             # Crisp LEGO brick seam outlines & silhouette edge darkening (~3 ms)
@@ -730,11 +801,10 @@ def render_assembly_multiview(
     rng: np.random.Generator | None = None,
 ) -> list[RenderResult]:
     """Render `num_views` canonical views of an assembled 3D model."""
-    all_verts = [m.vertices for m in part_meshes_world if len(m.vertices) > 0]
-    if all_verts:
-        cat_v = np.concatenate(all_verts, axis=0)
-        lo = cat_v.min(axis=0)
-        hi = cat_v.max(axis=0)
+    packed = pack_scene_geometry(part_meshes_world, part_colors_rgb)
+    if len(packed.vertices) > 0:
+        lo = packed.vertices.min(axis=0)
+        hi = packed.vertices.max(axis=0)
     else:
         lo = np.array([-20.0, 0.0, -20.0], dtype=np.float32)
         hi = np.array([20.0, 40.0, 20.0], dtype=np.float32)
@@ -760,6 +830,7 @@ def render_assembly_multiview(
             min_visible_px=min_visible_px,
             domain_rand=domain_rand,
             rng=rng,
+            packed_scene=packed,
         )
         for cam in cameras
     ]
