@@ -275,6 +275,24 @@ class ExportedONNXBundle:
             self.contact_head,
         )
 
+    def total_size_bytes(self) -> int:
+        return sum(p.stat().st_size for p in self.all_paths() if p.is_file())
+
+    @classmethod
+    def from_dir(cls, directory: str | Path, *, int8: bool = False) -> "ExportedONNXBundle":
+        """Load an ExportedONNXBundle from an existing directory."""
+        d = Path(directory)
+        suf = "_int8.onnx" if int8 else ".onnx"
+        return cls(
+            part_encoder=d / f"part_encoder{suf}",
+            vision_encoder=d / f"vision_encoder{suf}",
+            vision_foveation=d / f"vision_foveation{suf}",
+            assembly_prelude=d / f"assembly_prelude{suf}",
+            assembly_core=d / f"assembly_core{suf}",
+            assembly_coda_heads=d / f"assembly_coda_heads{suf}",
+            contact_head=d / f"contact_head{suf}",
+        )
+
 
 def _export_single(
     module: nn.Module,
@@ -605,3 +623,36 @@ def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path
         assembly_coda_heads=_q(bundle.assembly_coda_heads),
         contact_head=_q(bundle.contact_head),
     )
+
+
+@torch.no_grad()
+def save_onnx_runtime_meta(model: Creator2Model, output_dir: str | Path) -> Path:
+    """Save lightweight constant sidecar metadata needed for standalone ORT execution.
+
+    Stores the [NO_IMAGE] visual token tensor and learned cosine logit scales for
+    VocabColorHead / MTPHead so ORT inference matches Creator2Model.forward_step 100%.
+    """
+    import numpy as np
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_cpu = model.eval().to("cpu")
+    no_img = model_cpu.vision_stem.forward_no_image(1, torch.device("cpu")).detach().cpu().numpy().astype(np.float32)
+    vocab_scale = float(model_cpu.heads.vocab_color.log_temp.exp().clamp(1.0, 50.0).item())
+    mtp_scale = float(model_cpu.heads.mtp.log_temp.exp().clamp(1.0, 50.0).item())
+    cfg = model_cpu.cfg
+    meta_path = out_dir / "runtime_meta.npz"
+    np.savez(
+        meta_path,
+        no_image_tokens=no_img,
+        vocab_logit_scale=np.array(vocab_scale, dtype=np.float32),
+        mtp_logit_scale=np.array(mtp_scale, dtype=np.float32),
+        d_model=np.array(cfg.backbone.d_model, dtype=np.int64),
+        num_vision_tokens=np.array(cfg.backbone.num_vision_tokens, dtype=np.int64),
+        num_mode_style_tokens=np.array(cfg.backbone.num_mode_style_tokens, dtype=np.int64),
+        num_global_blocks=np.array(cfg.backbone.num_global_blocks, dtype=np.int64),
+        max_local_parts=np.array(cfg.backbone.max_local_parts, dtype=np.int64),
+        max_recurrence=np.array(cfg.backbone.max_recurrence, dtype=np.int64),
+        num_anchors=np.array(cfg.heads.num_anchors, dtype=np.int64),
+    )
+    return meta_path
