@@ -32,6 +32,7 @@ from creator_base.train.losses import (
 )
 from creator_base.train.muon import MuonAdamW
 from creator_base.verifier.physics_verifier import PhysicsVerifier
+from creator_base.vision.renderer import prepare_images_tensor
 
 
 def _to_device(obj: Any, device: torch.device) -> Any:
@@ -764,8 +765,8 @@ class Stage2VisionSFTTrainer:
                 local_mask=local_mask,
                 local_contact_types=_to_device(batch.get("local_contact_types"), self.device),
                 e_vocab=e_vocab,
-                images=_to_device(use_images, self.device),
-                current_images=_to_device(use_cur_images, self.device),
+                images=prepare_images_tensor(use_images, self.device),
+                current_images=prepare_images_tensor(use_cur_images, self.device),
                 camera_params=_to_device(batch.get("camera_params"), self.device) if not all_dropped else None,
                 current_camera_params=_to_device(batch.get("current_camera_params"), self.device)
                 if not all_dropped
