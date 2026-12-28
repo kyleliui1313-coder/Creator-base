@@ -47,3 +47,21 @@ Unavailable comparisons produce JSON null. For a full audit omit `--max-batches`
 The default dataset supplies target views only. The engine's optional current
 render callback needs separate paired training and evaluation before drawing
 conclusions about visual error correction.
+
+## Stage 2A v2 Anti-Overfit & Phase 2 Unfreeze Controls
+
+To prevent Phase 2 joint unfreezing from shattering Stage 1 retrieval geometry or
+memorizing fixed rendered views:
+
+- **Independent Phase 2 LR & Warmup**: `train-stage2` transitions Phase 1 (`warmup`)
+  into Phase 2 (`joint`) with gentler base LRs (`--joint-muon-lr 8e-4`,
+  `--joint-adamw-lr 5e-5`, `--joint-vision-backbone-lr 3e-5`) and an independent
+  linear warmup (`--joint-warmup-steps 500`) before cosine decay.
+- **Single-Pass View Mixing**: `--mix-single-view` samples V=1 batches with
+  `--single-view-prob 0.25` (75% V=4 / 25% V=1) within a single `1x` dataset pass
+  per epoch instead of running `2x` full passes.
+- **Regularization & Online Augmentation**: `--weight-decay 0.05`,
+  padding-aware `--label-smoothing 0.05` (training only; evaluation CE stays unsmoothed),
+  and geometry-preserving GPU photometric jitter + Random Erasing (`--image-aug`).
+- **Ampere/Ada Precision**: `--bf16` enables native BF16 autocast without `GradScaler`
+  (ideal for L4/A100), alongside automatic TF32 matmul acceleration on CUDA.

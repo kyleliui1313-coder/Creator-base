@@ -544,6 +544,7 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert prefetched[0]["target_proj_uv"].shape[1:] == (4, 8, 2)
 
     # 3. Two-phase fit_stage2 with include_aux_heads=True (exercises Projection2D3DAuxHead.forward_multiview!)
+    torch.manual_seed(42)
     model = Creator2Model(cfg, include_aux_heads=True)
     trainer = Stage2VisionSFTTrainer(
         model,
@@ -554,9 +555,15 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
             gradient_checkpointing=True,
             freeze_mesh2token=True,
             vision_drop_prob=0.25,
+            weight_decay=0.05,
+            label_smoothing=0.05,
+            image_aug=True,
         ),
         adapter_warmup=True,
         vision_chunk_size=2,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
     )
     run_dir = tmp_path / "stage2_run"
     history = fit_stage2(
@@ -574,6 +581,8 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert len(history) == 2
     assert history[0]["phase"] == "warmup"
     assert history[1]["phase"] == "joint"
+    assert history[0]["steps_in_epoch"] == len(loader_v4)
+    assert history[1]["steps_in_epoch"] == len(loader_v4)
     assert np.isfinite(history[0]["train_total"]) and np.isfinite(history[1]["train_total"])
     assert "val_proj_vis_acc" in history[1] and np.isfinite(history[1]["val_proj_vis_acc"])
     assert "val_proj_uv_mae" in history[1] and np.isfinite(history[1]["val_proj_uv_mae"])
@@ -582,20 +591,24 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert (run_dir / "last_stage2.pt").is_file()
     assert (run_dir / "history.jsonl").is_file()
 
-    # Verify full resume roundtrip (epoch/phase/global_step/best_score/optimizer preserved)
+    # Verify full resume roundtrip (epoch/phase/global_step/phase2_start_step/best_score/optimizer preserved)
     model_res = Creator2Model(cfg, include_aux_heads=True)
     trainer_res = Stage2VisionSFTTrainer(
         model_res,
         StageTrainConfig(device="cpu", batch_size=2, grad_accum_steps=1, freeze_mesh2token=True),
         adapter_warmup=True,
         vision_chunk_size=2,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
     )
     rep_res = trainer_res.load_checkpoint(run_dir / "last_stage2.pt", restore_training_state=True)
     assert rep_res["selection"]["baseline"]["focus_acc"] == history[0]["baseline_noimg_focus_acc"]
     assert rep_res["selection"]["best_visual"] == max(r["visual_score"] for r in history)
     assert rep_res["epoch"] == 2
     assert rep_res["phase"] == "joint"
-    assert rep_res["global_step"] > 0
+    assert rep_res["global_step"] == 2 * len(loader_v4)
+    assert rep_res["phase2_start_step"] == len(loader_v4)
     assert not trainer_res._adapter_warmup
 
     # Force unique colors to verify unavailable controls are not replaced with unrelated images.
@@ -652,6 +665,7 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
         camera_params=ref_cam,
         current_render_fn=_mock_current_render,
         num_steps=2,
+        force_op="ADD",
     )
     assert render_calls >= 1
     assert len(res.parts) >= 2
@@ -746,7 +760,6 @@ def test_stage2_uint8_ram_cache_parity_and_skip_images(tmp_path: Path) -> None:
     assert torch.allclose(t_f32, t_norm, atol=1e-6)
 
 
-
 def test_slow_consumer_cannot_lose_prefetch_eof():
     import threading
     import time
@@ -765,3 +778,120 @@ def test_slow_consumer_cannot_lose_prefetch_eof():
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert seen == [1, 2]
+
+
+def test_stage2_single_pass_view_mixing_and_ratio() -> None:
+    """Verify --mix-single-view runs a single 1x epoch pass (~75% V4 / ~25% V1), not 2x."""
+    from creator_base.train.stage2 import _iter_interleaved_loaders
+
+    v4_batches = [{"kind": "v4", "i": i} for i in range(40)]
+    v1_batches = [{"kind": "v1", "i": i} for i in range(40)]
+
+    mixed = list(
+        _iter_interleaved_loaders(v4_batches, v1_batches, use_thread_prefetch=False, single_view_prob=0.25, seed=7)
+    )
+    assert len(mixed) == 40  # Exact 1x pass, never 80!
+    n_v1 = sum(1 for b in mixed if b["kind"] == "v1")
+    n_v4 = sum(1 for b in mixed if b["kind"] == "v4")
+    assert n_v1 + n_v4 == 40
+    assert 4 <= n_v1 <= 18  # ~25% V=1
+
+    # Single-thread prefetch wrapper yields identical count and sequence for same seed
+    mixed_pf = list(
+        _iter_interleaved_loaders(v4_batches, v1_batches, use_thread_prefetch=True, single_view_prob=0.25, seed=7)
+    )
+    assert mixed_pf == mixed
+
+    # Edge probabilities: 0.0 -> pure V4, 1.0 -> pure V1
+    pure_v4 = list(_iter_interleaved_loaders(v4_batches, v1_batches, single_view_prob=0.0, seed=7))
+    assert len(pure_v4) == 40 and all(b["kind"] == "v4" for b in pure_v4)
+    pure_v1 = list(_iter_interleaved_loaders(v4_batches, v1_batches, single_view_prob=1.0, seed=7))
+    assert len(pure_v1) == 40 and all(b["kind"] == "v1" for b in pure_v1)
+
+
+def test_stage2_phase2_lr_drop_and_independent_secondary_warmup() -> None:
+    """Verify Phase 2 lowers base LRs cleanly and triggers an independent linear warmup."""
+    from creator_base.train.stage2 import _phase_lr_factor
+
+    # Phase 2 secondary warmup curve: ramps 0->1 over 500 steps, then cosine decays to 0.1
+    assert abs(_phase_lr_factor(1, 5000, 500, 0.1) - 1.0 / 500.0) < 1e-9
+    assert abs(_phase_lr_factor(250, 5000, 500, 0.1) - 0.5) < 1e-9
+    assert abs(_phase_lr_factor(500, 5000, 500, 0.1) - 1.0) < 1e-9
+    assert _phase_lr_factor(2750, 5000, 500, 0.1) < 0.6
+    assert abs(_phase_lr_factor(5000, 5000, 500, 0.1) - 0.1) < 1e-9
+
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer = Stage2VisionSFTTrainer(
+        model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.05, bf16=True),
+        adapter_warmup=True,
+        vision_backbone_lr=6e-5,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
+    )
+    # BF16 must not allocate a GradScaler
+    assert trainer.scaler is None
+
+    # Phase 1 uses warmup LRs (adamw_lr * 0.5 = 1.5e-4)
+    p1_adamw_lrs = [g["base_lr"] for g in trainer.optimizer.adamw.param_groups if g["group_name"] == "adamw"]
+    assert p1_adamw_lrs and all(abs(lr - 1.5e-4) < 1e-12 for lr in p1_adamw_lrs)
+
+    # Transition Phase 1 -> Phase 2: lowers existing & newly unfrozen groups to gentle joint base LRs
+    added = trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+    assert added > 0
+    assert trainer.optimizer.muon is not None
+    for g in trainer.optimizer.muon.param_groups:
+        assert abs(g["base_lr"] - 8e-4) < 1e-12
+    for g in trainer.optimizer.adamw.param_groups:
+        if g["group_name"] == "adamw":
+            assert abs(g["base_lr"] - 5e-5) < 1e-12
+        elif g["group_name"] == "vision_backbone":
+            assert abs(g["base_lr"] - 3e-5) < 1e-12
+
+    # Applying initial Phase 2 warmup factor scales every group smoothly near zero
+    trainer.optimizer.apply_lr_factor(_phase_lr_factor(1, 5000, 500, 0.1))
+    assert abs(trainer.optimizer.muon.param_groups[0]["lr"] - 8e-4 / 500.0) < 1e-12
+
+
+def test_stage2_online_image_aug_and_padding_aware_label_smoothing() -> None:
+    """Verify GPU photometric+erasing aug preserves shape/dtype and masked label smoothing ignores -1e4 pads."""
+    from creator_base.train.losses import _cross_entropy_loss
+    from creator_base.vision.renderer import augment_images_gpu, normalize_rgb_tensor
+
+    torch.manual_seed(42)
+    raw_u8 = torch.randint(40, 220, (2, 4, 3, 64, 64), dtype=torch.uint8)
+    norm_4v = normalize_rgb_tensor(raw_u8)
+    aug_4v = augment_images_gpu(
+        norm_4v, brightness=0.2, contrast=0.2, color_jitter=0.1, erasing_prob=1.0, max_erasing_patches=2
+    )
+    assert aug_4v is not None
+    assert aug_4v.shape == norm_4v.shape and aug_4v.dtype == norm_4v.dtype
+    assert torch.isfinite(aug_4v).all()
+    assert not torch.allclose(aug_4v, norm_4v)
+    # Random erasing writes exact 0.0 (ImageNet mean) patches
+    assert bool((aug_4v == 0.0).any())
+
+    # Single-view [B, 3, H, W] + half precision compatibility
+    norm_1v_half = norm_4v[:, 0].half()
+    aug_1v_half = augment_images_gpu(norm_1v_half, erasing_prob=0.5)
+    assert aug_1v_half is not None
+    assert aug_1v_half.shape == norm_1v_half.shape and aug_1v_half.dtype == torch.float16
+    assert torch.isfinite(aug_1v_half).all()
+
+    # Padding-aware label smoothing must ignore -1e4 / -1e9 masked slots completely!
+    logits_a = torch.tensor([[2.0, 0.5, -0.3, -1e4, -1e4], [0.1, 1.8, -1e4, -1e4, -1e4]], dtype=torch.float32)
+    logits_b = torch.tensor([[2.0, 0.5, -0.3, -1e9, -1e9], [0.1, 1.8, -1e9, -1e9, -1e9]], dtype=torch.float32)
+    valid_mask = torch.tensor([[True, True, True, False, False], [True, True, False, False, False]])
+    target = torch.tensor([0, 1], dtype=torch.long)
+
+    loss_a = _cross_entropy_loss(logits_a, target, label_smoothing=0.05, valid_mask=valid_mask)
+    loss_b = _cross_entropy_loss(logits_b, target, label_smoothing=0.05, valid_mask=valid_mask)
+    assert torch.isfinite(loss_a).all()
+    assert float(loss_a.max()) < 2.0  # Naive label smoothing on -1e4 pads would explode to >200!
+    assert torch.allclose(loss_a, loss_b, atol=1e-5)
+
+    # Zero label smoothing matches standard F.cross_entropy bit-for-bit
+    loss_zero = _cross_entropy_loss(logits_a, target, label_smoothing=0.0, valid_mask=valid_mask)
+    assert torch.allclose(loss_zero, torch.nn.functional.cross_entropy(logits_a, target, reduction="none"))

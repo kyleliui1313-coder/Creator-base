@@ -551,6 +551,12 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
     import torch
     from torch.utils.data import DataLoader
 
+    if bool(args.fp16) and bool(args.bf16):
+        raise ValueError("Specify at most one of --fp16 or --bf16")
+    if str(args.device).startswith("cuda") and torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
     cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
     # Enable training-only Projection2D3DAuxHead (0 inference params) for multi-view 2D-3D grounding
     model = Creator2Model(cfg, include_aux_heads=True)
@@ -559,9 +565,13 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
         fp16=args.fp16,
+        bf16=args.bf16,
         gradient_checkpointing=args.gradient_checkpointing,
         muon_lr=args.muon_lr,
         adamw_lr=args.adamw_lr,
+        weight_decay=args.weight_decay,
+        label_smoothing=args.label_smoothing,
+        image_aug=args.image_aug,
         freeze_mesh2token=args.freeze_mesh2token,
         vision_drop_prob=args.vision_drop_prob,
     )
@@ -573,15 +583,24 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         adapter_warmup=use_warmup,
         vision_backbone_lr=args.vision_backbone_lr,
         vision_chunk_size=args.vision_chunk_size,
+        joint_muon_lr=args.joint_muon_lr,
+        joint_adamw_lr=args.joint_adamw_lr,
+        joint_vision_backbone_lr=args.joint_vision_backbone_lr,
     )
 
     start_epoch = 0
     start_global_step = 0
+    start_phase2_step = None
     initial_best_score = -float("inf")
     if args.resume:
-        rep = trainer.load_checkpoint(args.resume, restore_training_state=True)
+        rep = trainer.load_checkpoint(
+            args.resume,
+            restore_training_state=True,
+            unfreeze_deep_vision_stages=args.unfreeze_deep_vision_stages,
+        )
         start_epoch = int(rep.get("epoch", 0))
         start_global_step = int(rep.get("global_step", 0))
+        start_phase2_step = rep.get("phase2_start_step")
         initial_best_score = float(rep.get("best_score", -float("inf")))
         print(f"Resumed Stage 2 checkpoint: {json.dumps(rep)}")
     else:
@@ -716,12 +735,17 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         warmup_epochs=args.warmup_epochs,
         joint_epochs=args.joint_epochs,
         unfreeze_all_vision_epoch=args.unfreeze_all_vision_epoch,
+        unfreeze_deep_vision_stages=args.unfreeze_deep_vision_stages,
         num_loops=args.num_loops,
         out_dir=args.out_dir,
+        warmup_lr_steps=args.warmup_lr_steps,
+        joint_warmup_steps=args.joint_warmup_steps,
+        single_view_prob=args.single_view_prob,
         use_thread_prefetch=bool(args.thread_prefetch and args.num_workers == 0),
         val_max_batches=args.val_max_batches,
         start_epoch=start_epoch,
         start_global_step=start_global_step,
+        start_phase2_step=start_phase2_step,
         initial_best_score=initial_best_score,
         selection=rep["selection"] if args.resume else None,
         max_noimg_drop=args.max_noimg_drop,
@@ -735,7 +759,7 @@ def cmd_eval_stage2_visual_lift(args: argparse.Namespace) -> None:
     model = Creator2Model(cfg, include_aux_heads=True)
     trainer = Stage2VisionSFTTrainer(
         model,
-        StageTrainConfig(device=args.device, freeze_mesh2token=True, fp16=args.fp16),
+        StageTrainConfig(device=args.device, freeze_mesh2token=True, fp16=args.fp16, bf16=args.bf16),
         freeze_shallow_vision=False,
         adapter_warmup=False,
         vision_chunk_size=args.vision_chunk_size,
@@ -1117,9 +1141,10 @@ def main() -> None:
     )
     p_ts2.add_argument("--vision-weights", type=str, default=None)
     p_ts2.add_argument("--vision-model-name", type=str, default="convnext_pico")
-    p_ts2.add_argument("--warmup-epochs", type=int, default=1)
+    p_ts2.add_argument("--warmup-epochs", type=int, default=2)
     p_ts2.add_argument("--joint-epochs", type=int, default=5)
     p_ts2.add_argument("--unfreeze-all-vision-epoch", type=int, default=None)
+    p_ts2.add_argument("--unfreeze-deep-vision-stages", type=int, default=2)
     p_ts2.add_argument("--num-views", type=int, default=4)
     p_ts2.add_argument("--image-size", type=int, default=640)
     p_ts2.add_argument("--batch-size", type=int, default=4)
@@ -1127,6 +1152,39 @@ def main() -> None:
     p_ts2.add_argument("--muon-lr", type=float, default=1e-2)
     p_ts2.add_argument("--adamw-lr", type=float, default=3e-4)
     p_ts2.add_argument("--vision-backbone-lr", type=float, default=6e-5)
+    p_ts2.add_argument(
+        "--joint-muon-lr",
+        type=float,
+        default=8e-4,
+        help="Phase 2 joint fine-tuning base LR for Muon backbone matrices (default: 8e-4)",
+    )
+    p_ts2.add_argument(
+        "--joint-adamw-lr",
+        type=float,
+        default=5e-5,
+        help="Phase 2 joint fine-tuning base LR for AdamW heads/adapters (default: 5e-5)",
+    )
+    p_ts2.add_argument(
+        "--joint-vision-backbone-lr",
+        type=float,
+        default=3e-5,
+        help="Phase 2 joint fine-tuning base LR for deep pretrained ConvNeXt stages (default: 3e-5)",
+    )
+    p_ts2.add_argument("--warmup-lr-steps", type=int, default=300)
+    p_ts2.add_argument(
+        "--joint-warmup-steps",
+        type=int,
+        default=500,
+        help="Independent linear LR warmup steps upon Phase 2 unfreeze (default: 500)",
+    )
+    p_ts2.add_argument("--weight-decay", type=float, default=0.05)
+    p_ts2.add_argument("--label-smoothing", type=float, default=0.05)
+    p_ts2.add_argument(
+        "--image-aug",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable GPU-side geometry-preserving photometric jitter + Random Erasing (default: True)",
+    )
     p_ts2.add_argument("--num-loops", type=int, default=2)
     p_ts2.add_argument("--max-local-parts", type=int, default=32)
     p_ts2.add_argument("--hard-neg-prob", type=float, default=0.25)
@@ -1135,7 +1193,13 @@ def main() -> None:
         "--mix-single-view",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Interleave V=1 single-view batches with V=4 multi-view batches (default: True)",
+        help="Mix V=1 single-view batches into a single-pass V=4 epoch (default: True)",
+    )
+    p_ts2.add_argument(
+        "--single-view-prob",
+        type=float,
+        default=0.25,
+        help="Probability of sampling a V=1 batch when --mix-single-view is enabled (default: 0.25)",
     )
     p_ts2.add_argument(
         "--se3-aug",
@@ -1152,6 +1216,7 @@ def main() -> None:
     )
     p_ts2.add_argument("--device", type=str, default="cuda")
     p_ts2.add_argument("--fp16", action="store_true")
+    p_ts2.add_argument("--bf16", action="store_true")
     p_ts2.add_argument(
         "--gradient-checkpointing",
         action=argparse.BooleanOptionalAction,
@@ -1198,6 +1263,7 @@ def main() -> None:
     )
     p_ev2.add_argument("--device", type=str, default="cuda")
     p_ev2.add_argument("--fp16", action="store_true")
+    p_ev2.add_argument("--bf16", action="store_true")
     p_ev2.add_argument("--out-json", type=str, default=None)
 
     p_demo = sub.add_parser("demo-assemble", help="Run end-to-end verified assembly demo & IR output")

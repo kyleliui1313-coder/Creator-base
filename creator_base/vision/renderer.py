@@ -17,6 +17,7 @@ Coordinate & Camera Contract:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -867,6 +868,76 @@ def prepare_images_tensor(
     if out.dtype == torch.uint8:
         out = normalize_rgb_tensor(out)
     return out
+
+
+def augment_images_gpu(
+    images: torch.Tensor | None,
+    *,
+    brightness: float = 0.20,
+    contrast: float = 0.20,
+    color_jitter: float = 0.10,
+    erasing_prob: float = 0.50,
+    erasing_scale: tuple[float, float] = (0.02, 0.15),
+    erasing_ratio: tuple[float, float] = (0.3, 3.3),
+    max_erasing_patches: int = 2,
+) -> torch.Tensor | None:
+    """Geometry-preserving GPU-side photometric jitter + Random Erasing on ImageNet-normalized tensors.
+
+    Strictly preserves 2D pixel coordinates so `camera_params` and `target_proj_uv` stay exact,
+    while breaking per-set JPEG lighting/texture fingerprinting during Stage 2A training.
+    Accepts `[B, 3, H, W]` or `[B, V, 3, H, W]` float tensors on CPU or CUDA.
+    """
+    if images is None:
+        return None
+    orig_dtype = images.dtype
+    orig_shape = images.shape
+    if images.ndim < 4 or images.shape[-3] != 3:
+        raise ValueError(f"Expected [..., 3, H, W] image tensor, got {tuple(orig_shape)}")
+
+    H, W = int(orig_shape[-2]), int(orig_shape[-1])
+    x = images.reshape(-1, 3, H, W).float()
+    N = int(x.shape[0])
+    dev = x.device
+
+    mean = x.new_tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
+    std = x.new_tensor(IMAGENET_STD).view(1, 3, 1, 1)
+    rgb = (x * std + mean).clamp(0.0, 1.0)
+
+    if brightness > 0.0:
+        b_scale = 1.0 + (torch.rand((N, 1, 1, 1), device=dev) * 2.0 - 1.0) * float(brightness)
+        rgb = rgb * b_scale
+    if contrast > 0.0:
+        c_scale = 1.0 + (torch.rand((N, 1, 1, 1), device=dev) * 2.0 - 1.0) * float(contrast)
+        img_mean = rgb.mean(dim=(-2, -1), keepdim=True)
+        rgb = (rgb - img_mean) * c_scale + img_mean
+    if color_jitter > 0.0:
+        # Mild white-balance / lighting tint preserves LEGO semantic color roles while breaking exact RGB fingerprints
+        tint = 1.0 + (torch.rand((N, 3, 1, 1), device=dev) * 2.0 - 1.0) * float(color_jitter)
+        rgb = rgb * tint
+
+    rgb = rgb.clamp(0.0, 1.0)
+    out = (rgb - mean) / std
+
+    if erasing_prob > 0.0 and max_erasing_patches > 0 and H >= 8 and W >= 8:
+        area = float(H * W)
+        s_lo, s_hi = float(erasing_scale[0]), float(erasing_scale[1])
+        log_r_lo = math.log(max(float(erasing_ratio[0]), 1e-3))
+        log_r_hi = math.log(max(float(erasing_ratio[1]), 1e-3))
+        do_erase = torch.rand(N, device=dev) < float(erasing_prob)
+        erase_indices = torch.nonzero(do_erase, as_tuple=False).flatten().tolist()
+        for idx in erase_indices:
+            n_patches = int(torch.randint(1, int(max_erasing_patches) + 1, (1,)).item())
+            for _ in range(n_patches):
+                target_area = area * (s_lo + float(torch.rand(()).item()) * max(s_hi - s_lo, 0.0))
+                aspect = math.exp(log_r_lo + float(torch.rand(()).item()) * (log_r_hi - log_r_lo))
+                eh = max(1, min(H - 1, int(round(math.sqrt(target_area * aspect)))))
+                ew = max(1, min(W - 1, int(round(math.sqrt(target_area / max(aspect, 1e-6))))))
+                top = int(torch.randint(0, H - eh + 1, (1,)).item())
+                left = int(torch.randint(0, W - ew + 1, (1,)).item())
+                # 0.0 in ImageNet-normalized space corresponds to neutral ImageNet mean color
+                out[idx, :, top : top + eh, left : left + ew] = 0.0
+
+    return out.reshape(orig_shape).to(dtype=orig_dtype)
 
 
 def load_rgb_image_u8(

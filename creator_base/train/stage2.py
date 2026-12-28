@@ -770,7 +770,7 @@ def evaluate_stage2_loader(
                 else raw_mode
             )
 
-            with _make_autocast(dev, trainer.cfg.fp16):
+            with _make_autocast(dev, trainer.cfg.fp16 or trainer.cfg.bf16, bf16=trainer.cfg.bf16):
                 step_out = model.forward_step(
                     macro_e_part=_to_device(batch["macro_e_part"], dev),
                     macro_meta=_to_device(batch["macro_meta"], dev),
@@ -1020,28 +1020,73 @@ def _iter_interleaved_loaders(
     loader_a: DataLoader | Sequence[dict[str, Any]],
     loader_b: DataLoader | Sequence[dict[str, Any]] | None,
     use_thread_prefetch: bool = False,
+    *,
+    single_view_prob: float = 0.25,
+    seed: int | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Alternate batches cleanly between V=4 and V=1 loaders so both inference modes stay trained."""
-    src_a: Any = ThreadedBatchPrefetcher(loader_a) if use_thread_prefetch else loader_a
-    if loader_b is None:
-        yield from src_a
+    """Single-pass probabilistic mixer between V=4 (`loader_a`) and V=1 (`loader_b`).
+
+    Yields exactly `len(loader_a)` batches per epoch (1x dataset pass instead of 2x), drawing
+    from `loader_b` with probability `single_view_prob` (default 25% V=1 / 75% V=4).
+    """
+    p_v1 = float(single_view_prob)
+    if loader_b is None or p_v1 <= 0.0:
+        src: Any = ThreadedBatchPrefetcher(loader_a) if use_thread_prefetch else loader_a
+        yield from src
         return
-    src_b: Any = ThreadedBatchPrefetcher(loader_b) if use_thread_prefetch else loader_b
-    it_a = iter(src_a)
-    it_b = iter(src_b)
-    alive_a = True
-    alive_b = True
-    while alive_a or alive_b:
-        if alive_a:
-            try:
-                yield next(it_a)
-            except StopIteration:
-                alive_a = False
-        if alive_b:
-            try:
-                yield next(it_b)
-            except StopIteration:
-                alive_b = False
+    if p_v1 >= 1.0:
+        src_b: Any = ThreadedBatchPrefetcher(loader_b) if use_thread_prefetch else loader_b
+        yield from src_b
+        return
+
+    target_batches = len(loader_a)
+    rng = np.random.default_rng(seed)
+
+    def _mixed_single_pass() -> Iterator[dict[str, Any]]:
+        it_a = iter(loader_a)
+        it_b = iter(loader_b)
+        alive_a = True
+        alive_b = True
+        yielded = 0
+        while yielded < target_batches and (alive_a or alive_b):
+            pick_b = alive_b and (not alive_a or float(rng.random()) < p_v1)
+            if pick_b:
+                try:
+                    yield next(it_b)
+                    yielded += 1
+                    continue
+                except StopIteration:
+                    alive_b = False
+            if alive_a:
+                try:
+                    yield next(it_a)
+                    yielded += 1
+                    continue
+                except StopIteration:
+                    alive_a = False
+
+    if use_thread_prefetch:
+        yield from ThreadedBatchPrefetcher(_mixed_single_pass())
+    else:
+        yield from _mixed_single_pass()
+
+
+def _phase_lr_factor(
+    phase_step: int,
+    phase_total_steps: int,
+    warmup_steps: int,
+    min_lr_ratio: float,
+) -> float:
+    """Linear warmup from 0->1 over `warmup_steps`, followed by cosine decay to `min_lr_ratio`."""
+    total = max(int(phase_total_steps), 1)
+    step = max(int(phase_step), 1)
+    eff_warmup = min(max(int(warmup_steps), 1), max(total // 2, 1)) if int(warmup_steps) > 0 else 0
+    if eff_warmup > 0 and step <= eff_warmup:
+        return float(step) / float(eff_warmup)
+    prog = float(step - eff_warmup) / float(max(total - eff_warmup, 1))
+    return float(min_lr_ratio) + 0.5 * (1.0 - float(min_lr_ratio)) * (
+        1.0 + math.cos(math.pi * min(max(prog, 0.0), 1.0))
+    )
 
 
 _DECISIONS = ("focus_acc", "vocab_top1", "pair_top1")
@@ -1065,23 +1110,31 @@ def fit_stage2(
     warmup_epochs: int = 1,
     joint_epochs: int = 5,
     unfreeze_all_vision_epoch: int | None = None,
+    unfreeze_deep_vision_stages: int = 2,
     num_loops: int = 2,
     out_dir: str | Path | None = None,
     min_lr_ratio: float = 0.1,
+    warmup_lr_steps: int = 300,
+    joint_warmup_steps: int = 500,
+    single_view_prob: float = 0.25,
     use_thread_prefetch: bool = False,
     val_max_batches: int | None = None,
     start_epoch: int = 0,
     start_global_step: int = 0,
+    start_phase2_step: int | None = None,
     initial_best_score: float = -float("inf"),
     selection: dict[str, Any] | None = None,
     max_noimg_drop: float = 0.02,
+    seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Run two-phase Stage 2A Vision SFT (Phase 1 adapter warmup -> Phase 2 discriminative-LR joint)."""
+    if not 0.0 <= float(single_view_prob) <= 1.0:
+        raise ValueError("single_view_prob must be in [0, 1]")
     total_epochs = max(int(warmup_epochs) + int(joint_epochs), 1)
-    steps_per_epoch = len(train_loader_v4) + (len(train_loader_v1) if train_loader_v1 is not None else 0)
-    steps_per_epoch = max(steps_per_epoch, 1)
-    total_steps = max(steps_per_epoch * total_epochs, 1)
-    lr_warmup_steps = min(max(total_steps // 20, 1), 300)
+    # Single-pass epoch: 75% V=4 + 25% V=1 (when train_loader_v1 is set) sums to 1x dataset pass
+    steps_per_epoch = max(len(train_loader_v4), 1)
+    phase1_total_steps = max(steps_per_epoch * max(int(warmup_epochs), 1), 1)
+    phase2_total_steps = max(steps_per_epoch * max(int(joint_epochs), 1), 1)
 
     out_path = Path(out_dir) if out_dir is not None else None
     if out_path is not None:
@@ -1092,6 +1145,13 @@ def fit_stage2(
     history: list[dict[str, Any]] = []
     joint_unfrozen = not trainer._adapter_warmup
     all_vision_unfrozen = not trainer._freeze_shallow_vision and joint_unfrozen
+    phase2_start_step: int | None = (
+        int(start_phase2_step)
+        if start_phase2_step is not None
+        else (0 if (joint_unfrozen and int(warmup_epochs) <= 0) else (
+            steps_per_epoch * int(warmup_epochs) if joint_unfrozen else None
+        ))
+    )
 
     if val_loader is None or not len(val_loader) or (val_max_batches is not None and val_max_batches < 1):
         raise ValueError("Checkpoint selection requires a nonempty validation sample")
@@ -1129,8 +1189,11 @@ def fit_stage2(
         t0_ep = time.perf_counter()
         in_warmup_phase = epoch <= int(warmup_epochs)
         if not in_warmup_phase and not joint_unfrozen:
-            trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+            trainer.unfreeze_joint_finetune(
+                unfreeze_deep_vision_stages=int(unfreeze_deep_vision_stages)
+            )
             joint_unfrozen = True
+            phase2_start_step = global_step
         if (
             unfreeze_all_vision_epoch is not None
             and epoch >= int(unfreeze_all_vision_epoch)
@@ -1148,18 +1211,32 @@ def fit_stage2(
         n_batches = 0
         wait_s = 0.0
         wait_start = time.perf_counter()
+        last_factor = 1.0
         for batch in _iter_interleaved_loaders(
-            train_loader_v4, train_loader_v1, use_thread_prefetch=use_thread_prefetch
+            train_loader_v4,
+            train_loader_v1,
+            use_thread_prefetch=use_thread_prefetch,
+            single_view_prob=single_view_prob,
+            seed=int(seed) + epoch * 1009,
         ):
             wait_s += time.perf_counter() - wait_start
             global_step += 1
-            if global_step <= lr_warmup_steps:
-                factor = float(global_step) / float(lr_warmup_steps)
-            else:
-                prog = float(global_step - lr_warmup_steps) / float(max(total_steps - lr_warmup_steps, 1))
-                factor = float(min_lr_ratio) + 0.5 * (1.0 - float(min_lr_ratio)) * (
-                    1.0 + math.cos(math.pi * min(prog, 1.0))
+            if in_warmup_phase:
+                factor = _phase_lr_factor(
+                    phase_step=global_step,
+                    phase_total_steps=phase1_total_steps,
+                    warmup_steps=warmup_lr_steps,
+                    min_lr_ratio=min_lr_ratio,
                 )
+            else:
+                p2_start = 0 if phase2_start_step is None else phase2_start_step
+                factor = _phase_lr_factor(
+                    phase_step=max(1, global_step - p2_start),
+                    phase_total_steps=phase2_total_steps,
+                    warmup_steps=joint_warmup_steps,
+                    min_lr_ratio=min_lr_ratio,
+                )
+            last_factor = factor
             trainer.optimizer.apply_lr_factor(factor)
 
             bd = trainer.train_step(
@@ -1176,7 +1253,7 @@ def fit_stage2(
                 print(
                     f"[Stage 2A ep {epoch}/{total_epochs} {phase_name}] "
                     f"step {n_batches}/{steps_per_epoch} ({100.0 * n_batches / steps_per_epoch:.0f}%) "
-                    f"loss={avg_loss:.3f} {rate:.2f} it/s elapsed={elapsed:.0f}s eta={eta:.0f}s "
+                    f"loss={avg_loss:.3f} lr_fac={factor:.3f} {rate:.2f} it/s elapsed={elapsed:.0f}s eta={eta:.0f}s "
                     f"loader_wait={100*wait_s/max(elapsed, 1e-6):.1f}%",
                     flush=True,
                 )
@@ -1203,7 +1280,13 @@ def fit_stage2(
             selection["best_visual"] = visual
         if improved:
             best_score = score
-        val_summary.update(visual_score=visual, combined_score=score, noimg_retained=float(retained))
+        val_summary.update(
+            visual_score=visual,
+            combined_score=score,
+            noimg_retained=float(retained),
+            lr_factor=float(last_factor),
+            steps_in_epoch=int(n_batches),
+        )
         row: dict[str, Any] = {"epoch": epoch, "phase": phase_name, **train_summary, **val_summary}
         history.append(row)
 
@@ -1217,6 +1300,7 @@ def fit_stage2(
                 trainer.save_checkpoint(
                     out_path / name, epoch=epoch, phase=phase_name, metrics=val_summary,
                     global_step=global_step, best_score=best_score, selection=selection,
+                    phase2_start_step=phase2_start_step,
                 )
             with open(out_path / "history.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(row) + "\n")

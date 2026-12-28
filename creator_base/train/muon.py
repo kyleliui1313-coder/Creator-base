@@ -239,6 +239,35 @@ class MuonAdamW:
                     if "base_lr" in g:
                         g["base_lr"] *= f
 
+    def set_base_lrs(
+        self,
+        *,
+        muon_lr: float | None = None,
+        adamw_lr: float | None = None,
+        vision_backbone_lr: float | None = None,
+    ) -> None:
+        """Update base LRs for future and existing parameter groups while preserving optimizer state."""
+        if muon_lr is not None:
+            self.muon_lr = float(muon_lr)
+            if self.muon is not None:
+                for g in self.muon.param_groups:
+                    g["base_lr"] = self.muon_lr
+                    g["lr"] = self.muon_lr
+        if adamw_lr is not None:
+            self.adamw_lr = float(adamw_lr)
+            if self.adamw is not None:
+                for g in self.adamw.param_groups:
+                    if g.get("group_name") == "adamw":
+                        g["base_lr"] = self.adamw_lr
+                        g["lr"] = self.adamw_lr
+        if vision_backbone_lr is not None:
+            self.vision_backbone_lr = float(vision_backbone_lr)
+            if self.adamw is not None:
+                for g in self.adamw.param_groups:
+                    if g.get("group_name") == "vision_backbone":
+                        g["base_lr"] = self.vision_backbone_lr
+                        g["lr"] = self.vision_backbone_lr
+
     def apply_lr_factor(self, factor: float) -> None:
         """Set each param group's `lr = group['base_lr'] * factor` (safe across dynamic unfreezes)."""
         f = float(factor)
