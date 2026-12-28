@@ -843,7 +843,7 @@ class Creator2AssemblyEngine:
             raise ValueError("DynamicPartVocab is empty; register at least one 3D part first.")
 
         e_vocab = self.vocab.e_vocab.to(self.device)
-        adj = self.verifier.build_contact_graph(parts)
+        adj = self.verifier.sync_contact_graph(parts)
 
         if cached_pyramid is None:
             step_mode_id = torch.zeros(1, dtype=torch.long, device=self.device)
@@ -900,6 +900,7 @@ class Creator2AssemblyEngine:
                 subassembly_id=subassembly_id,
             )
             parts.append(seed_part)
+            self.verifier.notify_contact_graph_append(parts, 0, [])
             critic = tuple(float(x) for x in seed_out.actions.critic_scores[0].cpu().tolist())
             ir = AssemblyActionIR(
                 step_id=step_id,
@@ -1042,6 +1043,7 @@ class Creator2AssemblyEngine:
             metrics = self.verifier.evaluate_assembly(remaining)
             if metrics.single_connected and metrics.zero_penetration:
                 removed = parts.pop(parent_scene_idx)
+                self.verifier.notify_contact_graph_remove(parts, parent_scene_idx)
                 ir = AssemblyActionIR(
                     step_id=step_id,
                     subassembly_id=subassembly_id,
@@ -1085,6 +1087,9 @@ class Creator2AssemblyEngine:
                     metrics = self.verifier.evaluate_assembly(trial)
                     if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
                         parts[parent_scene_idx] = cand_part
+                        self.verifier.notify_contact_graph_replace(
+                            parts, parent_scene_idx, check.support_indices
+                        )
                         ir = AssemblyActionIR(
                             step_id=step_id,
                             subassembly_id=cand_part.subassembly_id,
@@ -1128,9 +1133,24 @@ class Creator2AssemblyEngine:
                         trial.append(cand_part)
                         metrics = self.verifier.evaluate_assembly(trial)
                         if metrics.zero_penetration and (len(trial) == 1 or metrics.single_connected):
+                            old_to_new: dict[int, int] = {}
+                            new_i = 0
+                            for old_i in range(len(parts)):
+                                if old_i not in ignore_set:
+                                    old_to_new[old_i] = new_i
+                                    new_i += 1
+                            mapped_supports = [
+                                old_to_new[int(si)]
+                                for si in check.support_indices
+                                if int(si) in old_to_new
+                            ]
                             for rm_idx in sorted(ignore_set, reverse=True):
                                 parts.pop(rm_idx)
+                                self.verifier.notify_contact_graph_remove(parts, rm_idx)
                             parts.append(cand_part)
+                            self.verifier.notify_contact_graph_append(
+                                parts, len(parts) - 1, mapped_supports
+                            )
                             ir = AssemblyActionIR(
                                 step_id=step_id,
                                 subassembly_id=cand_part.subassembly_id,
@@ -1246,6 +1266,7 @@ class Creator2AssemblyEngine:
                     pair_is_compatible = True
 
             parts.append(cand_part)
+            self.verifier.notify_contact_graph_append(parts, len(parts) - 1, check.support_indices)
             marked_occ = False
             if (
                 occupied_ports is not None
@@ -1650,7 +1671,7 @@ class Creator2AssemblyEngine:
             return emitted, critic
 
         e_vocab = self.vocab.e_vocab.to(self.device)
-        adj = self.verifier.build_contact_graph(parts)
+        adj = self.verifier.sync_contact_graph(parts)
         ctx = build_multiscale_context(
             parts=parts,
             e_vocab=e_vocab,
@@ -1721,6 +1742,7 @@ class Creator2AssemblyEngine:
                 break
             cand_part.grounded = check.grounded
             parts.append(cand_part)
+            self.verifier.notify_contact_graph_append(parts, len(parts) - 1, check.support_indices)
             deps = [parts[i].step_placed for i in check.support_indices]
             ir_k = AssemblyActionIR(
                 step_id=step_k,
