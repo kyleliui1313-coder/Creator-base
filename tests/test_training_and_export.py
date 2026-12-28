@@ -235,6 +235,13 @@ def test_four_package_onnx_export_and_ort_execution(tmp_path: Path) -> None:
     assert vis_toks_np.shape == (1, 136, 448)
 
     sess_pre = ort.InferenceSession(str(bundle.assembly_prelude), providers=["CPUExecutionProvider"])
+    lifted_vis_t, lifted_mask_t = model.vision_stem.lift_local_features_from_pyramid(
+        pyr.feat_40x40,
+        local_pos_mm=local_pos,
+        camera_params=cam.unsqueeze(1),
+        local_mask=local_mask,
+        image_size=model.cfg.vision.image_size,
+    )
     h_anchor_np, full_mask_np, base_bias_np = sess_pre.run(
         None,
         {
@@ -249,6 +256,8 @@ def test_four_package_onnx_export_and_ort_execution(tmp_path: Path) -> None:
             "local_mask": local_mask.numpy(),
             "local_contact_types": local_contact.numpy(),
             "mode_id": mode_id.numpy(),
+            "local_vis_feat": lifted_vis_t.detach().numpy(),
+            "local_vis_mask": lifted_mask_t.detach().numpy(),
         },
     )
 

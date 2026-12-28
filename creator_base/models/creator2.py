@@ -281,7 +281,17 @@ class Creator2Model(nn.Module):
 
         vis_aux_out = None
         if self.vision_aux is not None and cached_pyramid is not None:
-            vis_aux_out = self.vision_aux(vision_tokens, e_vocab=e_vocab)
+            # Strictly 3D-independent visual representation (zero foveation / focus_query / anchor_uv):
+            # uses only global_tokens + camera conditioning + global spatial mean of feat_40x40
+            # so PureVisionAuxHeads cannot leak or cheat from current 3D assembly state while sending
+            # direct gradients into ConvNeXt-Pico, proj_20x20, proj_40x40, and camera projection.
+            V_aux = int(cached_pyramid.feat_40x40.shape[1])
+            pure_global = self.vision_stem.inject_camera_into_global(
+                cached_pyramid.global_tokens, num_views=V_aux, camera_params=camera_params
+            )  # [B, 100, d]
+            pure_f40 = cached_pyramid.feat_40x40.mean(dim=(-2, -1)).to(dtype=pure_global.dtype)  # [B, V, d]
+            pure_vis_tokens = self.vision_stem.out_norm(torch.cat([pure_global, pure_f40], dim=1))
+            vis_aux_out = self.vision_aux(pure_vis_tokens, e_vocab=e_vocab)
 
         return Creator2StepOutput(
             backbone=bb_out,

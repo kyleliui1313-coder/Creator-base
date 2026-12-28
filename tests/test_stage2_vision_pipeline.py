@@ -1272,3 +1272,109 @@ def test_pure_vision_aux_heads_zero_inference_cost_and_gradient_flow(tmp_path: P
     assert rep["loaded_model"] is True and rep["reset_optimizer"] is True
     assert any(k.startswith("backbone.vis_lift_proj.") for k in rep["missing"])
     assert any(k.startswith("vision_aux.") for k in rep["missing"])
+
+
+def test_pure_vision_aux_heads_strict_3d_context_independence() -> None:
+    """Holding images & camera fixed while shifting 3D local parts (+30 mm) must change vision_aux by 0.0."""
+    torch.manual_seed(99)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True).eval()
+    d = cfg.backbone.d_model
+    B, M, L, V_vocab = 2, 4, 6, 16
+
+    front = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(0.0, 10.0, 0.0), name="box")
+    renders = render_assembly_multiview(
+        [front], [(200, 30, 30)], np.array([[0.0, 10.0, 0.0]], dtype=np.float32), num_views=4, width=160, height=160
+    )
+    cam4 = torch.from_numpy(np.stack([r.camera_params for r in renders], axis=0)).unsqueeze(0).expand(B, 4, 16).clone()
+    imgs = torch.randn(B, 4, 3, 160, 160)
+    e_vocab = torch.randn(V_vocab, d)
+
+    macro_e = torch.randn(B, M, d)
+    macro_m = torch.randn(B, M, cfg.backbone.macro_meta_dim)
+    macro_mask = torch.ones(B, M, dtype=torch.bool)
+    local_e_a = torch.randn(B, L, d)
+    local_m = torch.randn(B, L, cfg.backbone.part_meta_dim)
+    local_pos_a = torch.randn(B, L, 3) * 15.0
+    local_quat = torch.tensor([0.0, 0.0, 0.0, 1.0]).view(1, 1, 4).expand(B, L, 4).clone()
+    local_mask = torch.ones(B, L, dtype=torch.bool)
+
+    # Perturbed 3D assembly state: +30 mm translation AND completely different local part embeddings!
+    local_pos_b = local_pos_a + 30.0
+    local_e_b = torch.randn(B, L, d)
+
+    with torch.no_grad():
+        out_a = model.forward_step(
+            macro_e_part=macro_e, macro_meta=macro_m, macro_mask=macro_mask,
+            local_e_part=local_e_a, local_meta=local_m, local_pos_mm=local_pos_a,
+            local_quat_xyzw=local_quat, local_mask=local_mask, e_vocab=e_vocab,
+            images=imgs, camera_params=cam4, num_loops=1,
+        )
+        out_b = model.forward_step(
+            macro_e_part=macro_e, macro_meta=macro_m, macro_mask=macro_mask,
+            local_e_part=local_e_b, local_meta=local_m, local_pos_mm=local_pos_b,
+            local_quat_xyzw=local_quat, local_mask=local_mask, e_vocab=e_vocab,
+            images=imgs, camera_params=cam4, num_loops=1,
+        )
+    assert out_a.vision_aux is not None and out_b.vision_aux is not None
+    assert torch.allclose(out_a.vision_aux.bow_logits, out_b.vision_aux.bow_logits, atol=1e-6)
+    assert torch.allclose(out_a.vision_aux.color_hist_logits, out_b.vision_aux.color_hist_logits, atol=1e-6)
+    assert torch.allclose(out_a.vision_aux.bbox_extents_scaled, out_b.vision_aux.bbox_extents_scaled, atol=1e-6)
+
+
+def test_stage2_vision_aux_labels_complete_across_omr_and_skipped_steps(tmp_path: Path) -> None:
+    """Verify BoW & color labels capture ALL parts from full OMR and from skipped-step legacy history."""
+    from creator_base.train.stage1 import Stage1SequenceDataset
+
+    s1_dir, omr_dir, ldraw_dir, _ = _make_tiny_stage1_and_omr_workspace(tmp_path)
+    vis_dir = tmp_path / "vis_cache"
+    prepare_stage2_vision_cache(
+        stage1_data_dir=s1_dir, omr_dir=omr_dir, out_dir=vis_dir, ldraw_dir=ldraw_dir,
+        num_views=4, image_size=64, jpeg_quality=85,
+    )
+    shared_bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
+    vmeta = torch.load(vis_dir / "views_meta.pt", map_location="cpu", weights_only=False)
+    # 1) Full OMR part_vocab_idx and part_color_role are persisted in views_meta.pt
+    for sid, vm in vmeta.items():
+        assert "part_vocab_idx" in vm and len(vm["part_vocab_idx"]) == vm["num_parts"]
+        assert "part_color_role" in vm and len(vm["part_color_role"]) == vm["num_parts"]
+
+    # 2) Strip them to test legacy views_meta.pt + resume backfill (0 re-render)
+    for vm in vmeta.values():
+        vm.pop("part_vocab_idx", None)
+        vm.pop("part_color_role", None)
+    torch.save(vmeta, vis_dir / "views_meta.pt")
+    bf_meta = prepare_stage2_vision_cache(
+        stage1_data_dir=s1_dir, omr_dir=omr_dir, out_dir=vis_dir, ldraw_dir=ldraw_dir,
+        num_views=4, image_size=64, jpeg_quality=85, resume=True,
+    )
+    assert bf_meta["rendered_new"] == 0 and bf_meta["reused"] == 4
+    vmeta_bf = torch.load(vis_dir / "views_meta.pt", map_location="cpu", weights_only=False)
+    for vm in vmeta_bf.values():
+        assert "part_vocab_idx" in vm and "part_color_role" in vm
+
+    # 3) Legacy fallback (without part_vocab_idx in views_meta): inject a skipped-step part that ONLY
+    #    appears in a later step's prior_vocab_idx/prior_color_role (never in step 0 or child_vocab_idx!)
+    base_ds = Stage1SequenceDataset(s1_dir, split="train", part_bank=shared_bank, max_local_parts=8)
+    vmeta_legacy = {sid: {k: v for k, v in vm.items() if k not in ("part_vocab_idx", "part_color_role")}
+                    for sid, vm in vmeta_bf.items()}
+    # Expand part_bank with 1 extra synthetic vocab index (idx=2) that appears only in step 1's prior history
+    extra_e = torch.cat([shared_bank.e_vocab, torch.zeros(1, shared_bank.e_vocab.shape[1])], dim=0)
+    shared_bank.e_vocab = extra_e
+    sid0 = str(base_ds.steps[0]["set_id"])
+    later_recs = [r for r in base_ds.steps if str(r["set_id"]) == sid0]
+    assert len(later_recs) >= 2
+    # Inject vocab_idx=2, color_role=5 at unique step_index=999 into the second step's prior history ONLY
+    r1 = later_recs[1]
+    r1["prior_vocab_idx"] = np.append(r1["prior_vocab_idx"], 2)
+    r1["prior_color_role"] = np.append(r1["prior_color_role"], 5)
+    r1["prior_step"] = np.append(r1["prior_step"], 999)
+
+    ds_legacy = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, base_dataset=base_ds, max_local_parts=8,
+    )
+    bow_idx, col_hist, _ = ds_legacy._set_vision_targets[sid0]
+    assert 2 in set(bow_idx.tolist())  # Skipped-step history part MUST NOT be missed!
+    assert float(col_hist[5]) > 0.0    # Skipped-step color MUST be included!
+    assert abs(float(col_hist.sum()) - 1.0) < 1e-6

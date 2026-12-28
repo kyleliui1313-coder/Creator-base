@@ -102,6 +102,8 @@ class _AssemblyPreludeWrapper(nn.Module):
         local_mask: torch.Tensor,
         local_contact_types: torch.Tensor,
         mode_id: torch.Tensor,
+        local_vis_feat: torch.Tensor,
+        local_vis_mask: torch.Tensor,
     ):
         n_vis = vision_tokens.shape[1]
         n_mode = self.backbone.cfg.num_mode_style_tokens
@@ -119,6 +121,8 @@ class _AssemblyPreludeWrapper(nn.Module):
             local_mask=local_mask,
             local_pos_mm=local_pos_mm,
             local_quat_xyzw=local_quat_xyzw,
+            local_vis_feat=local_vis_feat,
+            local_vis_mask=local_vis_mask,
             mode_id=mode_id,
         )
         pw_feat = compute_pairwise_3d_features(
@@ -416,6 +420,8 @@ def export_creator2_onnx_bundle(
     local_mask = torch.ones(1, L, dtype=torch.bool)
     local_contact = torch.zeros(1, L, L, dtype=torch.long)
     mode_id = torch.zeros(1, dtype=torch.long)
+    local_vis_feat = torch.zeros(1, L, d)
+    local_vis_mask = torch.zeros(1, L, dtype=torch.bool)
 
     prelude_path = _export_single(
         pre_wrap,
@@ -431,6 +437,8 @@ def export_creator2_onnx_bundle(
             local_mask,
             local_contact,
             mode_id,
+            local_vis_feat,
+            local_vis_mask,
         ),
         out_dir / "assembly_prelude.onnx",
         input_names=[
@@ -445,6 +453,8 @@ def export_creator2_onnx_bundle(
             "local_mask",
             "local_contact_types",
             "mode_id",
+            "local_vis_feat",
+            "local_vis_mask",
         ],
         output_names=["h_anchor", "full_mask", "base_local_bias"],
         dynamic_axes={
@@ -459,6 +469,8 @@ def export_creator2_onnx_bundle(
             "local_mask": {0: "B", 1: "L_local"},
             "local_contact_types": {0: "B", 1: "L_local", 2: "L_local"},
             "mode_id": {0: "B"},
+            "local_vis_feat": {0: "B", 1: "L_local"},
+            "local_vis_mask": {0: "B", 1: "L_local"},
             "h_anchor": {0: "B", 1: "L_total"},
             "full_mask": {0: "B", 1: "L_total"},
             "base_local_bias": {0: "B", 2: "L_local", 3: "L_local"},

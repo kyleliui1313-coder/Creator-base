@@ -233,6 +233,22 @@ def prepare_stage2_vision_cache(
         if resume and sid in views_meta:
             existing_paths = views_meta[sid].get("image_relpaths", [])
             if len(existing_paths) == int(num_views) and all((out_root / rp).is_file() for rp in existing_paths):
+                # Fast metadata-only backfill for complete OMR part_vocab_idx & part_color_role (0 JPEG re-render)
+                if "part_vocab_idx" not in views_meta[sid] or "part_color_role" not in views_meta[sid]:
+                    omr_path_bf = (
+                        omr_index.get(sid)
+                        or omr_index.get(sid.lower())
+                        or omr_index.get(ZeroLeakageFilter.set_key(sid))
+                    )
+                    if omr_path_bf is not None:
+                        placed_bf, _ = _parse_omr_placed_sequence(omr_path_bf, part_bank)
+                        if placed_bf:
+                            views_meta[sid]["part_vocab_idx"] = np.array(
+                                [int(p["vocab_idx"]) for p in placed_bf], dtype=np.int32
+                            )
+                            views_meta[sid]["part_color_role"] = np.array(
+                                [int(p["color_role"]) for p in placed_bf], dtype=np.uint8
+                            )
                 reused += 1
                 continue
 
@@ -303,6 +319,8 @@ def prepare_stage2_vision_cache(
             "image_relpaths": relpaths,
             "camera_params": np.stack(cams, axis=0).astype(np.float32),       # [V, 16]
             "part_pos_mm": centers_arr.astype(np.float32),                    # [N_set, 3]
+            "part_vocab_idx": np.array([int(p["vocab_idx"]) for p in placed], dtype=np.int32),
+            "part_color_role": np.array([int(p["color_role"]) for p in placed], dtype=np.uint8),
             "part_uv": np.stack(uvs, axis=0).astype(np.float16),              # [V, N_set, 2]
             "part_vis": np.stack(viss, axis=0).astype(np.uint8),              # [V, N_set]
             "dominant_color_role": int(dom_role),
@@ -500,44 +518,80 @@ class Stage2VisionDataset(Dataset):
             if color is not None and int(color) not in (16, 24):
                 self._palette_to_sets.setdefault(int(color), []).append(sid)
 
-        # Precompute per-set pure-vision auxiliary targets (Bag-of-Words, 8-class color hist, yaw-invariant 3D bbox)
-        # directly from existing steps_*.pt + views_meta.pt (zero cache regeneration required!)
+        # Precompute per-set pure-vision auxiliary targets (Bag-of-Words, 8-class color hist, yaw-invariant 3D bbox).
+        # Prefers complete OMR part_vocab_idx / part_color_role stored in views_meta.pt; when absent in legacy
+        # caches, scans EVERY step's full prior_vocab_idx + child_vocab_idx + mtp_vocab and deduplicates placed
+        # colors by step_index so skipped-step parts in assembly history are never dropped or double-counted!
         v_size = int(self.part_bank.e_vocab.shape[0])
-        bow_sets: dict[str, set[int]] = {sid: set() for sid in self._split_set_ids}
-        color_counts: dict[str, np.ndarray] = {
-            sid: np.zeros(8, dtype=np.float32) for sid in self._split_set_ids
+        sets_needing_step_scan = [
+            sid
+            for sid in self._split_set_ids
+            if ("part_vocab_idx" not in self.views_meta[sid] or "part_color_role" not in self.views_meta[sid])
+        ]
+        step_bow_sets: dict[str, set[int]] = {sid: set() for sid in sets_needing_step_scan}
+        step_color_by_idx: dict[str, dict[int, int]] = {sid: {} for sid in sets_needing_step_scan}
+        step_color_fallback: dict[str, np.ndarray] = {
+            sid: np.zeros(8, dtype=np.float32) for sid in sets_needing_step_scan
         }
-        seen_seed_set: set[str] = set()
-        for base_i in self.valid_indices:
-            rec = self.base.steps[base_i]
-            sid = str(rec["set_id"])
-            cv = int(rec.get("child_vocab_idx", -1))
-            if 0 <= cv < v_size:
-                bow_sets[sid].add(cv)
-            cc = int(rec.get("child_color_role", 0))
-            if 0 <= cc < 8:
-                color_counts[sid][cc] += 1.0
-            if sid not in seen_seed_set:
-                seen_seed_set.add(sid)
+        if sets_needing_step_scan:
+            need_set = set(sets_needing_step_scan)
+            for base_i in self.valid_indices:
+                rec = self.base.steps[base_i]
+                sid = str(rec["set_id"])
+                if sid not in need_set:
+                    continue
+                bset = step_bow_sets[sid]
+                cv = int(rec.get("child_vocab_idx", -1))
+                if 0 <= cv < v_size:
+                    bset.add(cv)
                 for pv in rec.get("prior_vocab_idx", ()):
                     pvi = int(pv)
                     if 0 <= pvi < v_size:
-                        bow_sets[sid].add(pvi)
-                for pc in rec.get("prior_color_role", ()):
-                    pci = int(pc)
-                    if 0 <= pci < 8:
-                        color_counts[sid][pci] += 1.0
+                        bset.add(pvi)
+                for mv in rec.get("mtp_vocab", ()):
+                    mvi = int(mv)
+                    if 0 <= mvi < v_size:
+                        bset.add(mvi)
+
+                cc = int(rec.get("child_color_role", 0))
+                c_step = rec.get("child_step")
+                p_steps = rec.get("prior_step")
+                p_colors = rec.get("prior_color_role", ())
+                if c_step is not None and 0 <= cc < 8:
+                    step_color_by_idx[sid][int(c_step)] = cc
+                elif 0 <= cc < 8:
+                    step_color_fallback[sid][cc] += 1.0
+                if p_steps is not None and len(p_steps) == len(p_colors):
+                    cdict = step_color_by_idx[sid]
+                    for st_i, cr_i in zip(p_steps, p_colors):
+                        cri = int(cr_i)
+                        if 0 <= cri < 8:
+                            cdict[int(st_i)] = cri
 
         self._set_vision_targets: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         for sid in self._split_set_ids:
-            bow_idx = np.array(sorted(bow_sets[sid]), dtype=np.int64)
-            ch = color_counts[sid]
+            vm_s = self.views_meta[sid]
+            if "part_vocab_idx" in vm_s and "part_color_role" in vm_s:
+                pv_arr = np.asarray(vm_s["part_vocab_idx"], dtype=np.int64)
+                valid_pv = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
+                bow_idx = np.unique(valid_pv)
+                pr_arr = np.asarray(vm_s["part_color_role"], dtype=np.int64)
+                valid_pr = pr_arr[(pr_arr >= 0) & (pr_arr < 8)]
+                ch = np.bincount(valid_pr, minlength=8).astype(np.float32)
+            else:
+                bow_idx = np.array(sorted(step_bow_sets[sid]), dtype=np.int64)
+                if step_color_by_idx[sid]:
+                    vals = np.fromiter(step_color_by_idx[sid].values(), dtype=np.int64)
+                    ch = np.bincount(vals, minlength=8).astype(np.float32)
+                else:
+                    ch = step_color_fallback[sid]
+
             c_sum = float(ch.sum())
             if c_sum > 0.0:
                 ch = ch / c_sum
             else:
                 ch = np.full(8, 1.0 / 8.0, dtype=np.float32)
-            pts = np.asarray(self.views_meta[sid].get("part_pos_mm", np.zeros((0, 3))), dtype=np.float32)
+            pts = np.asarray(vm_s.get("part_pos_mm", np.zeros((0, 3))), dtype=np.float32)
             if pts.ndim == 2 and pts.shape[0] >= 2:
                 ext = (pts.max(axis=0) - pts.min(axis=0)).astype(np.float32)
                 # Yaw-invariant 3D physical extents: [max(dx, dz), min(dx, dz), dy]
