@@ -275,6 +275,24 @@ class ExportedONNXBundle:
             self.contact_head,
         )
 
+    def total_size_bytes(self) -> int:
+        return sum(p.stat().st_size for p in self.all_paths() if p.is_file())
+
+    @classmethod
+    def from_dir(cls, directory: str | Path, *, int8: bool = False) -> "ExportedONNXBundle":
+        """Load an ExportedONNXBundle from an existing directory."""
+        d = Path(directory)
+        suf = "_int8.onnx" if int8 else ".onnx"
+        return cls(
+            part_encoder=d / f"part_encoder{suf}",
+            vision_encoder=d / f"vision_encoder{suf}",
+            vision_foveation=d / f"vision_foveation{suf}",
+            assembly_prelude=d / f"assembly_prelude{suf}",
+            assembly_core=d / f"assembly_core{suf}",
+            assembly_coda_heads=d / f"assembly_coda_heads{suf}",
+            contact_head=d / f"contact_head{suf}",
+        )
+
 
 def _export_single(
     module: nn.Module,
@@ -578,30 +596,113 @@ def export_creator2_onnx_bundle(
     )
 
 
+def _deduplicate_shared_gemm_initializers(src: Path, dst: Path) -> Path:
+    """Clone any initializer tensor shared by >1 Gemm/MatMul node before dynamic quantization.
+
+    Older onnxruntime.quantization releases (e.g. Python 3.10 CI builds) mutate a
+    Gemm's transB=1 weight initializer in-place when lowering Gemm -> MatMulInteger.
+    When two Gemm nodes share the same weight (such as MTPHead's k=2 color_proj /
+    op_proj / vocab_proj), the second Gemm transposes the already-transposed weight
+    a second time, failing shape inference at load time. Cloning shared initializers
+    keeps the FP32 graph untouched while making dynamic INT8 quantization version-safe.
+    """
+    import copy
+    import onnx
+
+    model = onnx.load(str(src))
+    init_map = {init.name: init for init in model.graph.initializer}
+    seen_counts: dict[str, int] = {}
+    modified = False
+    for node in model.graph.node:
+        if node.op_type not in ("Gemm", "MatMul"):
+            continue
+        for idx in range(1, len(node.input)):
+            name = node.input[idx]
+            if name not in init_map:
+                continue
+            c = seen_counts.get(name, 0)
+            seen_counts[name] = c + 1
+            if c > 0:
+                clone = copy.deepcopy(init_map[name])
+                new_name = f"{name}__qdup_{c}"
+                while new_name in init_map:
+                    c += 1
+                    new_name = f"{name}__qdup_{c}"
+                clone.name = new_name
+                model.graph.initializer.append(clone)
+                init_map[new_name] = clone
+                node.input[idx] = new_name
+                modified = True
+    if not modified:
+        return src
+    onnx.save(model, str(dst))
+    return dst
+
+
 def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path) -> ExportedONNXBundle:
     """Apply dynamic INT8 weight quantization to all exported ONNX artifacts."""
+    import tempfile
     from onnx import TensorProto
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    def _q(src: Path) -> Path:
-        dst = out_dir / src.name.replace(".onnx", "_int8.onnx")
-        # ORT can lose the intermediate type when splitting FP32 Gemm into
-        # MatMul + Add. Keep inferred types and supply the bundle's float default.
-        quantize_dynamic(
-            str(src), str(dst), weight_type=QuantType.QUInt8,
-            extra_options={"DefaultTensorType": TensorProto.FLOAT},
-        )
-        return dst
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
 
-    return ExportedONNXBundle(
-        part_encoder=_q(bundle.part_encoder),
-        vision_encoder=_q(bundle.vision_encoder),
-        vision_foveation=_q(bundle.vision_foveation),
-        assembly_prelude=_q(bundle.assembly_prelude),
-        assembly_core=_q(bundle.assembly_core),
-        assembly_coda_heads=_q(bundle.assembly_coda_heads),
-        contact_head=_q(bundle.contact_head),
+        def _q(src: Path) -> Path:
+            dst = out_dir / src.name.replace(".onnx", "_int8.onnx")
+            prep_src = _deduplicate_shared_gemm_initializers(src, tmp_root / src.name)
+            # ORT can lose the intermediate type when splitting FP32 Gemm into
+            # MatMul + Add. Keep inferred types and supply the bundle's float default.
+            quantize_dynamic(
+                str(prep_src),
+                str(dst),
+                weight_type=QuantType.QUInt8,
+                extra_options={"DefaultTensorType": TensorProto.FLOAT},
+            )
+            return dst
+
+        return ExportedONNXBundle(
+            part_encoder=_q(bundle.part_encoder),
+            vision_encoder=_q(bundle.vision_encoder),
+            vision_foveation=_q(bundle.vision_foveation),
+            assembly_prelude=_q(bundle.assembly_prelude),
+            assembly_core=_q(bundle.assembly_core),
+            assembly_coda_heads=_q(bundle.assembly_coda_heads),
+            contact_head=_q(bundle.contact_head),
+        )
+
+
+@torch.no_grad()
+def save_onnx_runtime_meta(model: Creator2Model, output_dir: str | Path) -> Path:
+    """Save lightweight constant sidecar metadata needed for standalone ORT execution.
+
+    Stores the [NO_IMAGE] visual token tensor and learned cosine logit scales for
+    VocabColorHead / MTPHead so ORT inference matches Creator2Model.forward_step 100%.
+    """
+    import numpy as np
+
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model_cpu = model.eval().to("cpu")
+    no_img = model_cpu.vision_stem.forward_no_image(1, torch.device("cpu")).detach().cpu().numpy().astype(np.float32)
+    vocab_scale = float(model_cpu.heads.vocab_color.log_temp.exp().clamp(1.0, 50.0).item())
+    mtp_scale = float(model_cpu.heads.mtp.log_temp.exp().clamp(1.0, 50.0).item())
+    cfg = model_cpu.cfg
+    meta_path = out_dir / "runtime_meta.npz"
+    np.savez(
+        meta_path,
+        no_image_tokens=no_img,
+        vocab_logit_scale=np.array(vocab_scale, dtype=np.float32),
+        mtp_logit_scale=np.array(mtp_scale, dtype=np.float32),
+        d_model=np.array(cfg.backbone.d_model, dtype=np.int64),
+        num_vision_tokens=np.array(cfg.backbone.num_vision_tokens, dtype=np.int64),
+        num_mode_style_tokens=np.array(cfg.backbone.num_mode_style_tokens, dtype=np.int64),
+        num_global_blocks=np.array(cfg.backbone.num_global_blocks, dtype=np.int64),
+        max_local_parts=np.array(cfg.backbone.max_local_parts, dtype=np.int64),
+        max_recurrence=np.array(cfg.backbone.max_recurrence, dtype=np.int64),
+        num_anchors=np.array(cfg.heads.num_anchors, dtype=np.int64),
     )
+    return meta_path

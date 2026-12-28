@@ -65,6 +65,7 @@ class Creator2AssemblyEngine:
         vocab: DynamicPartVocab,
         verifier: PhysicsVerifier | None = None,
         device: str = "cpu",
+        inference_backend: Any | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.model = model.to(self.device).eval()
@@ -72,9 +73,26 @@ class Creator2AssemblyEngine:
         self.verifier = verifier or PhysicsVerifier(model.cfg.verifier)
         if self.vocab.connector is not None:
             self.verifier.bind_connector_vocab(self.vocab)
+        self.inference_backend = inference_backend
         self.action_queue = AsyncAssemblyQueue()
         self.last_placement_source: str | None = None
         self.last_step_diagnostics: dict[str, object] = {}
+
+    def _run_forward_step(self, **kwargs):
+        """Dispatch single-step forward to pluggable ORT backend when attached & compatible, else PyTorch."""
+        cached_pyr = kwargs.get("cached_pyramid")
+        single_view_ok = cached_pyr is None or int(cached_pyr.feat_40x40.shape[1]) == 1
+        if (
+            self.inference_backend is not None
+            and kwargs.get("current_render_pyramid") is None
+            and single_view_ok
+        ):
+            out = self.inference_backend.forward_step(device=self.device, **kwargs)
+            self.last_step_diagnostics["backend_timings_ms"] = dict(
+                getattr(self.inference_backend, "last_timings_ms", {})
+            )
+            return out
+        return self.model.forward_step(**kwargs)
 
     def connector_pose(self, parent: AssemblyPartState, child: VocabPartEntry):
         """Map a cached local stud/socket proposal into the parent's world frame."""
@@ -864,7 +882,7 @@ class Creator2AssemblyEngine:
                 current_step=step_id,
                 device=self.device,
             )
-            seed_out = self.model.forward_step(
+            seed_out = self._run_forward_step(
                 macro_e_part=empty_ctx.macro_e_part,
                 macro_meta=empty_ctx.macro_meta,
                 macro_mask=empty_ctx.macro_mask,
@@ -930,7 +948,7 @@ class Creator2AssemblyEngine:
             device=self.device,
         )
 
-        out = self.model.forward_step(
+        out = self._run_forward_step(
             macro_e_part=ctx.macro_e_part,
             macro_meta=ctx.macro_meta,
             macro_mask=ctx.macro_mask,
@@ -969,7 +987,7 @@ class Creator2AssemblyEngine:
                     current_step=step_id,
                     device=self.device,
                 )
-                out = self.model.forward_step(
+                out = self._run_forward_step(
                     macro_e_part=ctx.macro_e_part,
                     macro_meta=ctx.macro_meta,
                     macro_mask=ctx.macro_mask,
@@ -1682,7 +1700,7 @@ class Creator2AssemblyEngine:
             current_step=start_step_id,
             device=self.device,
         )
-        out = self.model.forward_step(
+        out = self._run_forward_step(
             macro_e_part=ctx.macro_e_part,
             macro_meta=ctx.macro_meta,
             macro_mask=ctx.macro_mask,
@@ -1801,11 +1819,13 @@ class Creator2AssemblyEngine:
         adaptive search (including Top-A angle modes), optional diversity decoding, and
         multi-view / dual-stream vision conditioning.
         """
-        cached_pyramid = (
-            self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
-            if reference_image is not None
-            else None
-        )
+        if reference_image is not None:
+            if self.inference_backend is not None and reference_image.ndim == 4:
+                cached_pyramid = self.inference_backend.encode_vision_pyramid_cached(reference_image)
+            else:
+                cached_pyramid = self.model.vision_stem.encode_pyramid(reference_image.to(self.device))
+        else:
+            cached_pyramid = None
         cam_dev = camera_params.to(self.device) if camera_params is not None else None
         cur_cam_dev = (
             current_camera_params.to(self.device)
