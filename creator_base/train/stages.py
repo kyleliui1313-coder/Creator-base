@@ -723,6 +723,117 @@ class Stage2VisionSFTTrainer:
             p,
         )
 
+    @staticmethod
+    def _opt_group_shapes(opt: MuonAdamW) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        m_sh = tuple(len(g["params"]) for g in opt.muon.param_groups) if opt.muon is not None else ()
+        a_sh = tuple(len(g["params"]) for g in opt.adamw.param_groups) if opt.adamw is not None else ()
+        return m_sh, a_sh
+
+    @staticmethod
+    def _state_group_shapes(opt_state: dict[str, Any]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        m_st = opt_state.get("muon")
+        a_st = opt_state.get("adamw")
+        m_sh = tuple(len(g["params"]) for g in m_st["param_groups"]) if isinstance(m_st, dict) else ()
+        a_sh = tuple(len(g["params"]) for g in a_st["param_groups"]) if isinstance(a_st, dict) else ()
+        return m_sh, a_sh
+
+    def _apply_phase_requires_grad(
+        self,
+        phase: str,
+        unfreeze_deep_vision_stages: int = 2,
+    ) -> None:
+        """Set model parameter requires_grad flags to match a target Stage 2 phase."""
+        for p in self.model.parameters():
+            p.requires_grad = True
+        if self.cfg.freeze_mesh2token:
+            for p in self.model.mesh2token.parameters():
+                p.requires_grad = False
+            self.model.mesh2token.eval()
+        if self.model.stage0_aux is not None:
+            for p in self.model.stage0_aux.parameters():
+                p.requires_grad = False
+            self.model.stage0_aux.eval()
+
+        if phase == "warmup":
+            self._adapter_warmup = True
+            self._freeze_shallow_vision = True
+            self.model.vision_stem.backbone.freeze_shallow(num_stages=4)
+            for p in self.model.backbone.parameters():
+                p.requires_grad = False
+            for p in self.model.backbone.world_pose_proj.parameters():
+                p.requires_grad = True
+            self.model.backbone.mode_tokens_bank.requires_grad = True
+            for p in self.model.heads.parameters():
+                p.requires_grad = False
+        elif phase == "joint":
+            self._adapter_warmup = False
+            self._freeze_shallow_vision = True
+            keep_frozen = max(0, 4 - int(unfreeze_deep_vision_stages))
+            self.model.vision_stem.backbone.unfreeze_all()
+            if keep_frozen > 0:
+                self.model.vision_stem.backbone.freeze_shallow(num_stages=keep_frozen)
+        elif phase == "joint_full_vis":
+            self._adapter_warmup = False
+            self._freeze_shallow_vision = False
+            self.model.vision_stem.backbone.unfreeze_all()
+
+    def _align_optimizer_layout_for_state(
+        self,
+        opt_state: dict[str, Any],
+        phase: str,
+        unfreeze_deep_vision_stages: int = 2,
+    ) -> None:
+        """Match optimizer param-group layout to a saved checkpoint before `load_state_dict`.
+
+        Handles seamless Colab disconnect resumes across both 1-shot layouts (from
+        `--reset-optimizer-on-resume` or `--warmup-epochs 0`) and 2-phase layouts
+        (from Phase 1 warmup -> `unfreeze_joint_finetune`).
+        """
+        target = self._state_group_shapes(opt_state)
+        if self._opt_group_shapes(self.optimizer) == target:
+            return
+
+        # Candidate 1: 1-shot layout over current phase's trainable params
+        self._apply_phase_requires_grad(phase, unfreeze_deep_vision_stages=unfreeze_deep_vision_stages)
+        cand_oneshot = MuonAdamW(
+            self.model,
+            muon_lr=self.cfg.muon_lr * 0.25,
+            adamw_lr=self.cfg.adamw_lr * 0.5,
+            weight_decay=self.cfg.weight_decay,
+            vision_backbone_lr=self._init_vis_lr,
+        )
+        if self._opt_group_shapes(cand_oneshot) == target:
+            self.optimizer = cand_oneshot
+            return
+
+        # Candidate 2: 2-phase layout (Phase 1 warmup -> unfreeze_joint_finetune [-> unfreeze_vision])
+        if phase in ("joint", "joint_full_vis"):
+            self._apply_phase_requires_grad("warmup", unfreeze_deep_vision_stages=unfreeze_deep_vision_stages)
+            self.optimizer = MuonAdamW(
+                self.model,
+                muon_lr=self.cfg.muon_lr * 0.25,
+                adamw_lr=self.cfg.adamw_lr * 0.5,
+                weight_decay=self.cfg.weight_decay,
+                vision_backbone_lr=self._init_vis_lr,
+            )
+            self.unfreeze_joint_finetune(unfreeze_deep_vision_stages=unfreeze_deep_vision_stages)
+            if phase == "joint_full_vis":
+                self.unfreeze_vision()
+            if self._opt_group_shapes(self.optimizer) == target:
+                return
+
+        # Candidate 3: 1-shot joint -> unfreeze_vision (for warmup_epochs=0 + unfreeze_all_vision_epoch)
+        if phase == "joint_full_vis":
+            self._apply_phase_requires_grad("joint", unfreeze_deep_vision_stages=unfreeze_deep_vision_stages)
+            self.optimizer = MuonAdamW(
+                self.model,
+                muon_lr=self.cfg.muon_lr * 0.25,
+                adamw_lr=self.cfg.adamw_lr * 0.5,
+                weight_decay=self.cfg.weight_decay,
+                vision_backbone_lr=self._init_vis_lr,
+            )
+            self.unfreeze_vision()
+
     def load_checkpoint(
         self,
         ckpt_path: str | Path,
@@ -783,6 +894,11 @@ class Stage2VisionSFTTrainer:
                 use_scaler = bool(self.cfg.fp16 and not self.cfg.bf16 and self.device.type == "cuda")
                 self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
             else:
+                self._align_optimizer_layout_for_state(
+                    raw["optimizer"],
+                    phase=phase,
+                    unfreeze_deep_vision_stages=unfreeze_deep_vision_stages,
+                )
                 self.optimizer.load_state_dict(raw["optimizer"])
                 if raw.get("scaler") is not None and self.scaler is not None:
                     self.scaler.load_state_dict(raw["scaler"])

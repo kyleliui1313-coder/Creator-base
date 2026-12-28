@@ -1250,6 +1250,12 @@ def fit_stage2(
     steps_per_epoch = max(len(train_loader_v4), 1)
     phase1_total_steps = max(steps_per_epoch * max(int(warmup_epochs), 1), 1)
     phase2_total_steps = max(steps_per_epoch * max(int(joint_epochs), 1), 1)
+    # Guard against resuming an older 2x-step warmup ckpt (e.g. 8204 steps) under new 1x warmup_epochs=2
+    phase1_start_step = 0
+    phase1_eff_total = phase1_total_steps
+    if int(start_epoch) > 0 and int(start_epoch) < int(warmup_epochs) and int(start_global_step) >= phase1_total_steps:
+        phase1_start_step = int(start_global_step)
+        phase1_eff_total = max(steps_per_epoch * max(int(warmup_epochs) - int(start_epoch), 1), 1)
 
     out_path = Path(out_dir) if out_dir is not None else None
     if out_path is not None:
@@ -1338,8 +1344,8 @@ def fit_stage2(
             global_step += 1
             if in_warmup_phase:
                 factor = _phase_lr_factor(
-                    phase_step=global_step,
-                    phase_total_steps=phase1_total_steps,
+                    phase_step=max(1, global_step - phase1_start_step),
+                    phase_total_steps=phase1_eff_total,
                     warmup_steps=warmup_lr_steps,
                     min_lr_ratio=min_lr_ratio,
                 )

@@ -1042,3 +1042,65 @@ def test_stage2_legacy_v1_resume_overrides_hparams_and_reanchors_warmup(tmp_path
     for g in v2_reset_trainer.optimizer.muon.param_groups:
         assert abs(g["base_lr"] - 8e-4) < 1e-12
         assert abs(g["weight_decay"] - 0.05) < 1e-12
+
+    # 4. Simulate Colab disconnect AFTER reset_optimizer: step, save v2 ckpt (3 groups), then normal resume (5-group trainer)!
+    for opt in (v2_reset_trainer.optimizer.muon, v2_reset_trainer.optimizer.adamw):
+        if opt is not None:
+            for g in opt.param_groups:
+                for p in g["params"][:1]:
+                    p.grad = torch.ones_like(p) * 0.02
+    v2_reset_trainer.optimizer.clip_and_step(1.0)
+    v2_reset_trainer.optimizer.zero_grad()
+
+    v2_after_reset_ckpt = tmp_path / "v2_after_reset.pt"
+    v2_reset_trainer.save_checkpoint(
+        v2_after_reset_ckpt,
+        epoch=3,
+        phase="joint",
+        global_step=20510,
+        best_score=0.35,
+        selection=baseline_sel,
+        phase2_start_step=16408,
+    )
+
+    # Normal resume into a trainer initialized with adapter_warmup=True (would naively build 5 groups!)
+    disconnect_model = Creator2Model(cfg, include_aux_heads=True)
+    disconnect_trainer = Stage2VisionSFTTrainer(
+        disconnect_model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.05, freeze_mesh2token=True),
+        adapter_warmup=True,
+        vision_backbone_lr=6e-5,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
+    )
+    rep_disc = disconnect_trainer.load_checkpoint(
+        v2_after_reset_ckpt, restore_training_state=True, reset_optimizer=False
+    )
+    assert rep_disc["epoch"] == 3
+    assert rep_disc["phase"] == "joint"
+    assert rep_disc["phase2_start_step"] == 16408
+    assert len(disconnect_trainer.optimizer.muon.state) > 0
+    assert len(disconnect_trainer.optimizer.adamw.state) > 0
+    for g in disconnect_trainer.optimizer.muon.param_groups:
+        assert abs(g["base_lr"] - 8e-4) < 1e-12
+        assert abs(g["weight_decay"] - 0.05) < 1e-12
+
+    # 5. Also verify reverse direction: 2-phase 5-group ckpt resumed into adapter_warmup=False (3-group) trainer!
+    oneshot_model = Creator2Model(cfg, include_aux_heads=True)
+    oneshot_trainer = Stage2VisionSFTTrainer(
+        oneshot_model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.05, freeze_mesh2token=True),
+        adapter_warmup=False,
+        vision_backbone_lr=6e-5,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
+    )
+    rep_rev = oneshot_trainer.load_checkpoint(
+        legacy_ckpt, restore_training_state=True, reset_optimizer=False
+    )
+    assert rep_rev["epoch"] == 2
+    assert len(oneshot_trainer.optimizer.muon.state) > 0
+    for g in oneshot_trainer.optimizer.muon.param_groups:
+        assert abs(g["base_lr"] - 8e-4) < 1e-12
