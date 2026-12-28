@@ -590,6 +590,17 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert "val_noimg_local_to_vis_attn" in history[1] and 0.0 <= history[1]["val_noimg_local_to_vis_attn"] <= 1.0
     assert "val_lift_color_acc" in history[1] and np.isfinite(history[1]["val_lift_color_acc"])
     assert "val_lift_local_to_vis_attn" in history[1] and np.isfinite(history[1]["val_lift_local_to_vis_attn"])
+    assert "val_vis_dom_color_acc" in history[1] and 0.0 <= history[1]["val_vis_dom_color_acc"] <= 1.0
+    assert "val_vis_color_l1" in history[1] and np.isfinite(history[1]["val_vis_color_l1"])
+    assert "val_vis_bbox_mae_mm" in history[1] and np.isfinite(history[1]["val_vis_bbox_mae_mm"])
+    assert "val_vis_bow_recall20" in history[1] and 0.0 <= history[1]["val_vis_bow_recall20"] <= 1.0
+    # Verify real frontier anchor_uv and pure-vision set targets are emitted by dataset
+    sample_val = ds_val[0]
+    assert "anchor_uv" in sample_val and sample_val["anchor_uv"].shape == (4, 2)
+    assert bool((sample_val["anchor_uv"].abs() <= 1.0 + 1e-5).any())
+    assert abs(float(sample_val["target_vis_color_hist"].sum()) - 1.0) < 1e-5
+    assert float(sample_val["target_vis_bow"].sum()) >= 1.0
+    assert sample_val["target_vis_bbox_mm"].shape == (3,)
     # Ensure eval-only attention probes are cleanly disabled after evaluate_stage2_loader
     assert all(blk.attn._record_attn_vis_len == 0 for blk in model.backbone.coda)
     assert (run_dir / "best_stage2.pt").is_file()
@@ -1104,3 +1115,160 @@ def test_stage2_legacy_v1_resume_overrides_hparams_and_reanchors_warmup(tmp_path
     assert len(oneshot_trainer.optimizer.muon.state) > 0
     for g in oneshot_trainer.optimizer.muon.param_groups:
         assert abs(g["base_lr"] - 8e-4) < 1e-12
+
+
+def test_project_points_to_ndc_torch_parity_and_3d2d_feature_lifting() -> None:
+    """Verify exact PyTorch 3D->2D projection, SE(3) invariance, 40x40 lifting, and zero-init residual."""
+    from creator_base.vision.renderer import project_points_to_ndc_torch
+
+    front = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(-25.0, 10.0, 0.0), name="left_part")
+    back = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(25.0, 10.0, 0.0), name="right_part")
+    centers = np.array([[-25.0, 10.0, 0.0], [25.0, 10.0, 0.0]], dtype=np.float32)
+    renders = render_assembly_multiview(
+        [front, back], [(200, 30, 30), (30, 60, 200)], centers, num_views=4, width=640, height=640
+    )
+    cam_np = np.stack([r.camera_params for r in renders], axis=0)  # [4, 16]
+
+    pts_t = torch.from_numpy(centers).unsqueeze(0)        # [1, 2, 3]
+    cam_t = torch.from_numpy(cam_np).unsqueeze(0)         # [1, 4, 16]
+    uv_t, in_view_t, depth_t = project_points_to_ndc_torch(pts_t, cam_t, image_size=640)
+    assert uv_t.shape == (1, 4, 2, 2)
+    assert bool(in_view_t.all())
+    assert bool((depth_t > 10.0).all())
+
+    # Numerical parity against NumPy decode_camera_params_16d
+    for v in range(4):
+        R_c, t_c, fx, fy, cx, cy = decode_camera_params_16d(cam_np[v], width=640, height=640)
+        p_c = (R_c @ centers.T).T + t_c[None, :]
+        u_np = 2.0 * (fx * (p_c[:, 0] / p_c[:, 2]) + cx) / 639.0 - 1.0
+        v_np = 2.0 * (fy * (p_c[:, 1] / p_c[:, 2]) + cy) / 639.0 - 1.0
+        ref = np.stack([u_np, v_np], axis=-1)
+        assert np.allclose(uv_t[0, v].numpy(), ref, atol=1e-4)
+
+    # Exact SE(3) invariance of projected NDC coordinates
+    rad = np.deg2rad(90.0)
+    Rw = np.array([[np.cos(rad), 0.0, np.sin(rad)], [0.0, 1.0, 0.0], [-np.sin(rad), 0.0, np.cos(rad)]], dtype=np.float32)
+    tw = np.array([15.0, 0.0, -12.0], dtype=np.float32)
+    pts_aug = torch.from_numpy((Rw @ centers.T).T + tw[None, :]).unsqueeze(0)
+    cam_aug = torch.from_numpy(transform_camera_params_se3(cam_np, Rw, tw)).unsqueeze(0)
+    uv_aug, in_aug, _ = project_points_to_ndc_torch(pts_aug, cam_aug, image_size=640)
+    assert torch.allclose(uv_t, uv_aug, atol=1e-4)
+    assert torch.equal(in_view_t, in_aug)
+
+    # Wild (all-zero) camera masks out lifting cleanly -> exact zeros
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    d = cfg.backbone.d_model
+    # Build a 3D-consistent 40x40 feature map from the actual 4-view RGB renders (red left brick, blue right brick)
+    rgb_4v = torch.stack(
+        [torch.from_numpy(r.rgb).permute(2, 0, 1).float() / 255.0 for r in renders], dim=0
+    )  # [4, 3, 640, 640]
+    rgb_40 = torch.nn.functional.interpolate(rgb_4v, size=(40, 40), mode="bilinear", align_corners=False)
+    f40 = torch.zeros(1, 4, d, 40, 40)
+    f40[0, :, :3] = rgb_40
+    lmask = torch.tensor([[True, True]])
+    lifted, vmask = model.vision_stem.lift_local_features_from_pyramid(f40, pts_t, cam_t, lmask, image_size=640)
+    assert bool(vmask.all())
+    # Left brick (-25, 10, 0) is RED (R > B); right brick (+25, 10, 0) is BLUE (B > R) across all 4 orbit views!
+    assert float(lifted[0, 0, 0]) > float(lifted[0, 0, 2]) + 0.15
+    assert float(lifted[0, 1, 2]) > float(lifted[0, 1, 0]) + 0.15
+    assert not torch.allclose(lifted[0, 0, :3], lifted[0, 1, :3], atol=0.1)
+
+    lifted_wild, vmask_wild = model.vision_stem.lift_local_features_from_pyramid(
+        f40, pts_t, torch.zeros_like(cam_t), lmask, image_size=640
+    )
+    assert not bool(vmask_wild.any())
+    assert float(lifted_wild.abs().max()) == 0.0
+
+    # Zero-initialized vis_lift_proj guarantees bit-exact Stage 1B init parity & non-zero backward gradients
+    vis_tok = torch.randn(1, 136, d)
+    macro_e = torch.randn(1, 4, d)
+    macro_m = torch.randn(1, 4, cfg.backbone.macro_meta_dim)
+    macro_mask = torch.ones(1, 4, dtype=torch.bool)
+    local_e = torch.randn(1, 2, d)
+    local_m = torch.randn(1, 2, cfg.backbone.part_meta_dim)
+    seq_base, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, lmask
+    )
+    seq_lift, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, lmask,
+        local_vis_feat=lifted, local_vis_mask=vmask,
+    )
+    assert torch.allclose(seq_base, seq_lift, atol=1e-7)
+    (seq_lift ** 2).mean().backward()
+    assert model.backbone.vis_lift_proj.weight.grad is not None
+    assert float(model.backbone.vis_lift_proj.weight.grad.abs().sum()) > 0.0
+
+
+def test_pure_vision_aux_heads_zero_inference_cost_and_gradient_flow(tmp_path: Path) -> None:
+    """Verify PureVisionAuxHeads adds 0 inference params, takes zero 3D prefix, and drives VisionStem grads."""
+    from creator_base.train.losses import assembly_decision_loss
+
+    cfg = Creator2Config.from_yaml("configs/creator2_40m.yaml")
+    m_infer = Creator2Model(cfg, include_aux_heads=False)
+    m_train = Creator2Model(cfg, include_aux_heads=True)
+    # Exact 0 inference parameters from vision_aux; total inference stays strictly <= 40M
+    assert m_infer.parameter_summary()["total_inference"] == m_train.parameter_summary()["total_inference"]
+    assert m_infer.parameter_summary()["total_inference"] <= 40.0e6
+    assert m_train.vision_aux is not None and m_infer.vision_aux is None
+
+    # Forward + pure-vision aux loss delivers clean gradients into vision_stem & vision_aux
+    B, V_vocab = 2, 16
+    e_vocab = torch.randn(V_vocab, cfg.backbone.d_model)
+    vis_tokens = torch.randn(B, 136, cfg.backbone.d_model, requires_grad=True)
+    vaux_out = m_train.vision_aux(vis_tokens, e_vocab=e_vocab)
+    assert vaux_out.bow_logits is not None and vaux_out.bow_logits.shape == (B, V_vocab)
+    assert vaux_out.color_hist_logits.shape == (B, 8)
+    assert vaux_out.bbox_extents_scaled.shape == (B, 3)
+    assert bool((vaux_out.bbox_extents_scaled > 0.0).all())
+
+    # Feed dummy actions + vision_aux into assembly_decision_loss with 1 dropped sample
+    dummy_act = m_train.heads(
+        summary_token=torch.randn(B, cfg.backbone.d_model),
+        macro_tokens=torch.randn(B, 4, cfg.backbone.d_model),
+        local_tokens=torch.randn(B, 3, cfg.backbone.d_model),
+        macro_mask=torch.ones(B, 4, dtype=torch.bool),
+        local_mask=torch.ones(B, 3, dtype=torch.bool),
+        e_vocab=e_vocab,
+    )
+    t_bow = torch.zeros(B, V_vocab)
+    t_bow[:, :3] = 1.0
+    t_col = torch.full((B, 8), 1.0 / 8.0)
+    t_bb = torch.tensor([[80.0, 40.0, 32.0], [120.0, 60.0, 48.0]])
+    bd = assembly_decision_loss(
+        actions=dummy_act,
+        target_focus_idx=torch.zeros(B, dtype=torch.long),
+        target_op=torch.zeros(B, dtype=torch.long),
+        vision_aux=vaux_out,
+        target_vis_bow=t_bow,
+        target_vis_color_hist=t_col,
+        target_vis_bbox_mm=t_bb,
+        vis_aux_valid_mask=torch.tensor([True, False]),
+        vis_aux_weight=0.5,
+    )
+    for k in ("vis_bow_bce", "vis_color_kl", "vis_bbox_l1", "vis_aux"):
+        assert k in bd.terms and np.isfinite(bd.terms[k])
+    bd.total.backward()
+    assert vis_tokens.grad is not None
+    # Sample 0 (valid) got non-zero vision grad; sample 1 (vision-dropped) got exact zero!
+    assert float(vis_tokens.grad[0].abs().sum()) > 0.0
+    assert float(vis_tokens.grad[1].abs().sum()) == 0.0
+
+    # Upgrading from an older pre-PR30 Stage 2 checkpoint (missing vis_lift & vision_aux) works with reset_optimizer=True
+    s2 = Stage2VisionSFTTrainer(m_train, StageTrainConfig(device="cpu", freeze_mesh2token=True), adapter_warmup=True)
+    old_ckpt = tmp_path / "pre_pr30_stage2.pt"
+    sel = {"baseline": {"focus_acc": 0.3, "vocab_top1": 0.2, "pair_top1": 0.2}, "best_visual": 0.2, "max_noimg_drop": 0.02}
+    s2.save_checkpoint(old_ckpt, epoch=1, phase="warmup", global_step=100, best_score=0.2, selection=sel)
+    raw = torch.load(old_ckpt, map_location="cpu", weights_only=False)
+    raw["model"] = {
+        k: v for k, v in raw["model"].items()
+        if not k.startswith(("backbone.vis_lift_norm.", "backbone.vis_lift_proj.", "vision_aux."))
+    }
+    torch.save(raw, old_ckpt)
+
+    m_new = Creator2Model(cfg, include_aux_heads=True)
+    s2_new = Stage2VisionSFTTrainer(m_new, StageTrainConfig(device="cpu", freeze_mesh2token=True), adapter_warmup=True)
+    rep = s2_new.load_checkpoint(old_ckpt, restore_training_state=True, reset_optimizer=True)
+    assert rep["loaded_model"] is True and rep["reset_optimizer"] is True
+    assert any(k.startswith("backbone.vis_lift_proj.") for k in rep["missing"])
+    assert any(k.startswith("vision_aux.") for k in rep["missing"])

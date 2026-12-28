@@ -36,11 +36,13 @@ def _load_model(checkpoint: Path | None) -> Creator2Model:
     if checkpoint is not None:
         ck = torch.load(checkpoint, weights_only=True, map_location="cpu")
         state = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
-        # Support checkpoints saved prior to world_pose_proj (zero-initialized).
-        for k, value in model.backbone.world_pose_proj.state_dict().items():
-            full_k = "backbone.world_pose_proj." + k
-            if full_k not in state:
-                state[full_k] = value
+        # Support checkpoints saved prior to zero-initialized Stage 2 bridge layers.
+        for attr in ("world_pose_proj", "vis_lift_norm", "vis_lift_proj"):
+            mod = getattr(model.backbone, attr)
+            for k, value in mod.state_dict().items():
+                full_k = f"backbone.{attr}.{k}"
+                if full_k not in state:
+                    state[full_k] = value
         model.load_state_dict(state, strict=False)
     return model.eval()
 

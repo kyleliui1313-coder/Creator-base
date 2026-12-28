@@ -500,6 +500,54 @@ class Stage2VisionDataset(Dataset):
             if color is not None and int(color) not in (16, 24):
                 self._palette_to_sets.setdefault(int(color), []).append(sid)
 
+        # Precompute per-set pure-vision auxiliary targets (Bag-of-Words, 8-class color hist, yaw-invariant 3D bbox)
+        # directly from existing steps_*.pt + views_meta.pt (zero cache regeneration required!)
+        v_size = int(self.part_bank.e_vocab.shape[0])
+        bow_sets: dict[str, set[int]] = {sid: set() for sid in self._split_set_ids}
+        color_counts: dict[str, np.ndarray] = {
+            sid: np.zeros(8, dtype=np.float32) for sid in self._split_set_ids
+        }
+        seen_seed_set: set[str] = set()
+        for base_i in self.valid_indices:
+            rec = self.base.steps[base_i]
+            sid = str(rec["set_id"])
+            cv = int(rec.get("child_vocab_idx", -1))
+            if 0 <= cv < v_size:
+                bow_sets[sid].add(cv)
+            cc = int(rec.get("child_color_role", 0))
+            if 0 <= cc < 8:
+                color_counts[sid][cc] += 1.0
+            if sid not in seen_seed_set:
+                seen_seed_set.add(sid)
+                for pv in rec.get("prior_vocab_idx", ()):
+                    pvi = int(pv)
+                    if 0 <= pvi < v_size:
+                        bow_sets[sid].add(pvi)
+                for pc in rec.get("prior_color_role", ()):
+                    pci = int(pc)
+                    if 0 <= pci < 8:
+                        color_counts[sid][pci] += 1.0
+
+        self._set_vision_targets: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for sid in self._split_set_ids:
+            bow_idx = np.array(sorted(bow_sets[sid]), dtype=np.int64)
+            ch = color_counts[sid]
+            c_sum = float(ch.sum())
+            if c_sum > 0.0:
+                ch = ch / c_sum
+            else:
+                ch = np.full(8, 1.0 / 8.0, dtype=np.float32)
+            pts = np.asarray(self.views_meta[sid].get("part_pos_mm", np.zeros((0, 3))), dtype=np.float32)
+            if pts.ndim == 2 and pts.shape[0] >= 2:
+                ext = (pts.max(axis=0) - pts.min(axis=0)).astype(np.float32)
+                # Yaw-invariant 3D physical extents: [max(dx, dz), min(dx, dz), dy]
+                dx, dy, dz = float(ext[0]), float(ext[1]), float(ext[2])
+                bbox_mm = np.array([max(dx, dz), min(dx, dz), dy], dtype=np.float32)
+            else:
+                bbox_mm = np.array([16.0, 16.0, 9.6], dtype=np.float32)
+            self._set_vision_targets[sid] = (bow_idx, ch.astype(np.float32), bbox_mm)
+        self._vocab_size = v_size
+
     def __len__(self) -> int:
         return len(self.valid_indices)
 
@@ -614,15 +662,40 @@ class Stage2VisionDataset(Dataset):
         # Optional wild-camera dropout (routes to learnable wild_camera_token).
         # For V > 1, mask multi-view 2D-3D projection supervision so 4 identical wild camera tokens
         # are not asked to predict 4 contradictory opposite-angle view projections.
+        wild_dropped = False
         if self.wild_camera_drop_prob > 0.0 and float(rng.random()) < self.wild_camera_drop_prob:
             cam_np = np.zeros_like(cam_np)
+            wild_dropped = True
             if self.num_views > 1:
                 p_vis.fill(-1.0)
 
+        # Derive true active-frontier anchor_uv from most recently placed valid local part (no target leakage).
+        # Uses sentinel -2.0 when wild-camera dropped or unmatched so PoseFreeDeformableFoveation falls back cleanly.
+        V_sel = int(p_uv.shape[0])
+        anc_uv = np.full((V_sel, 2), -2.0, dtype=np.float32)
+        if not wild_dropped:
+            lm_np = item["local_mask"].numpy().astype(bool)
+            if lm_np.any():
+                meta_np = item["local_meta"].numpy()
+                ages = np.where(lm_np, meta_np[:, 10], 1e6)
+                frontier_l = int(np.argmin(ages))
+                for v_i in range(V_sel):
+                    if p_vis[v_i, frontier_l] >= -0.5:
+                        anc_uv[v_i] = np.clip(p_uv[v_i, frontier_l], -1.0, 1.0)
+
+        bow_idx, col_hist, bbox_mm = self._set_vision_targets[true_sid]
+        bow_vec = np.zeros(self._vocab_size, dtype=np.float32)
+        if bow_idx.size > 0:
+            bow_vec[bow_idx] = 1.0
+
         item["images"] = images_t
         item["camera_params"] = torch.from_numpy(cam_np)
+        item["anchor_uv"] = torch.from_numpy(anc_uv[0] if self.num_views == 1 else anc_uv)
         item["target_proj_uv"] = torch.from_numpy(p_uv[0] if self.num_views == 1 else p_uv)
         item["target_proj_vis"] = torch.from_numpy(p_vis[0] if self.num_views == 1 else p_vis)
+        item["target_vis_bow"] = torch.from_numpy(bow_vec)
+        item["target_vis_color_hist"] = torch.from_numpy(col_hist.copy())
+        item["target_vis_bbox_mm"] = torch.from_numpy(bbox_mm.copy())
         item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
         # Mode ID: 1 = single-view reference image, 2 = 4-view canonical inspection
         item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
@@ -635,7 +708,18 @@ def collate_stage2_batch(
 ) -> dict[str, Any]:
     """Collate Stage 2 vision + variable-length real-port Stage 1 batch cleanly."""
     batch = collate_stage1_batch(items, e_vocab=e_vocab)
-    for key in ("images", "camera_params", "target_proj_uv", "target_proj_vis", "step_index", "mode_id"):
+    for key in (
+        "images",
+        "camera_params",
+        "anchor_uv",
+        "target_proj_uv",
+        "target_proj_vis",
+        "target_vis_bow",
+        "target_vis_color_hist",
+        "target_vis_bbox_mm",
+        "step_index",
+        "mode_id",
+    ):
         if key in items[0]:
             batch[key] = torch.stack([it[key] for it in items], dim=0)
     return batch
@@ -740,6 +824,16 @@ def evaluate_stage2_loader(
     proj_vis_count = 0.0
     vis_attn_sum = 0.0
     vis_attn_count = 0
+    vis_bow_tp = 0.0
+    vis_bow_fp = 0.0
+    vis_bow_fn = 0.0
+    vis_bow_rec20_sum = 0.0
+    vis_bow_rec20_n = 0.0
+    vis_dom_col_hits = 0.0
+    vis_col_l1_sum = 0.0
+    vis_col_n = 0.0
+    vis_bbox_mae_sum = 0.0
+    vis_bbox_n = 0.0
 
     backbone_attn_modules = [
         blk.attn
@@ -773,6 +867,7 @@ def evaluate_stage2_loader(
             e_vocab = _to_device(batch["e_vocab"], dev)
             use_images = None if force_no_image else prepare_images_tensor(batch.get("images"), dev)
             use_cam = None if force_no_image else _to_device(batch.get("camera_params"), dev)
+            use_anc = None if force_no_image else _to_device(batch.get("anchor_uv"), dev)
             raw_mode = _to_device(batch.get("mode_id"), dev)
             use_mode = (
                 torch.zeros_like(raw_mode)
@@ -801,6 +896,7 @@ def evaluate_stage2_loader(
                     e_vocab=e_vocab,
                     images=use_images,
                     camera_params=use_cam,
+                    anchor_uv=use_anc,
                     mode_id=use_mode,
                     num_loops=num_loops,
                     focus_index=_to_device(batch["target_focus_idx"], dev),
@@ -832,6 +928,9 @@ def evaluate_stage2_loader(
             ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
             t_puv = None if force_no_image else _to_device(batch.get("target_proj_uv"), dev)
             t_pvis = None if force_no_image else _to_device(batch.get("target_proj_vis"), dev)
+            t_vbow = None if force_no_image else _to_device(batch.get("target_vis_bow"), dev)
+            t_vcol = None if force_no_image else _to_device(batch.get("target_vis_color_hist"), dev)
+            t_vbb = None if force_no_image else _to_device(batch.get("target_vis_bbox_mm"), dev)
 
             bd = assembly_decision_loss(
                 actions=step_out.actions,
@@ -855,6 +954,12 @@ def evaluate_stage2_loader(
                 local_mask=local_mask,
                 parent_anchor_mask=pa_mask,
                 child_anchor_mask=ca_mask,
+                proj_weight=trainer.cfg.proj_weight,
+                vision_aux=step_out.vision_aux if (not force_no_image) else None,
+                target_vis_bow=t_vbow,
+                target_vis_color_hist=t_vcol,
+                target_vis_bbox_mm=t_vbb,
+                vis_aux_weight=trainer.cfg.vis_aux_weight,
             )
             for k, v in bd.terms.items():
                 loss_sums[k] = loss_sums.get(k, 0.0) + float(v)
@@ -921,6 +1026,34 @@ def evaluate_stage2_loader(
                     if bool(vis_only.any()):
                         proj_uv_abs_sum += float((p_uv - tu).abs().mean(dim=-1)[vis_only].sum().item())
                         proj_uv_count += float(vis_only.sum().item())
+
+            if not force_no_image and step_out.vision_aux is not None:
+                vaux = step_out.vision_aux
+                if vaux.bow_logits is not None and t_vbow is not None:
+                    tb = t_vbow.float() > 0.5
+                    pb = vaux.bow_logits.float() >= 0.0
+                    vis_bow_tp += float((pb & tb).sum().item())
+                    vis_bow_fp += float((pb & ~tb).sum().item())
+                    vis_bow_fn += float((~pb & tb).sum().item())
+                    k20 = min(20, int(vaux.bow_logits.shape[-1]))
+                    top20 = vaux.bow_logits.float().topk(k20, dim=-1).indices
+                    hits20 = tb.gather(1, top20).float().sum(dim=-1)
+                    pos_per_row = tb.float().sum(dim=-1)
+                    has_pos = pos_per_row > 0.5
+                    if bool(has_pos.any()):
+                        vis_bow_rec20_sum += float((hits20[has_pos] / pos_per_row[has_pos]).sum().item())
+                        vis_bow_rec20_n += float(has_pos.sum().item())
+                if t_vcol is not None:
+                    p_col = torch.softmax(vaux.color_hist_logits.float(), dim=-1)
+                    t_c = t_vcol.float()
+                    t_c = t_c / t_c.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                    vis_col_l1_sum += float((p_col - t_c).abs().sum(dim=-1).sum().item())
+                    vis_dom_col_hits += float((p_col.argmax(dim=-1) == t_c.argmax(dim=-1)).sum().item())
+                    vis_col_n += float(t_c.shape[0])
+                if t_vbb is not None:
+                    pred_bb_mm = vaux.bbox_extents_scaled.float() * 50.0
+                    vis_bbox_mae_sum += float((pred_bb_mm - t_vbb.float()).abs().mean(dim=-1).sum().item())
+                    vis_bbox_n += float(t_vbb.shape[0])
     finally:
         for am in backbone_attn_modules:
             am._record_attn_vis_len = 0
@@ -948,6 +1081,15 @@ def evaluate_stage2_loader(
         out[f"{prefix}_proj_vis_acc"] = proj_vis_hits / proj_vis_count
     if vis_attn_count > 0:
         out[f"{prefix}_local_to_vis_attn"] = vis_attn_sum / vis_attn_count
+    if (2.0 * vis_bow_tp + vis_bow_fp + vis_bow_fn) > 0.0:
+        out[f"{prefix}_vis_bow_f1"] = (2.0 * vis_bow_tp) / (2.0 * vis_bow_tp + vis_bow_fp + vis_bow_fn)
+    if vis_bow_rec20_n > 0.0:
+        out[f"{prefix}_vis_bow_recall20"] = vis_bow_rec20_sum / vis_bow_rec20_n
+    if vis_col_n > 0.0:
+        out[f"{prefix}_vis_dom_color_acc"] = vis_dom_col_hits / vis_col_n
+        out[f"{prefix}_vis_color_l1"] = vis_col_l1_sum / vis_col_n
+    if vis_bbox_n > 0.0:
+        out[f"{prefix}_vis_bbox_mae_mm"] = vis_bbox_mae_sum / vis_bbox_n
     return out
 
 
@@ -1233,6 +1375,7 @@ def fit_stage2(
     joint_warmup_steps: int = 500,
     single_view_prob: float = 0.25,
     use_thread_prefetch: bool = False,
+    max_train_batches: int | None = None,
     val_max_batches: int | None = None,
     start_epoch: int = 0,
     start_global_step: int = 0,
@@ -1245,9 +1388,13 @@ def fit_stage2(
     """Run two-phase Stage 2A Vision SFT (Phase 1 adapter warmup -> Phase 2 discriminative-LR joint)."""
     if not 0.0 <= float(single_view_prob) <= 1.0:
         raise ValueError("single_view_prob must be in [0, 1]")
+    if max_train_batches is not None and int(max_train_batches) < 1:
+        raise ValueError("max_train_batches must be >= 1")
     total_epochs = max(int(warmup_epochs) + int(joint_epochs), 1)
     # Single-pass epoch: 75% V=4 + 25% V=1 (when train_loader_v1 is set) sums to 1x dataset pass
     steps_per_epoch = max(len(train_loader_v4), 1)
+    if max_train_batches is not None:
+        steps_per_epoch = min(steps_per_epoch, int(max_train_batches))
     phase1_total_steps = max(steps_per_epoch * max(int(warmup_epochs), 1), 1)
     phase2_total_steps = max(steps_per_epoch * max(int(joint_epochs), 1), 1)
     # Guard against resuming an older 2x-step warmup ckpt (e.g. 8204 steps) under new 1x warmup_epochs=2
@@ -1340,6 +1487,8 @@ def fit_stage2(
             single_view_prob=single_view_prob,
             seed=int(seed) + epoch * 1009,
         ):
+            if max_train_batches is not None and n_batches >= int(max_train_batches):
+                break
             wait_s += time.perf_counter() - wait_start
             global_step += 1
             if in_warmup_phase:

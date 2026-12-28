@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -10,6 +11,7 @@ import torch.nn.functional as F
 
 from creator_base.config import VisionStemConfig
 from creator_base.models.layers import RMSNorm
+from creator_base.vision.renderer import project_points_to_ndc_torch
 
 
 class LayerNorm2d(nn.Module):
@@ -774,6 +776,157 @@ class VisionStem(nn.Module):
             anchor_uv=anchor_uv,
         )
         return vis_tokens
+
+    def lift_local_features_from_pyramid(
+        self,
+        feat_40x40: torch.Tensor,
+        local_pos_mm: torch.Tensor,
+        camera_params: torch.Tensor,
+        local_mask: torch.Tensor | None = None,
+        image_size: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Explicit 3D->2D high-res feature lifting: project each local 3D part onto 40x40 feature maps.
+
+        Args:
+            feat_40x40:    [B, V, d_model, 40, 40] high-res ConvNeXt pyramid feature maps
+            local_pos_mm:  [B, L, 3] world 3D coordinates of placed local parts in mm
+            camera_params: [B, 16] or [B, V, 16] known camera extrinsics/intrinsics
+            local_mask:    optional [B, L] bool mask (True = valid placed part)
+            image_size:    square render resolution (defaults to `self.cfg.image_size`)
+
+        Returns:
+            lifted_feat: [B, L, d_model] depth-weighted multi-view sampled 2D visual features
+            valid_mask:  [B, L] bool mask (False for padded slots, wild cameras, or out-of-view parts)
+        """
+        B, V, d, _, _ = feat_40x40.shape
+        L = int(local_pos_mm.shape[1])
+        if L == 0:
+            return (
+                feat_40x40.new_zeros(B, 0, d),
+                torch.zeros(B, 0, dtype=torch.bool, device=feat_40x40.device),
+            )
+
+        res = int(image_size if image_size is not None else self.cfg.image_size)
+        uv, in_view, depth_mm = project_points_to_ndc_torch(
+            local_pos_mm, camera_params, image_size=res
+        )  # uv: [B, V_cam, L, 2], in_view: [B, V_cam, L], depth_mm: [B, V_cam, L]
+        if uv.shape[1] != V:
+            if uv.shape[1] == 1:
+                uv = uv.expand(B, V, L, 2)
+                in_view = in_view.expand(B, V, L)
+                depth_mm = depth_mm.expand(B, V, L)
+            else:
+                v_min = min(int(uv.shape[1]), V)
+                uv = uv[:, :v_min]
+                in_view = in_view[:, :v_min]
+                depth_mm = depth_mm[:, :v_min]
+                feat_40x40 = feat_40x40[:, :v_min]
+                V = v_min
+
+        # Sample each view's 40x40 high-res feature map at exact projected part coordinates
+        per_view_feats: list[torch.Tensor] = []
+        for v in range(V):
+            grid_v = uv[:, v].unsqueeze(2).to(device=feat_40x40.device, dtype=feat_40x40.dtype)  # [B, L, 1, 2]
+            samp_v = F.grid_sample(
+                feat_40x40[:, v],
+                grid_v,
+                mode="bilinear",
+                padding_mode="border",
+                align_corners=True,
+            ).squeeze(-1).transpose(1, 2)  # [B, L, d]
+            per_view_feats.append(samp_v)
+
+        stacked = torch.stack(per_view_feats, dim=1)  # [B, V, L, d]
+        # Inverse-depth weighting prioritizes closer views with sharper visibility / less occlusion
+        w_raw = in_view.to(device=stacked.device, dtype=torch.float32) / depth_mm.to(
+            device=stacked.device, dtype=torch.float32
+        ).clamp_min(10.0)  # [B, V, L]
+        w_sum = w_raw.sum(dim=1, keepdim=True)  # [B, 1, L]
+        has_any_view = (w_sum.squeeze(1) > 0.0)  # [B, L]
+        w_norm = (w_raw / w_sum.clamp_min(1e-8)).to(dtype=stacked.dtype)  # [B, V, L]
+
+        lifted = (stacked * w_norm.unsqueeze(-1)).sum(dim=1)  # [B, L, d]
+        valid = has_any_view
+        if local_mask is not None:
+            valid = valid & local_mask.to(device=valid.device, dtype=torch.bool)
+        lifted = lifted * valid.to(dtype=lifted.dtype).unsqueeze(-1)
+        return lifted, valid
+
+
+@dataclass
+class PureVisionAuxOutput:
+    """Outputs of training-only non-cheatable pure-vision auxiliary heads (0 inference params)."""
+
+    bow_logits: torch.Tensor | None   # [B, V_vocab] multi-label part bag-of-words logits
+    color_hist_logits: torch.Tensor   # [B, 8] global 8-class color distribution logits
+    bbox_extents_scaled: torch.Tensor # [B, 3] predicted [max(dx,dz), min(dx,dz), dy] / 50mm
+
+
+class PureVisionAuxHeads(nn.Module):
+    """Training-only non-cheatable pure-vision heads conditioned STRICTLY on `vision_tokens`.
+
+    Never receives any 3D prefix (`local_tokens` / `local_pos_mm`), forcing `VisionStem`
+    to genuinely encode part inventory, color distribution, and physical 3D assembly scale.
+    Excluded from inference & ONNX export (0 inference parameters).
+    """
+
+    def __init__(self, d_model: int = 448, num_color_roles: int = 8) -> None:
+        super().__init__()
+        self.pool_norm = RMSNorm(d_model)
+        self.pool_gate = nn.Linear(d_model, 1)
+        self.fuse_proj = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            RMSNorm(d_model),
+        )
+        # 1) Open-vocab Part Bag-of-Words via cosine alignment with Mesh2Token `e_vocab`
+        self.bow_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.bow_log_temp = nn.Parameter(torch.tensor(math.log(10.0)))
+        self.bow_bias = nn.Parameter(torch.tensor(-2.0))
+
+        # 2) Global 8-class color histogram head
+        self.color_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, num_color_roles),
+        )
+
+        # 3) Global yaw-invariant 3D bounding box extents [max(dx,dz), min(dx,dz), dy] / 50mm
+        self.bbox_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 3),
+        )
+
+    def forward(
+        self,
+        vision_tokens: torch.Tensor,
+        e_vocab: torch.Tensor | None = None,
+    ) -> PureVisionAuxOutput:
+        h = self.pool_norm(vision_tokens)  # [B, 136, d]
+        attn_w = F.softmax(self.pool_gate(h), dim=1)  # [B, 136, 1]
+        pooled_attn = (h * attn_w).sum(dim=1)         # [B, d]
+        pooled_max = h.amax(dim=1)                    # [B, d]
+        vis_global = self.fuse_proj(torch.cat([pooled_attn, pooled_max], dim=-1))  # [B, d]
+
+        bow_logits = None
+        if e_vocab is not None and e_vocab.shape[0] > 0:
+            q = F.normalize(self.bow_proj(vis_global), p=2, dim=-1, eps=1e-6)
+            k = F.normalize(e_vocab.detach().to(device=q.device, dtype=q.dtype), p=2, dim=-1, eps=1e-6)
+            scale = self.bow_log_temp.exp().clamp(1.0, 30.0).to(dtype=q.dtype)
+            bow_logits = torch.matmul(q, k.transpose(0, 1)) * scale + self.bow_bias.to(dtype=q.dtype)
+
+        color_hist_logits = self.color_head(vis_global)
+        bbox_extents_scaled = F.softplus(self.bbox_head(vis_global))
+        return PureVisionAuxOutput(
+            bow_logits=bow_logits,
+            color_hist_logits=color_hist_logits,
+            bbox_extents_scaled=bbox_extents_scaled,
+        )
 
 
 class Projection2D3DAuxHead(nn.Module):

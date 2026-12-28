@@ -203,6 +203,58 @@ def decode_camera_params_16d(
     return R_cam, t_cam_mm, fx, fy, cx, cy
 
 
+def project_points_to_ndc_torch(
+    points_mm: torch.Tensor,
+    camera_params: torch.Tensor,
+    image_size: int = 640,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiable PyTorch 3D->2D pinhole projection matching `decode_camera_params_16d`.
+
+    Args:
+        points_mm:     [B, L, 3] world coordinates in mm
+        camera_params: [B, 16] or [B, V, 16] normalized 16D camera descriptors
+        image_size:    square render resolution (default 640)
+
+    Returns:
+        uv:       [B, V, L, 2] NDC coordinates in [-1, 1] matching `grid_sample(align_corners=True)`
+        in_view:  [B, V, L] bool mask (True iff non-wild camera, Z_c > 1mm, and inside frame)
+        depth_mm: [B, V, L] camera-space Z depth in mm (clamped >= 1e-3 for safe division)
+    """
+    cam = camera_params.float()
+    if cam.ndim == 2:
+        cam = cam.unsqueeze(1)  # [B, 1, 16]
+    pts = points_mm.float()  # [B, L, 3]
+    B, V, _ = cam.shape
+    L = pts.shape[1]
+
+    is_known_cam = cam.abs().sum(dim=-1, keepdim=True) > 1e-6  # [B, V, 1]
+    R_cam = cam[..., :9].view(B, V, 3, 3)                      # [B, V, 3, 3]
+    t_cam = cam[..., 9:12] * float(CAMERA_TRANS_SCALE_MM)      # [B, V, 3]
+    fx_n = cam[..., 12:13]                                     # fx / W, [B, V, 1]
+    fy_n = cam[..., 13:14]                                     # fy / H, [B, V, 1]
+    cx_n = cam[..., 14:15]                                     # cx / W, [B, V, 1]
+    cy_n = cam[..., 15:16]                                     # cy / H, [B, V, 1]
+
+    # p_cam = R_cam @ p_world + t_cam -> [B, V, L, 3]
+    p_cam = torch.einsum("bvij,blj->bvli", R_cam, pts) + t_cam.unsqueeze(2)
+    z_raw = p_cam[..., 2]                                      # [B, V, L]
+    z_safe = z_raw.clamp_min(1e-3)
+
+    # Exact pixel-center NDC: u = 2 * ((fx_n * (X/Z) + cx_n) * W / (W - 1)) - 1
+    scale_ndc = 2.0 * float(image_size) / max(float(image_size - 1), 1.0)
+    u_raw = (fx_n * (p_cam[..., 0] / z_safe) + cx_n) * scale_ndc - 1.0
+    v_raw = (fy_n * (p_cam[..., 1] / z_safe) + cy_n) * scale_ndc - 1.0
+
+    in_view = (
+        is_known_cam
+        & (z_raw > 1.0)
+        & (u_raw.abs() <= 1.05)
+        & (v_raw.abs() <= 1.05)
+    )
+    uv = torch.stack([u_raw.clamp(-1.0, 1.0), v_raw.clamp(-1.0, 1.0)], dim=-1)
+    return uv, in_view, z_safe
+
+
 def camera_from_params_16d(
     params: np.ndarray,
     width: int = 640,

@@ -53,10 +53,12 @@ _CACHE_SCHEMA_VERSION = 2
 # Known optional keys that may be omitted in earlier Stage 1 checkpoints (zero/default-initialized).
 _OPTIONAL_LEGACY_SUFFIXES = (
     "backbone.world_pose_proj.",
+    "backbone.vis_lift_norm.",
+    "backbone.vis_lift_proj.",
     "heads.contact_manifold.angle_mode_head.",
     "heads.contact_manifold.zero_delta_head.",
 )
-_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.")
+_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.", "vision_aux.")
 
 
 @dataclass
@@ -355,7 +357,7 @@ def load_checkpoint_model(
 
         # Populate documented zero-initialized legacy optional keys explicitly before strict load
         for k in list(missing):
-            if k.startswith("backbone.world_pose_proj."):
+            if k.startswith(("backbone.world_pose_proj.", "backbone.vis_lift_norm.", "backbone.vis_lift_proj.")):
                 filtered[k] = model_sd[k].clone()
 
         load_res = model.load_state_dict(filtered, strict=False)

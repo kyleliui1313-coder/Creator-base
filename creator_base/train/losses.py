@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from creator_base.config import PHYSICAL_SCALE_MM
 from creator_base.models.action_heads import ActionHeadsOutput
 from creator_base.models.mesh2token import Mesh2TokenOutput
+from creator_base.models.vision_stem import PureVisionAuxOutput
 
 
 @dataclass
@@ -468,6 +469,12 @@ def assembly_decision_loss(
     mtp_weight: float = 0.2,
     proj_weight: float = 0.3,
     label_smoothing: float = 0.0,
+    vision_aux: PureVisionAuxOutput | None = None,
+    target_vis_bow: torch.Tensor | None = None,
+    target_vis_color_hist: torch.Tensor | None = None,
+    target_vis_bbox_mm: torch.Tensor | None = None,
+    vis_aux_valid_mask: torch.Tensor | None = None,
+    vis_aux_weight: float = 0.5,
 ) -> LossBreakdown:
     """Unified Stage 1 & Stage 2 supervised loss across Focus, Op, Open Vocab, Contact, MTP, Critic.
 
@@ -705,6 +712,62 @@ def assembly_decision_loss(
             loss_proj = uv_err + 0.5 * vis_err
             total = total + proj_weight * loss_proj
             terms["proj_2d3d"] = float(loss_proj.detach().item())
+
+    # Stage 2 training-only non-cheatable pure-vision auxiliary losses (conditioned strictly on vision_tokens)
+    if vision_aux is not None and float(vis_aux_weight) > 0.0:
+        B_vis = int(vision_aux.color_hist_logits.shape[0])
+        v_mask = (
+            vis_aux_valid_mask.to(device=vision_aux.color_hist_logits.device, dtype=torch.bool)
+            if vis_aux_valid_mask is not None
+            else torch.ones(B_vis, dtype=torch.bool, device=vision_aux.color_hist_logits.device)
+        )
+        if bool(v_mask.any()):
+            vis_aux_total = vision_aux.color_hist_logits.new_tensor(0.0)
+            has_vis_aux = False
+            if vision_aux.bow_logits is not None and target_vis_bow is not None:
+                t_bow = target_vis_bow.to(
+                    device=vision_aux.bow_logits.device, dtype=torch.float32
+                ).clamp(0.0, 1.0)
+                # Class-imbalance pos_weight (typical set uses ~5-15% of 512 vocab parts)
+                pos_w = vision_aux.bow_logits.new_tensor(8.0, dtype=torch.float32)
+                per_bow = F.binary_cross_entropy_with_logits(
+                    vision_aux.bow_logits.float(), t_bow, pos_weight=pos_w, reduction="none"
+                ).mean(dim=-1)
+                loss_bow = _masked_mean(per_bow, v_mask)
+                vis_aux_total = vis_aux_total + loss_bow
+                terms["vis_bow_bce"] = float(loss_bow.detach().item())
+                has_vis_aux = True
+
+            if target_vis_color_hist is not None:
+                t_ch = target_vis_color_hist.to(
+                    device=vision_aux.color_hist_logits.device, dtype=torch.float32
+                ).clamp_min(0.0)
+                t_ch = t_ch / t_ch.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                log_p = F.log_softmax(vision_aux.color_hist_logits.float(), dim=-1)
+                per_col = -(t_ch * log_p).sum(dim=-1)
+                loss_col = _masked_mean(per_col, v_mask)
+                vis_aux_total = vis_aux_total + loss_col
+                terms["vis_color_kl"] = float(loss_col.detach().item())
+                has_vis_aux = True
+
+            if target_vis_bbox_mm is not None:
+                t_bb = (
+                    target_vis_bbox_mm.to(
+                        device=vision_aux.bbox_extents_scaled.device, dtype=torch.float32
+                    )
+                    / float(PHYSICAL_SCALE_MM)
+                )
+                per_bb = F.smooth_l1_loss(
+                    vision_aux.bbox_extents_scaled.float(), t_bb, beta=0.2, reduction="none"
+                ).mean(dim=-1)
+                loss_bb = _masked_mean(per_bb, v_mask)
+                vis_aux_total = vis_aux_total + loss_bb
+                terms["vis_bbox_l1"] = float(loss_bb.detach().item())
+                has_vis_aux = True
+
+            if has_vis_aux:
+                total = total + float(vis_aux_weight) * vis_aux_total.to(dtype=total.dtype)
+                terms["vis_aux"] = float(vis_aux_total.detach().item())
 
     terms["total"] = float(total.detach().item())
     return LossBreakdown(total=total, terms=terms)
