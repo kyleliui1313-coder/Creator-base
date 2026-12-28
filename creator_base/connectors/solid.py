@@ -20,7 +20,7 @@ _GRID_BYTES = 32 * 1024 * 1024
 _COARSE_MIN_VOXELS = 200_000
 _COARSE_PITCH_MM = 0.30
 _COARSE_MIN_SPEEDUP_RATIO = 16
-_PARITY_MIN_ODD = 12
+_PARITY_MIN_GOOD = 12
 
 # 7 deterministic antipodal ray pairs (6 slightly-jittered cardinal + 8 diagonal)
 # used to certify true solid interior vs sealed hollow cavities.
@@ -51,20 +51,34 @@ _STENCIL_UU = _STENCIL_UU.ravel()
 _STENCIL_VV = _STENCIL_VV.ravel()
 
 
-def _caster(entry):
+def _mesh_index_record(entry):
     mesh = entry.mesh
     # Retain the owner with the index. Never pickle an Embree scene in a Part Bank.
     key = id(mesh)
     item = _rays.pop(key, None)
     if item is None:
         count("bvh_builds")
-        item = (mesh, RayMeshIntersector(trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)))
+        verts = np.asarray(mesh.vertices, dtype=np.float64)
+        faces = np.asarray(mesh.faces, dtype=np.int64)
+        tm = trimesh.Trimesh(verts, faces, process=False)
+        e1 = verts[faces[:, 1]] - verts[faces[:, 0]]
+        e2 = verts[faces[:, 2]] - verts[faces[:, 0]]
+        fn = np.cross(e1, e2)
+        fn_norm = np.linalg.norm(fn, axis=1, keepdims=True)
+        unit_fn = np.divide(fn, np.maximum(fn_norm, 1e-12))
+        is_wt = bool(tm.is_watertight)
+        is_wc = bool(tm.is_winding_consistent)
+        item = (mesh, RayMeshIntersector(tm), verts, faces, unit_fn, is_wt, is_wc)
     else:
         count("bvh_hits")
     _rays[key] = item
     if len(_rays) > _RAY_CACHE_MAX:
         _rays.popitem(last=False)
-    return item[1]
+    return item
+
+
+def _caster(entry):
+    return _mesh_index_record(entry)[1]
 
 
 def _grid(entry, rot, off, vertices, origin, dims, pitch):
@@ -187,44 +201,115 @@ def _occupancy(entry, rot, off, vertices, origin, dims, pitch):
     return ~outside, shell
 
 
-def _batch_parity_inside(entry, rot, off, points_world):
-    """Test 14 antipodal rays per witness point in one Embree call.
+def _solid_angle_winding_numbers(verts, faces, points_local):
+    """Exact Van Oosterom & Strackee (1983) solid-angle generalized winding number.
 
-    Returns a boolean array of length M: True iff EVERY ray hits the mesh (no
-    open escape to infinity) and at least _PARITY_MIN_ODD rays cross an odd
-    number of distinct surfaces (ruling out hollow cavities sealed by a coarse
-    voxel grid, such as a box with a sub-pitch pinhole).
+    For any closed oriented surface (including unions of touching coplanar slabs with
+    arbitrary sub-pitch slits), W(p) == 0 identically outside all volumes (including
+    inside any open cavity) and W(p) >= 1 strictly inside solid material.
+    """
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+    out = np.empty(len(points_local), dtype=np.float64)
+    for i, p in enumerate(points_local):
+        a = v0 - p
+        b = v1 - p
+        c = v2 - p
+        la = np.linalg.norm(a, axis=1)
+        lb = np.linalg.norm(b, axis=1)
+        lc = np.linalg.norm(c, axis=1)
+        num = np.einsum("ij,ij->i", a, np.cross(b, c))
+        den = (
+            la * lb * lc
+            + np.einsum("ij,ij->i", a, b) * lc
+            + np.einsum("ij,ij->i", b, c) * la
+            + np.einsum("ij,ij->i", c, a) * lb
+        )
+        out[i] = float(np.sum(2.0 * np.arctan2(num, den)) / (4.0 * np.pi))
+    return out
+
+
+def _batch_parity_inside(entry, rot, off, points_world):
+    """Certify true solid interior via signed unmerged ray crossings + exact solid-angle winding.
+
+    Never merges opposite-normal coplanar hits (which occur at touching layered slabs),
+    requires consistent mesh winding, requires 0 ray escapes, requires >= 12/14 rays to
+    satisfy (first hit exiting, net signed crossing >= 1, odd same-sign-dedup parity),
+    and confirms with Van Oosterom & Strackee exact solid-angle winding number.
     """
     n_pts = len(points_world)
+    ok = np.zeros(n_pts, dtype=bool)
+    if n_pts == 0:
+        return ok
+    _, ray, verts, faces, unit_fn, is_wt, is_wc = _mesh_index_record(entry)
+    if not is_wc:
+        return ok
+
     n_dirs = len(_PARITY_DIRS)
-    ray = _caster(entry)
     p_local = (points_world - off) @ rot + entry.centroid_mm  # [M, 3]
     local_d = _PARITY_DIRS @ rot  # [14, 3]
     origins = np.repeat(p_local, n_dirs, axis=0)
     dirs = np.tile(local_d, (n_pts, 1))
-    _, hit, xyz = ray.intersects_id(origins, dirs, multiple_hits=True, return_locations=True)
-    ok = np.zeros(n_pts, dtype=bool)
+    tri_id, hit, xyz = ray.intersects_id(origins, dirs, multiple_hits=True, return_locations=True)
     if not len(hit):
         return ok
-    # Compute signed distance along each ray
+
     t_vals = np.sum((xyz - origins[hit]) * dirs[hit], axis=1)
     pos = t_vals > 1e-5
+    tri_id = tri_id[pos]
     hit = hit[pos]
     t_vals = t_vals[pos]
     if not len(hit):
         return ok
-    # Group by ray index via lexicographic sort on (ray_id, t)
+
+    ndot = np.sum(unit_fn[tri_id] * dirs[hit], axis=1)
+    signs = np.where(ndot > 1e-6, 1, np.where(ndot < -1e-6, -1, 0)).astype(np.int8)
+
     order = np.lexsort((t_vals, hit))
     hit_s = hit[order]
     t_s = t_vals[order]
-    # Deduplicate coplanar/shared-edge hits within 1e-3 mm on the same ray
+    sign_s = signs[order]
+
+    # Deduplicate ONLY shared-edge grazing hits with the SAME normal sign at the same t.
+    # Opposite-sign coplanar hits (+1 exit of slab 1, -1 entry of slab 2) are NEVER merged.
     is_new = np.empty(len(hit_s), dtype=bool)
     is_new[0] = True
-    is_new[1:] = (hit_s[1:] != hit_s[:-1]) | ((t_s[1:] - t_s[:-1]) > 1e-3)
-    counts = np.bincount(hit_s[is_new], minlength=n_pts * n_dirs).reshape(n_pts, n_dirs)
+    is_new[1:] = (
+        (hit_s[1:] != hit_s[:-1])
+        | (sign_s[1:] != sign_s[:-1])
+        | ((t_s[1:] - t_s[:-1]) > 1e-4)
+    )
+    h_u = hit_s[is_new]
+    s_u = sign_s[is_new]
+
+    total_rays = n_pts * n_dirs
+    counts = np.bincount(h_u, minlength=total_rays).reshape(n_pts, n_dirs)
+    signed_sum = np.bincount(h_u, weights=s_u, minlength=total_rays).reshape(n_pts, n_dirs)
+
+    # Extract nearest hit sign per ray (first element of each ray's sorted run)
+    first_mask = np.empty(len(h_u), dtype=bool)
+    first_mask[0] = True
+    first_mask[1:] = h_u[1:] != h_u[:-1]
+    first_sign = np.zeros(total_rays, dtype=np.int8)
+    first_sign[h_u[first_mask]] = s_u[first_mask]
+    first_sign = first_sign.reshape(n_pts, n_dirs)
+
     no_escape = np.all(counts >= 1, axis=1)
-    odd_counts = np.sum((counts & 1) == 1, axis=1)
-    ok = no_escape & (odd_counts >= _PARITY_MIN_ODD)
+    good_rays = (first_sign > 0) & (signed_sum >= 1.0 - 1e-6) & ((counts & 1) == 1)
+    ray_ok = no_escape & (np.sum(good_rays, axis=1) >= _PARITY_MIN_GOOD)
+    if not np.any(ray_ok):
+        return ok
+
+    # Pillar 2: Exact solid-angle winding number confirmation on ray-passing candidates.
+    pass_idx = np.flatnonzero(ray_ok)
+    w_vals = _solid_angle_winding_numbers(verts, faces, p_local[pass_idx])
+    if is_wt:
+        w_round = np.rint(w_vals)
+        w_ok = (w_round >= 1.0) & (np.abs(w_vals - w_round) < 0.05)
+    else:
+        w_ok = w_vals >= 0.75
+    ok[pass_idx[w_ok]] = True
     return ok
 
 
@@ -346,7 +431,17 @@ def _try_coarse_deep_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, 
 
 
 @timed
-def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05, *, rib_contacts=None):
+def solid_gap(
+    a,
+    b,
+    rotation,
+    offset,
+    tolerance,
+    pitch=0.05,
+    *,
+    rib_contacts=None,
+    exact_depth=False,
+):
     """Signed grid estimate. Refuse oversize queries rather than coarsen the grid."""
     pitch = min(pitch, tolerance)
     if pitch <= 0:
@@ -362,7 +457,7 @@ def solid_gap(a, b, rotation, offset, tolerance, pitch=0.05, *, rib_contacts=Non
     dims = np.ceil((hi - lo + 1.2) / pitch).astype(int) + 1
     if np.any(dims <= 0) or np.prod(dims) > 24_000_000:
         return None
-    if rib_contacts is None and int(np.prod(dims)) > _COARSE_MIN_VOXELS:
+    if not exact_depth and rib_contacts is None and int(np.prod(dims)) > _COARSE_MIN_VOXELS:
         early = _try_coarse_deep_exit(
             a, b, rotation, offset, va, vb, lo, hi, origin, dims, pitch, tolerance
         )

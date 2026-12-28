@@ -228,7 +228,7 @@ class PhysicsVerifier:
         self._obb_cache[key] = val
         return val
 
-    def _pair_gap(self, a, b, boxes_a, boxes_b):
+    def _pair_gap(self, a, b, boxes_a, boxes_b, *, exact_depth: bool = False):
         pen, gap = multi_obb_penetration_and_gap_mm(boxes_a, boxes_b)
         if (
             self._connector_vocab is not None
@@ -253,14 +253,28 @@ class PhysicsVerifier:
                     tuple(part.quat_xyzw),
                 )
 
-            key = (pose_key(a), pose_key(b), self.cfg.penetration_tolerance_mm)
-            if key not in self._mesh_gaps:
-                if len(self._mesh_gaps) >= 4096:
-                    self._mesh_gaps.clear()
-                self._mesh_gaps[key] = inspect_mating_gap(
-                    vocab, a, b, self.cfg.penetration_tolerance_mm
-                )
-            info = self._mesh_gaps[key]
+            base_key = (pose_key(a), pose_key(b), self.cfg.penetration_tolerance_mm)
+            exact_key = (*base_key, True)
+            fast_key = (*base_key, False)
+            if exact_depth:
+                info = self._mesh_gaps.get(exact_key)
+                if info is None:
+                    if len(self._mesh_gaps) >= 4096:
+                        self._mesh_gaps.clear()
+                    info = inspect_mating_gap(
+                        vocab, a, b, self.cfg.penetration_tolerance_mm, exact_depth=True
+                    )
+                    self._mesh_gaps[exact_key] = info
+                    self._mesh_gaps[fast_key] = info
+            else:
+                info = self._mesh_gaps.get(fast_key) or self._mesh_gaps.get(exact_key)
+                if info is None:
+                    if len(self._mesh_gaps) >= 4096:
+                        self._mesh_gaps.clear()
+                    info = inspect_mating_gap(
+                        vocab, a, b, self.cfg.penetration_tolerance_mm, exact_depth=False
+                    )
+                    self._mesh_gaps[fast_key] = info
             clearance = info["mesh_clearance_mm"]
             if clearance is not None:
                 return max(0., -clearance), max(0., clearance), info["regime"] == "compliant_press_fit"
@@ -652,7 +666,9 @@ class PhysicsVerifier:
         max_pen = 0.0
         adj: dict[int, list[int]] = {i: [] for i in range(n)}
         for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
-            pen, gap, _ = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])
+            pen, gap, _ = self._pair_gap(
+                parts[i], parts[j], all_obbs[i], all_obbs[j], exact_depth=True
+            )
             if pen > max_pen:
                 max_pen = pen
             if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:

@@ -183,7 +183,7 @@ def _press_fit_band(depths, start, end, exterior, interior, inner, center, axis,
     return rib_contacts
 
 
-def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
+def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report, *, exact_depth=False):
     """Sample actual sections in the shaft frame. Check the entire solid separately."""
     from .sections import ANGLE
 
@@ -287,7 +287,9 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
                     report,
                 )
                 if band is not None:
-                    outside = solid_gap(shaft, bore, rotation, offset, tolerance, rib_contacts=band)
+                    outside = solid_gap(
+                        shaft, bore, rotation, offset, tolerance, rib_contacts=band, exact_depth=exact_depth
+                    )
                     report["axial_outside_gap_mm"] = outside
                     if outside is not None and outside >= -tolerance:
                         report.update(regime="compliant_press_fit", press_fit_gate="passed")
@@ -296,7 +298,7 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
                         "outside_unresolved" if outside is None else "outside_penetration"
                     )
     # The full test also covers material outside the radial probes, including flanges.
-    whole = solid_gap(shaft, bore, rotation, offset, tolerance)
+    whole = solid_gap(shaft, bore, rotation, offset, tolerance, exact_depth=exact_depth)
     report["axial_whole_gap_mm"] = whole
     if whole is None:
         return radial if radial < -tolerance else None
@@ -304,7 +306,7 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
     return min(radial, whole, end_gap if end_gap is not None else np.inf)
 
 
-def _evaluate(vocab, first, second, tolerance, info):
+def _evaluate(vocab, first, second, tolerance, info, *, exact_depth=False):
     from .sections import shaft_compatible
 
     if vocab is None or vocab.connector is None:
@@ -381,7 +383,7 @@ def _evaluate(vocab, first, second, tolerance, info):
             info["axial_gate"] = "incompatible_profile"
             continue
         info.update(axial_gate="matched", mating_gap_triggered=True, method="axial")
-        return _axial_mesh_gap(shaft, bore, rot, off, site, tolerance, info)
+        return _axial_mesh_gap(shaft, bore, rot, off, site, tolerance, info, exact_depth=exact_depth)
     if info["axial_gate"] == "incompatible_profile":
         info["method"] = "incompatible_profile"
         return None
@@ -420,11 +422,11 @@ def _evaluate(vocab, first, second, tolerance, info):
             info.update(mating_gap_triggered=True, method="stud", selected_dist_mm=dist)
             return gap
     info.update(mating_gap_triggered=True, method="solid")
-    return solid_gap(base, child, rotation, offset, tolerance)
+    return solid_gap(base, child, rotation, offset, tolerance, exact_depth=exact_depth)
 
 
 @torch.no_grad()
-def inspect_mating_gap(vocab, first, second, tolerance):
+def inspect_mating_gap(vocab, first, second, tolerance, *, exact_depth=False):
     """Run the same geometric decision as mating_gap, preserving its diagnostic evidence."""
     info = {
         "has_stud_socket_fine_check": True,
@@ -443,7 +445,7 @@ def inspect_mating_gap(vocab, first, second, tolerance):
         "axial_whole_gap_mm": None,
         "axial_shoulder_bracket_mm": None,
     }
-    gap = _evaluate(vocab, first, second, tolerance, info)
+    gap = _evaluate(vocab, first, second, tolerance, info, exact_depth=exact_depth)
     if gap is not None and not np.isfinite(gap):
         gap = None
     info["mesh_clearance_mm"] = gap
@@ -457,6 +459,6 @@ def inspect_mating_gap(vocab, first, second, tolerance):
     return info
 
 
-def mating_gap(vocab, first, second, tolerance):
+def mating_gap(vocab, first, second, tolerance, *, exact_depth=False):
     """Return a signed clearance or None to retain the conservative OBB decision."""
-    return inspect_mating_gap(vocab, first, second, tolerance)["mesh_clearance_mm"]
+    return inspect_mating_gap(vocab, first, second, tolerance, exact_depth=exact_depth)["mesh_clearance_mm"]
