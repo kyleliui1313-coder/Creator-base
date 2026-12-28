@@ -679,10 +679,8 @@ class ThreadedBatchPrefetcher:
             except BaseException as exc:  # pragma: no cover
                 err_holder.append(exc)
             finally:
-                try:
-                    q.put(sentinel, timeout=0.2)
-                except queue.Full:
-                    pass
+                # Never drop EOF when a slow GPU leaves the queue full.
+                _put_interruptible(sentinel)
 
         th = threading.Thread(target=_producer, daemon=True)
         th.start()
@@ -713,6 +711,7 @@ def evaluate_stage2_loader(
     prefix: str = "val",
     force_no_image: bool = False,
     early_step_max: int = 10,
+    use_thread_prefetch: bool = False,
     max_batches: int | None = None,
 ) -> dict[str, float]:
     """Evaluate Stage 2 model on decision accuracy + 2D-3D projection MAE/vis + early-step breakdown."""
@@ -748,10 +747,18 @@ def evaluate_stage2_loader(
         prev_skip_images = bool(ds_target.skip_images)
         ds_target.skip_images = True
 
+    started = time.perf_counter()
+    limit = len(loader) if max_batches is None else min(len(loader), max_batches)
+    if prefix == "base":
+        print(f"[Stage 2A baseline] starting {limit} batches (no images)", flush=True)
     try:
-        for b_idx, batch in enumerate(loader):
+        source = ThreadedBatchPrefetcher(loader) if use_thread_prefetch else loader
+        for b_idx, batch in enumerate(source):
             if max_batches is not None and b_idx >= int(max_batches):
                 break
+            if prefix == "base" and (b_idx == 0 or b_idx % 50 == 0):
+                elapsed = time.perf_counter() - started
+                print(f"[Stage 2A baseline] loaded {b_idx+1}/{limit} elapsed={elapsed:.1f}s", flush=True)
             local_mask = _to_device(batch["local_mask"], dev)
             e_vocab = _to_device(batch["e_vocab"], dev)
             use_images = None if force_no_image else prepare_images_tensor(batch.get("images"), dev)
@@ -1099,7 +1106,7 @@ def fit_stage2(
             raise ValueError("Use a fresh output directory or resume the existing Stage 2 run")
         t0_base = time.perf_counter()
         before = evaluate_stage2_loader(
-            trainer, val_loader, num_loops=num_loops, prefix="base",
+            trainer, val_loader, use_thread_prefetch=use_thread_prefetch, num_loops=num_loops, prefix="base",
             force_no_image=True, max_batches=val_max_batches,
         )
         if "base_vocab_top1" not in before:
@@ -1117,7 +1124,7 @@ def fit_stage2(
     elif selection["max_noimg_drop"] != max_noimg_drop:
         raise ValueError("Resume with the same --max-noimg-drop as the original run")
     first_epoch = max(1, int(start_epoch) + 1)
-    log_every = max(steps_per_epoch // 10, 1) if steps_per_epoch >= 50 else 0
+    log_every = min(100, max(steps_per_epoch // 10, 1)) if steps_per_epoch >= 50 else 0
     for epoch in range(first_epoch, total_epochs + 1):
         t0_ep = time.perf_counter()
         in_warmup_phase = epoch <= int(warmup_epochs)
@@ -1139,9 +1146,12 @@ def fit_stage2(
 
         term_sums: dict[str, float] = {}
         n_batches = 0
+        wait_s = 0.0
+        wait_start = time.perf_counter()
         for batch in _iter_interleaved_loaders(
             train_loader_v4, train_loader_v1, use_thread_prefetch=use_thread_prefetch
         ):
+            wait_s += time.perf_counter() - wait_start
             global_step += 1
             if global_step <= lr_warmup_steps:
                 factor = float(global_step) / float(lr_warmup_steps)
@@ -1158,7 +1168,7 @@ def fit_stage2(
             for k, v in bd.terms.items():
                 term_sums[k] = term_sums.get(k, 0.0) + float(v)
             n_batches += 1
-            if log_every and (n_batches % log_every == 0 or n_batches == steps_per_epoch):
+            if log_every and (n_batches == 1 or n_batches % log_every == 0 or n_batches == steps_per_epoch):
                 elapsed = time.perf_counter() - t0_ep
                 rate = n_batches / max(elapsed, 1e-6)
                 eta = (steps_per_epoch - n_batches) / max(rate, 1e-6)
@@ -1166,18 +1176,21 @@ def fit_stage2(
                 print(
                     f"[Stage 2A ep {epoch}/{total_epochs} {phase_name}] "
                     f"step {n_batches}/{steps_per_epoch} ({100.0 * n_batches / steps_per_epoch:.0f}%) "
-                    f"loss={avg_loss:.3f} {rate:.1f} it/s elapsed={elapsed:.0f}s eta={eta:.0f}s",
+                    f"loss={avg_loss:.3f} {rate:.2f} it/s elapsed={elapsed:.0f}s eta={eta:.0f}s "
+                    f"loader_wait={100*wait_s/max(elapsed, 1e-6):.1f}%",
                     flush=True,
                 )
+
+            wait_start = time.perf_counter()
 
         trainer.flush_grad()
         train_summary = {f"train_{k}": v / max(n_batches, 1) for k, v in term_sums.items()}
 
         val_summary = evaluate_stage2_loader(
-            trainer, val_loader, num_loops=num_loops, prefix="val", max_batches=val_max_batches
+            trainer, val_loader, use_thread_prefetch=use_thread_prefetch, num_loops=num_loops, prefix="val", max_batches=val_max_batches
         )
         val_summary.update(evaluate_stage2_loader(
-            trainer, val_loader, num_loops=num_loops, prefix="val_noimg",
+            trainer, val_loader, use_thread_prefetch=use_thread_prefetch, num_loops=num_loops, prefix="val_noimg",
             force_no_image=True, max_batches=val_max_batches
         ))
         for key, base in selection["baseline"].items():

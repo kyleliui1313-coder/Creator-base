@@ -599,6 +599,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
             )
             print(f"Loaded Stage 1 checkpoint: {json.dumps(rep)}")
 
+    print("[Stage 2A] loading part bank and view metadata", flush=True)
     # Share a single Stage1PartBank + views_meta + base train Stage1SequenceDataset across V=4/V=1
     # to avoid loading steps_train.pt twice (saves 1.5-4 GB RAM on 16 GB Windows machines!)
     shared_bank = Stage1PartBank.load(Path(args.stage1_data_dir) / "part_bank.pt")
@@ -606,6 +607,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         Path(args.vision_cache_dir) / "views_meta.pt", map_location="cpu", weights_only=False
     )
     collate_fn = partial(collate_stage2_batch, e_vocab=shared_bank.e_vocab)
+    print("[Stage 2A] loading steps_train.pt", flush=True)
     shared_train_base = Stage1SequenceDataset(
         args.stage1_data_dir,
         split="train",
@@ -667,6 +669,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
             collate_fn=collate_fn,
         )
 
+    print("[Stage 2A] loading steps_val.pt", flush=True)
     val_ds = Stage2VisionDataset(
         args.stage1_data_dir,
         args.vision_cache_dir,
@@ -681,6 +684,16 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         cache_images_ram=shared_img_cache is not None,
         image_ram_cache=shared_img_cache,
     )
+    cache_mib = int(getattr(args, "context_cache_mib", 0))
+    if cache_mib < 0 or (cache_mib and args.num_workers != 0):
+        raise ValueError("Use nonnegative --context-cache-mib with --num-workers 0 to share cached contexts")
+    if cache_mib:
+        budget = cache_mib * 1024**2
+        shared_train_base.enable_context_cache(budget * 4 // 5)
+        val_ds.base.enable_context_cache(budget // 5)
+    print(f"[Stage 2A] train={len(train_ds_v4)} val={len(val_ds)} "
+          f"context_cache={cache_mib} MiB image_cache={shared_img_cache is not None} "
+          f"workers={args.num_workers}", flush=True)
     val_loader = (
         DataLoader(
             val_ds,
@@ -1158,6 +1171,8 @@ def main() -> None:
         action="store_true",
         help="Cache decoded unique JPEGs as compact uint8 tensors in RAM and normalize on GPU (ideal for >=32 GB RAM hosts)",
     )
+    p_ts2.add_argument("--context-cache-mib", type=int, default=0,
+                       help="CPU context cache budget in MiB, 80/20 train/val. Requires --num-workers 0.")
     p_ts2.add_argument("--val-max-batches", type=int, default=None)
 
     p_ev2 = sub.add_parser(

@@ -494,6 +494,13 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
         s1_dir, split="train", part_bank=shared_bank, max_local_parts=8, hard_neg_prob=0.25
     )
 
+    shared_train_base.enable_context_cache(2**20)
+    first = shared_train_base[0]
+    saved = first["local_pos_mm"].clone()
+    first["local_pos_mm"].add_(99)
+    torch.testing.assert_close(shared_train_base[0]["local_pos_mm"], saved)
+    assert shared_train_base._cached_context.cache_info().hits == 1
+
     ds_v4 = Stage2VisionDataset(
         s1_dir, vis_dir, split="train", num_views=4, image_size=128,
         part_bank=shared_bank, views_meta=shared_vmeta, base_dataset=shared_train_base,
@@ -738,3 +745,23 @@ def test_stage2_uint8_ram_cache_parity_and_skip_images(tmp_path: Path) -> None:
     assert t_norm is not None and t_norm.dtype == torch.float32
     assert torch.allclose(t_f32, t_norm, atol=1e-6)
 
+
+
+def test_slow_consumer_cannot_lose_prefetch_eof():
+    import threading
+    import time
+    from creator_base.train.stage2 import ThreadedBatchPrefetcher
+
+    seen = []
+
+    def consume():
+        for batch in ThreadedBatchPrefetcher([1, 2], prefetch_depth=1):
+            seen.append(batch)
+            if batch == 1:
+                time.sleep(0.4)
+
+    thread = threading.Thread(target=consume, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert seen == [1, 2]

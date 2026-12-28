@@ -73,6 +73,75 @@ def _part_world_aabb(obbs: Sequence[OrientedBox]) -> tuple[np.ndarray, np.ndarra
     return lo, hi
 
 
+def batch_obb_penetration_and_gap_mm(
+    centers_a: np.ndarray,
+    axes_a: np.ndarray,
+    ext_a: np.ndarray,
+    centers_b: np.ndarray,
+    axes_b: np.ndarray,
+    ext_b: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized exact 3D OBB 15-axis Gottschalk SAT for `P` box pairs.
+
+    Args:
+        centers_a, centers_b: `[P, 3]` float64 box centers in mm.
+        axes_a, axes_b:       `[P, 3, 3]` float64 rotation matrices (columns = unit local axes).
+        ext_a, ext_b:         `[P, 3]` float64 half-extents in mm.
+
+    Returns:
+        (pen_mm [P], gap_mm [P]) mathematically identical to `obb_penetration_and_gap_mm`.
+    """
+    p = centers_a.shape[0]
+    if p == 0:
+        empty = np.zeros((0,), dtype=np.float64)
+        return empty, empty
+
+    # Express B in frame A: R[p, i, j] = a_i . b_j, t[p, i] = a_i . (c_b - c_a)
+    t_w = centers_b - centers_a  # [P, 3]
+    R = np.einsum("pji,pjk->pik", axes_a, axes_b)  # [P, 3, 3]
+    t = np.einsum("pji,pj->pi", axes_a, t_w)       # [P, 3]
+    absR = np.abs(R)
+
+    # 3 face axes of A: a_0, a_1, a_2
+    proj_b_on_a = np.einsum("pik,pk->pi", absR, ext_b)  # [P, 3]
+    ov_a = ext_a + proj_b_on_a - np.abs(t)              # [P, 3]
+
+    # 3 face axes of B: b_0, b_1, b_2
+    proj_a_on_b = np.einsum("pki,pk->pi", absR, ext_a)  # [P, 3]
+    dist_b = np.abs(np.einsum("pki,pk->pi", R, t))      # [P, 3]
+    ov_b = proj_a_on_b + ext_b - dist_b                 # [P, 3]
+
+    min_ov = np.minimum(ov_a.min(axis=1), ov_b.min(axis=1))  # [P]
+
+    # 9 edge-edge cross-product axes: a_i x b_j
+    # Cyclic index pairs: i=0 -> (1,2), i=1 -> (2,0), i=2 -> (0,1)
+    i1 = np.array([1, 2, 0])
+    i2 = np.array([2, 0, 1])
+    # Compute all 9 norms: ||a_i x b_j|| = sqrt(R[i1, j]^2 + R[i2, j]^2) -> [P, 3, 3]
+    r_i1 = R[:, i1, :]      # [P, 3, 3]
+    r_i2 = R[:, i2, :]      # [P, 3, 3]
+    norms = np.hypot(r_i1, r_i2)  # [P, 3, 3]
+    valid = norms > 1e-6
+
+    if np.any(valid):
+        a_i1 = absR[:, i1, :]  # [P, 3, 3]
+        a_i2 = absR[:, i2, :]  # [P, 3, 3]
+        pa_raw = ext_a[:, i1, None] * a_i2 + ext_a[:, i2, None] * a_i1  # [P, 3, 3]
+
+        a_j1 = absR[:, :, i1]  # [P, 3, 3]
+        a_j2 = absR[:, :, i2]  # [P, 3, 3]
+        pb_raw = ext_b[:, None, i1] * a_j2 + ext_b[:, None, i2] * a_j1  # [P, 3, 3]
+
+        dist_raw = np.abs(t[:, i2, None] * r_i1 - t[:, i1, None] * r_i2)  # [P, 3, 3]
+        safe_n = np.where(valid, norms, 1.0)
+        ov_e = np.where(valid, (pa_raw + pb_raw - dist_raw) / safe_n, np.inf)  # [P, 3, 3]
+        min_ov = np.minimum(min_ov, ov_e.reshape(p, 9).min(axis=1))
+
+    pen = np.where(min_ov > 0.0, min_ov, 0.0)
+    gap = np.where(min_ov < 0.0, -min_ov, 0.0)
+    return pen, gap
+
+
 def obb_penetration_and_gap_mm(box_a: OrientedBox, box_b: OrientedBox) -> tuple[float, float]:
     """Exact 3D OBB Separating Axis Theorem (SAT) test (15 axes).
 
@@ -290,6 +359,13 @@ class PhysicsVerifier:
         n = len(aabbs_lo)
         if n < 2:
             return []
+        if n <= 128:
+            # Bound quadratic scratch space to small training windows.
+            overlap = aabbs_lo[:, None, 0] <= aabbs_hi[None, :, 0] + margin_mm
+            for axis in (1, 2):
+                overlap &= aabbs_lo[:, None, axis] <= aabbs_hi[None, :, axis] + margin_mm
+            ii, jj = np.nonzero(np.triu(overlap & overlap.T, 1))
+            return list(zip(ii.tolist(), jj.tolist()))
         # Sort-and-sweep along X axis for O(N log N + K) broadphase scaling to 4,000+ parts
         order = np.argsort(aabbs_lo[:, 0])
         lo_s = aabbs_lo[order]
@@ -442,6 +518,39 @@ class PhysicsVerifier:
             compliant_indices=compliant,
         )
 
+    @staticmethod
+    def _batch_single_obbs_and_aabbs(
+        parts: Sequence[AssemblyPartState],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized OBB (centers, axes, half_extents) and world AABBs for single-OBB parts."""
+        # Match the canonical float32 quaternion conversion used by part_to_obbs.
+        R = quat_to_rotmat_np(np.stack([p.quat_xyzw for p in parts])).astype(np.float64)
+        pos = np.asarray([p.pos_mm for p in parts], dtype=np.float64)  # [N, 3]
+        has_box = any(p.collision_boxes_local for p in parts)
+        if has_box:
+            bc = np.asarray(
+                [p.collision_boxes_local[0][0] if p.collision_boxes_local else p.obb_center_offset_mm for p in parts],
+                dtype=np.float64,
+            )
+            bsz = np.asarray(
+                [p.collision_boxes_local[0][1] if p.collision_boxes_local else p.bbox_size_mm for p in parts],
+                dtype=np.float64,
+            )
+            brot = np.asarray(
+                [p.collision_boxes_local[0][2] if p.collision_boxes_local else np.eye(3, dtype=np.float64) for p in parts],
+                dtype=np.float64,
+            )
+            axes = np.einsum("nij,njk->nik", R, brot)
+        else:
+            bc = np.asarray([p.obb_center_offset_mm for p in parts], dtype=np.float64)
+            bsz = np.asarray([p.bbox_size_mm for p in parts], dtype=np.float64)
+            axes = R
+
+        centers = pos + np.einsum("nij,nj->ni", R, bc)
+        exts = bsz * 0.5
+        world_half = np.einsum("nij,nj->ni", np.abs(axes), exts)
+        return centers, axes, exts, centers - world_half, centers + world_half
+
     def build_contact_graph(
         self,
         parts: Sequence[AssemblyPartState],
@@ -452,11 +561,46 @@ class PhysicsVerifier:
         if n < 2:
             return adj
 
+        margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
+
+        # Fast vectorized batch SAT path when running pure OBB checks on single-OBB parts
+        # (direct SAT remains authoritative at the decision boundaries).
+        if self._connector_vocab is None and all(
+            (not p.collision_boxes_local) or len(p.collision_boxes_local) == 1 for p in parts
+        ):
+            centers, axes, exts, lo_arr, hi_arr = self._batch_single_obbs_and_aabbs(parts)
+            cand_pairs = self._broadphase_candidate_pairs(lo_arr, hi_arr, margin)
+            if not cand_pairs:
+                return adj
+            pair_arr = np.asarray(cand_pairs, dtype=np.int64)
+            ia = pair_arr[:, 0]
+            ib = pair_arr[:, 1]
+            pens, gaps = batch_obb_penetration_and_gap_mm(
+                centers[ia], axes[ia], exts[ia], centers[ib], axes[ib], exts[ib]
+            )
+            ok = (pens <= self.cfg.penetration_tolerance_mm) & (
+                gaps <= self.cfg.contact_snap_tolerance_mm
+            )
+            # The reduced SAT formula assumes orthonormal axes. Recheck float32
+            # rotation roundoff near either decision boundary with direct projection.
+            near = (np.abs(pens - self.cfg.penetration_tolerance_mm) < 1e-3) | (
+                np.abs(gaps - self.cfg.contact_snap_tolerance_mm) < 1e-3
+            )
+            for k in np.flatnonzero(near):
+                i, j = int(ia[k]), int(ib[k])
+                pen, gap = obb_penetration_and_gap_mm(part_to_obbs(parts[i])[0], part_to_obbs(parts[j])[0])
+                ok[k] = pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm
+            for idx_k in np.flatnonzero(ok):
+                i = int(ia[idx_k])
+                j = int(ib[idx_k])
+                adj[i].append((j, 1))
+                adj[j].append((i, 1))
+            return adj
+
         cached = [self._part_obbs_and_aabb(p) for p in parts]
         all_obbs = [c[0] for c in cached]
         lo_arr = np.stack([c[1] for c in cached], axis=0)
         hi_arr = np.stack([c[2] for c in cached], axis=0)
-        margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
             pen, gap, _ = self._pair_gap(parts[i], parts[j], all_obbs[i], all_obbs[j])

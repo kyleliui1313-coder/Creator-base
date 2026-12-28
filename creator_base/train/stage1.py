@@ -1746,11 +1746,22 @@ class Stage1SequenceDataset(Dataset):
         # Unable to prove invalidity under physics check -> mask validity loss (-1.0)
         return child_vidx, pos_a, pos_b, base_cs, ordered_shifts[0], -1.0
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
-        rec = self.steps[idx]
-        prior_parts = self._build_prior_states(rec)
-        focus_j = int(rec["focus_idx_in_prior"])
+    def enable_context_cache(self, budget_bytes: int) -> None:
+        """Cache only deterministic CPU tensors. Share across the V=1/V=4 threads."""
+        from functools import lru_cache
+        n, m = self.max_local_parts, self.num_global_blocks
+        # Fixed shapes, float32 embeddings, int64 contacts, bool masks, plus object overhead.
+        cost = 4 * ((n + m) * self.part_bank.e_vocab.shape[-1] + n * 23 + m * 13)
+        cost += 8 * n * n + n + m + 8192
+        slots = min(len(self.steps), max(0, int(budget_bytes) // cost))
+        self._cached_context = lru_cache(maxsize=slots)(self._context_at) if slots else None
 
+    def _context_at(self, idx: int):
+        rec = self.steps[idx]
+        return self._make_context(rec, self._build_prior_states(rec))
+
+    def _make_context(self, rec, prior_parts):
+        focus_j = int(rec["focus_idx_in_prior"])
         # Fast spatial contact graph among prior parts
         graph = self._verifier.build_contact_graph(prior_parts)
         ctx = build_multiscale_context(
@@ -1784,6 +1795,24 @@ class Stage1SequenceDataset(Dataset):
             hits = np.flatnonzero(ctx.local_indices == new_focus_j)
         local_slot = int(hits[0]) if len(hits) > 0 else 0
 
+        return local_slot, {
+            key: getattr(ctx, key)[0] for key in (
+                "macro_e_part", "macro_meta", "macro_mask", "local_e_part", "local_meta",
+                "local_pos_mm", "local_quat_xyzw", "local_mask", "local_contact_types",
+            )
+        }
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        rec = self.steps[idx]
+        focus_j = int(rec["focus_idx_in_prior"])
+        cached = getattr(self, "_cached_context", None)
+        if cached is None:
+            prior_parts = self._build_prior_states(rec)
+            local_slot, context = self._make_context(rec, prior_parts)
+        else:
+            local_slot, stored = cached(int(idx))
+            context = {k: v.clone() for k, v in stored.items()}
+
         rng = (
             np.random.default_rng()
             if self.split == "train"
@@ -1793,6 +1822,8 @@ class Stage1SequenceDataset(Dataset):
 
         parent_vidx = int(rec["prior_vocab_idx"][focus_j])
         if is_neg:
+            if cached is not None:
+                prior_parts = self._build_prior_states(rec)
             cand_vidx, pa_idx, cb_idx, cand_cs, cand_delta, target_valid = self._sample_hard_negative(
                 rec, prior_parts, rng
             )
@@ -1821,15 +1852,7 @@ class Stage1SequenceDataset(Dataset):
             tgt_zero_delta = 1.0 if float(np.linalg.norm(tgt_delta_np)) <= 0.005 else 0.0
 
         return {
-            "macro_e_part": ctx.macro_e_part[0],
-            "macro_meta": ctx.macro_meta[0],
-            "macro_mask": ctx.macro_mask[0],
-            "local_e_part": ctx.local_e_part[0],
-            "local_meta": ctx.local_meta[0],
-            "local_pos_mm": ctx.local_pos_mm[0],
-            "local_quat_xyzw": ctx.local_quat_xyzw[0],
-            "local_mask": ctx.local_mask[0],
-            "local_contact_types": ctx.local_contact_types[0],
+            **context,
             "target_focus_idx": torch.tensor(self.num_global_blocks + local_slot, dtype=torch.long),
             "target_op": torch.tensor(0, dtype=torch.long),
             "target_vocab_idx": torch.tensor(int(rec["child_vocab_idx"]), dtype=torch.long),
