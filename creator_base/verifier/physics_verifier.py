@@ -149,50 +149,45 @@ def obb_penetration_and_gap_mm(box_a: OrientedBox, box_b: OrientedBox) -> tuple[
         penetration_mm: > 0 if boxes intersect (minimum overlap depth along SAT axes), 0 if separated.
         gap_mm:         >= 0 separation gap along best separating axis (0 if intersecting).
     """
-    t_w = box_b.center - box_a.center
-    R = box_a.axes.T @ box_b.axes
-    t = box_a.axes.T @ t_w
-    absR = np.abs(R)
-    ea = box_a.half_extents
-    eb = box_b.half_extents
+    t_world = box_b.center - box_a.center
+    axes_a = [box_a.axes[:, i] for i in range(3)]
+    axes_b = [box_b.axes[:, i] for i in range(3)]
 
-    # 3 face axes of A + 3 face axes of B
-    ov_a = ea + absR @ eb - np.abs(t)
-    ov_b = absR.T @ ea + eb - np.abs(R.T @ t)
-    min_ov = float(min(ov_a.min(), ov_b.min()))
+    test_axes: list[np.ndarray] = []
+    test_axes.extend(axes_a)
+    test_axes.extend(axes_b)
+    for ea in axes_a:
+        for eb in axes_b:
+            cross = np.cross(ea, eb)
+            norm = float(np.linalg.norm(cross))
+            if norm > 1e-6:
+                test_axes.append(cross / norm)
 
-    # 9 edge-edge cross-product axes
-    r00, r01, r02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
-    r10, r11, r12 = float(R[1, 0]), float(R[1, 1]), float(R[1, 2])
-    r20, r21, r22 = float(R[2, 0]), float(R[2, 1]), float(R[2, 2])
-    a00, a01, a02 = abs(r00), abs(r01), abs(r02)
-    a10, a11, a12 = abs(r10), abs(r11), abs(r12)
-    a20, a21, a22 = abs(r20), abs(r21), abs(r22)
-    t0, t1, t2 = float(t[0]), float(t[1]), float(t[2])
-    ea0, ea1, ea2 = float(ea[0]), float(ea[1]), float(ea[2])
-    eb0, eb1, eb2 = float(eb[0]), float(eb[1]), float(eb[2])
+    min_overlap = float("inf")
+    max_gap = 0.0
 
-    edge_specs = (
-        (r10, r20, ea1 * a20 + ea2 * a10, eb1 * a02 + eb2 * a01, abs(t2 * r10 - t1 * r20)),
-        (r11, r21, ea1 * a21 + ea2 * a11, eb0 * a02 + eb2 * a00, abs(t2 * r11 - t1 * r21)),
-        (r12, r22, ea1 * a22 + ea2 * a12, eb0 * a01 + eb1 * a00, abs(t2 * r12 - t1 * r22)),
-        (r20, r00, ea0 * a20 + ea2 * a00, eb1 * a12 + eb2 * a11, abs(t0 * r20 - t2 * r00)),
-        (r21, r01, ea0 * a21 + ea2 * a01, eb0 * a12 + eb2 * a10, abs(t0 * r21 - t2 * r01)),
-        (r22, r02, ea0 * a22 + ea2 * a02, eb0 * a11 + eb1 * a10, abs(t0 * r22 - t2 * r02)),
-        (r00, r10, ea0 * a10 + ea1 * a00, eb1 * a22 + eb2 * a21, abs(t1 * r00 - t0 * r10)),
-        (r01, r11, ea0 * a11 + ea1 * a01, eb0 * a22 + eb2 * a20, abs(t1 * r01 - t0 * r11)),
-        (r02, r12, ea0 * a12 + ea1 * a02, eb0 * a21 + eb1 * a20, abs(t1 * r02 - t0 * r12)),
-    )
-    for c1, c2, pa_raw, pb_raw, dist_raw in edge_specs:
-        n2 = c1 * c1 + c2 * c2
-        if n2 > 1e-12:
-            ov = (pa_raw + pb_raw - dist_raw) / (n2 ** 0.5)
-            if ov < min_ov:
-                min_ov = ov
+    for axis in test_axes:
+        proj_a = (
+            abs(float(np.dot(axis, axes_a[0]))) * box_a.half_extents[0]
+            + abs(float(np.dot(axis, axes_a[1]))) * box_a.half_extents[1]
+            + abs(float(np.dot(axis, axes_a[2]))) * box_a.half_extents[2]
+        )
+        proj_b = (
+            abs(float(np.dot(axis, axes_b[0]))) * box_b.half_extents[0]
+            + abs(float(np.dot(axis, axes_b[1]))) * box_b.half_extents[1]
+            + abs(float(np.dot(axis, axes_b[2]))) * box_b.half_extents[2]
+        )
+        dist = abs(float(np.dot(t_world, axis)))
+        overlap = proj_a + proj_b - dist
+        if overlap < 0.0:
+            max_gap = max(max_gap, -overlap)
+            min_overlap = min(min_overlap, overlap)
+        else:
+            min_overlap = min(min_overlap, overlap)
 
-    if min_ov < 0.0:
-        return 0.0, float(-min_ov)
-    return float(max(min_ov, 0.0)), 0.0
+    if max_gap > 0.0:
+        return 0.0, float(max_gap)
+    return float(max(min_overlap, 0.0)), 0.0
 
 
 def multi_obb_penetration_and_gap_mm(
@@ -364,6 +359,13 @@ class PhysicsVerifier:
         n = len(aabbs_lo)
         if n < 2:
             return []
+        if n <= 128:
+            # Bound quadratic scratch space to small training windows.
+            overlap = aabbs_lo[:, None, 0] <= aabbs_hi[None, :, 0] + margin_mm
+            for axis in (1, 2):
+                overlap &= aabbs_lo[:, None, axis] <= aabbs_hi[None, :, axis] + margin_mm
+            ii, jj = np.nonzero(np.triu(overlap & overlap.T, 1))
+            return list(zip(ii.tolist(), jj.tolist()))
         # Sort-and-sweep along X axis for O(N log N + K) broadphase scaling to 4,000+ parts
         order = np.argsort(aabbs_lo[:, 0])
         lo_s = aabbs_lo[order]
@@ -521,22 +523,8 @@ class PhysicsVerifier:
         parts: Sequence[AssemblyPartState],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Vectorized OBB (centers, axes, half_extents) and world AABBs for single-OBB parts."""
-        q = np.asarray([p.quat_xyzw for p in parts], dtype=np.float64)  # [N, 4] xyzw
-        qn = np.linalg.norm(q, axis=1, keepdims=True)
-        bad = qn[:, 0] < 1e-8
-        q = np.where(bad[:, None], np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64), q / np.where(bad[:, None], 1.0, qn))
-        x, y, z, w = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
-        R = np.empty((len(parts), 3, 3), dtype=np.float64)
-        R[:, 0, 0] = 1.0 - 2.0 * (y * y + z * z)
-        R[:, 0, 1] = 2.0 * (x * y - z * w)
-        R[:, 0, 2] = 2.0 * (x * z + y * w)
-        R[:, 1, 0] = 2.0 * (x * y + z * w)
-        R[:, 1, 1] = 1.0 - 2.0 * (x * x + z * z)
-        R[:, 1, 2] = 2.0 * (y * z - x * w)
-        R[:, 2, 0] = 2.0 * (x * z - y * w)
-        R[:, 2, 1] = 2.0 * (y * z + x * w)
-        R[:, 2, 2] = 1.0 - 2.0 * (x * x + y * y)
-
+        # Match the canonical float32 quaternion conversion used by part_to_obbs.
+        R = quat_to_rotmat_np(np.stack([p.quat_xyzw for p in parts])).astype(np.float64)
         pos = np.asarray([p.pos_mm for p in parts], dtype=np.float64)  # [N, 3]
         has_box = any(p.collision_boxes_local for p in parts)
         if has_box:
@@ -576,7 +564,7 @@ class PhysicsVerifier:
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         # Fast vectorized batch SAT path when running pure OBB checks on single-OBB parts
-        # (100% mathematically identical to scalar _pair_gap; ~200x faster for training dataloaders).
+        # (direct SAT remains authoritative at the decision boundaries).
         if self._connector_vocab is None and all(
             (not p.collision_boxes_local) or len(p.collision_boxes_local) == 1 for p in parts
         ):
@@ -593,6 +581,15 @@ class PhysicsVerifier:
             ok = (pens <= self.cfg.penetration_tolerance_mm) & (
                 gaps <= self.cfg.contact_snap_tolerance_mm
             )
+            # The reduced SAT formula assumes orthonormal axes. Recheck float32
+            # rotation roundoff near either decision boundary with direct projection.
+            near = (np.abs(pens - self.cfg.penetration_tolerance_mm) < 1e-3) | (
+                np.abs(gaps - self.cfg.contact_snap_tolerance_mm) < 1e-3
+            )
+            for k in np.flatnonzero(near):
+                i, j = int(ia[k]), int(ib[k])
+                pen, gap = obb_penetration_and_gap_mm(part_to_obbs(parts[i])[0], part_to_obbs(parts[j])[0])
+                ok[k] = pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm
             for idx_k in np.flatnonzero(ok):
                 i = int(ia[idx_k])
                 j = int(ib[idx_k])

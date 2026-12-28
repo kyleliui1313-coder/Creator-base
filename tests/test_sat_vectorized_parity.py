@@ -122,3 +122,34 @@ def test_vectorized_build_contact_graph_and_multiscale_context_parity() -> None:
     assert ctx.local_indices.shape == (16,)
     assert int(ctx.macro_mask.sum()) == 16
     assert sum(len(c) for c in ctx.macro_clusters) == 32
+
+
+def test_boundary_contact_agrees_with_canonical_projection():
+    for rotation in Rotation.random(12, random_state=7):
+        for distance in (7.95, 8.5):
+            parts = [
+                AssemblyPartState(i, "box", 0, rotation.apply([distance * i, 0, 0]).astype("f"),
+                                  rotation.as_quat().astype("f"), np.array([8., 9.6, 32.], "f"))
+                for i in range(2)
+            ]
+            verifier = PhysicsVerifier()
+            boxes = [verifier._part_obbs_and_aabb(p)[0][0] for p in parts]
+            pen, gap = _reference_15axis_sat(*boxes)
+            assert bool(verifier.build_contact_graph(parts)[0]) == (pen <= 0.05 and gap <= 0.5)
+
+
+def test_macro_order_singletons_and_mixed_precision():
+    from creator_base.context.multiscale_window import _cluster_into_macro_blocks
+    clusters = _cluster_into_macro_blocks(np.arange(65), np.arange(195).reshape(65, 3), 64)
+    assert [c.tolist() for c in clusters[:2]] == [[62], [63, 64]]
+    parts = [
+        AssemblyPartState(i, "box", i, np.array([i, 0, 0], "f"),
+                          np.array([0, 0, 0, 1], "f"), np.ones(3, "f"))
+        for i in range(6)
+    ]
+    for dtype in (torch.float16, torch.bfloat16):
+        e = torch.arange(24).reshape(6, 4).to(dtype)
+        for blocks in (2, 6):
+            ctx = build_multiscale_context(parts, e, max_local_parts=1, num_global_blocks=blocks)
+            for k, cluster in enumerate(ctx.macro_clusters):
+                torch.testing.assert_close(ctx.macro_e_part[0, k], e[cluster].float().mean(0))

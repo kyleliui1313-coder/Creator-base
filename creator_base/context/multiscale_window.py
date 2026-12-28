@@ -100,29 +100,21 @@ def _cluster_into_macro_blocks(
         return (-score, seq, cl)
 
     heap = [_entry(indices)]
-    done: list[np.ndarray] = []
-    while len(heap) + len(done) < max_blocks and heap:
+    while len(heap) < max_blocks and heap:
         neg_score, _ord, cl = heapq.heappop(heap)
-        if neg_score > 0.0 or len(cl) <= 1:
-            done.append(cl)
-            continue
+        if neg_score > 0:
+            raise RuntimeError("No splittable macro-block")
         pts = positions_mm[cl]
         axis = int(np.argmax(pts.max(axis=0) - pts.min(axis=0)))
         order = np.argsort(pts[:, axis])
         mid = len(order) // 2
         left = cl[order[:mid]]
         right = cl[order[mid:]]
-        if len(left) <= 1:
-            done.append(left)
-        else:
-            heapq.heappush(heap, _entry(left))
-        if len(right) <= 1:
-            done.append(right)
-        else:
-            heapq.heappush(heap, _entry(right))
+        heapq.heappush(heap, _entry(left))
+        heapq.heappush(heap, _entry(right))
 
-    # Deterministic order: remaining active clusters + finished leaves
-    return [c for _, _, c in sorted(heap, key=lambda x: x[1])] + done
+    # Keep singleton leaves in insertion order, just like the original list.
+    return [c for _, _, c in sorted(heap, key=lambda x: x[1])]
 
 
 def build_multiscale_context(
@@ -229,40 +221,55 @@ def build_multiscale_context(
         macro_meta_np = np.zeros((n_b, 13), dtype=np.float32)
         focus_pos = positions[focus_idx]
 
-        # Single vectorized gather + index_add_ for all macro-block embeddings (eliminates K tiny PyTorch ops)
-        flat_vidx: list[int] = []
-        flat_bidx: list[int] = []
-        counts_b = np.empty((n_b,), dtype=np.float32)
-        for b_idx, cl in enumerate(clusters):
-            counts_b[b_idx] = float(len(cl))
-            for i in cl:
-                flat_vidx.append(parts[int(i)].vocab_index)
-                flat_bidx.append(b_idx)
+        if n_b == len(outside_indices):
+            # At the standard 96/32/64 window every outside part is a singleton.
+            pts = positions[outside_indices]
+            outward = pts - scene_center
+            norms = np.linalg.norm(outward, axis=1, keepdims=True)
+            macro_meta_np[:, :3] = (pts - focus_pos) / PHYSICAL_SCALE_MM
+            macro_meta_np[:, 3:6] = 1.0 / PHYSICAL_SCALE_MM
+            macro_meta_np[:, 6:9] = outward / np.maximum(norms, 1e-6)
+            macro_meta_np[norms[:, 0] <= 1e-6, 6:9] = (0, 1, 0)
+            macro_meta_np[:, 9:11] = (0.2, np.log(2.0) / 6.0)
+            macro_meta_np[:, 11] = [parts[int(i)].grounded for i in outside_indices]
+            macro_meta_np[:, 12] = 1.0
+            vids = [parts[int(i)].vocab_index for i in outside_indices]
+            macro_e[0, :n_b] = e_vocab[vids].to(dev)
+        else:
+            # Single vectorized gather + index_add_ for all macro-block embeddings (eliminates K tiny PyTorch ops)
+            flat_vidx: list[int] = []
+            flat_bidx: list[int] = []
+            counts_b = np.empty((n_b,), dtype=np.float32)
+            for b_idx, cl in enumerate(clusters):
+                counts_b[b_idx] = float(len(cl))
+                for i in cl:
+                    flat_vidx.append(parts[int(i)].vocab_index)
+                    flat_bidx.append(b_idx)
 
-            cl_pts = positions[cl]
-            centroid = cl_pts.mean(axis=0)
-            lo = cl_pts.min(axis=0)
-            hi = cl_pts.max(axis=0)
-            bbox_sz = np.maximum(hi - lo, 1.0)
-            outward = centroid - scene_center
-            out_norm = float(np.linalg.norm(outward))
-            outward = outward / out_norm if out_norm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
-            density = float(len(cl) / max(float(np.prod(bbox_sz / 16.0)), 1.0))
-            grounded_ratio = float(np.mean([1.0 if parts[int(i)].grounded else 0.0 for i in cl]))
+                cl_pts = positions[cl]
+                centroid = cl_pts.mean(axis=0)
+                lo = cl_pts.min(axis=0)
+                hi = cl_pts.max(axis=0)
+                bbox_sz = np.maximum(hi - lo, 1.0)
+                outward = centroid - scene_center
+                out_norm = float(np.linalg.norm(outward))
+                outward = outward / out_norm if out_norm > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+                density = float(len(cl) / max(float(np.prod(bbox_sz / 16.0)), 1.0))
+                grounded_ratio = float(np.mean([1.0 if parts[int(i)].grounded else 0.0 for i in cl]))
 
-            macro_meta_np[b_idx, 0:3] = (centroid - focus_pos) / PHYSICAL_SCALE_MM
-            macro_meta_np[b_idx, 3:6] = bbox_sz / PHYSICAL_SCALE_MM
-            macro_meta_np[b_idx, 6:9] = outward
-            macro_meta_np[b_idx, 9] = min(density, 5.0) / 5.0
-            macro_meta_np[b_idx, 10] = float(np.log1p(len(cl)) / 6.0)
-            macro_meta_np[b_idx, 11] = grounded_ratio
-            macro_meta_np[b_idx, 12] = 1.0
+                macro_meta_np[b_idx, 0:3] = (centroid - focus_pos) / PHYSICAL_SCALE_MM
+                macro_meta_np[b_idx, 3:6] = bbox_sz / PHYSICAL_SCALE_MM
+                macro_meta_np[b_idx, 6:9] = outward
+                macro_meta_np[b_idx, 9] = min(density, 5.0) / 5.0
+                macro_meta_np[b_idx, 10] = float(np.log1p(len(cl)) / 6.0)
+                macro_meta_np[b_idx, 11] = grounded_ratio
+                macro_meta_np[b_idx, 12] = 1.0
 
-        gathered = e_vocab[flat_vidx].to(dev)
-        b_idx_t = torch.tensor(flat_bidx, dtype=torch.long, device=dev)
-        macro_sum = torch.zeros((n_b, d_vocab), dtype=macro_e.dtype, device=dev)
-        macro_sum.index_add_(0, b_idx_t, gathered)
-        macro_e[0, :n_b] = macro_sum / torch.from_numpy(counts_b).to(dev).unsqueeze(-1)
+            gathered = e_vocab[flat_vidx].to(device=dev, dtype=macro_e.dtype)
+            b_idx_t = torch.tensor(flat_bidx, dtype=torch.long, device=dev)
+            macro_sum = torch.zeros((n_b, d_vocab), dtype=macro_e.dtype, device=dev)
+            macro_sum.index_add_(0, b_idx_t, gathered)
+            macro_e[0, :n_b] = macro_sum / torch.from_numpy(counts_b).to(dev).unsqueeze(-1)
         macro_meta[0, :n_b] = torch.from_numpy(macro_meta_np).to(dev)
         macro_mask[0, :n_b] = True
 
