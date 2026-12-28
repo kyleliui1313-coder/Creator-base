@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import numpy as np
+import benchmarks.visual_assembly_eval as visual
 import torch
 
 from benchmarks.visual_assembly_eval import (
@@ -234,7 +236,7 @@ def test_stage2_cache_loader_and_closed_loop_visual_eval_suite(tmp_path: Path) -
 
     # 1. Multi-view scaling sweep + resume cache check
     cells_dir = tmp_path / "cells"
-    v_rows, _ = sweep_multiview_scaling(
+    v_rows, original = sweep_multiview_scaling(
         engine,
         targets,
         view_counts=(0, 1, 2),
@@ -253,6 +255,20 @@ def test_stage2_cache_loader_and_closed_loop_visual_eval_suite(tmp_path: Path) -
         resume=True,
     )
     assert [r.mean_silhouette_iou for r in v_rows_resumed] == [r.mean_silhouette_iou for r in v_rows]
+
+    # A matching cell returns the original timings. Changed experiments must rerun.
+    _, cached = sweep_multiview_scaling(
+        engine, targets, view_counts=(2,), num_steps=2, cache_dir=cells_dir, resume=True,
+    )
+    assert [e.wall_seconds for e in cached] == [e.wall_seconds for e in original[-2:]]
+    _, fresh = sweep_multiview_scaling(
+        engine, targets[:1], view_counts=(2,), num_steps=3, seed=999, cache_dir=cells_dir, resume=True,
+    )
+    assert [(r.set_id, r.steps_requested, r.seed) for r in fresh] == [("set_A", 3, 999)]
+    before = visual._visual_signature(engine, targets, ())
+    with torch.no_grad():
+        next(model.backbone.parameters()).add_(0.001)
+    assert before != visual._visual_signature(engine, targets, ())
 
     # 2. Causal visual control ablation
     ctrl, ctrl_eps = run_visual_control_ablation(
@@ -285,3 +301,25 @@ def test_stage2_cache_loader_and_closed_loop_visual_eval_suite(tmp_path: Path) -
     assert "Multi-View Conditioning Scaling" in md
     assert "Closed-Loop Causal Visual Control Ablation" in md
     assert "Render-and-Compare Visual Best-of-N" in md
+
+def test_visual_cli_guards(tmp_path, monkeypatch):
+    ckpt = tmp_path / "model.pt"
+    argv = ["--ckpt", str(ckpt), "--data-dir", str(tmp_path), "--device", "cpu",
+            "--vision-cache-dir", str(tmp_path), "--out-dir", str(tmp_path),
+            "--connector-dir", str(tmp_path / "absent")]
+    torch.save({"model": {"bogus": torch.ones(1)}}, ckpt)
+    with pytest.raises(ValueError, match="unexpected"):
+        visual.main(argv)
+    model = Creator2Model(Creator2Config())
+    sd = model.state_dict()
+    del sd[next(k for k in sd if k.startswith("vision_stem."))]
+    torch.save({"model": sd}, ckpt)
+    with pytest.raises(ValueError, match="incomplete"):
+        visual.main(argv)
+    monkeypatch.setattr(visual, "load_checkpoint_model", lambda *a, **kw: (model, {}))
+    monkeypatch.setattr(visual.Stage1PartBank, "load", lambda path: type("Bank", (), {"part_ids": []})())
+    with pytest.raises(FileNotFoundError, match="connector_dir"):
+        visual.main(argv)
+    model.cfg.verifier.penetration_tolerance_mm = 0.1
+    with pytest.raises(RuntimeError, match="penetration_tolerance"):
+        visual.main(argv)

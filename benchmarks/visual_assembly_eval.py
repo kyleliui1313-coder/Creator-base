@@ -16,6 +16,7 @@ zero fallbacks, zero compliance settling, zero part-ID whitelists) on three orth
 from __future__ import annotations
 
 import argparse
+import hashlib
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
@@ -31,11 +32,9 @@ import numpy as np
 from PIL import Image
 import torch
 
-from creator_base.config import Creator2Config
+from benchmarks.inference_scaling import build_rollout_vocab, compute_model_fingerprint, load_checkpoint_model
 from creator_base.inference.engine import Creator2AssemblyEngine
-from creator_base.models.creator2 import Creator2Model
-from creator_base.train.stage1 import Stage1PartBank, rank_part_ids_by_frequency
-from creator_base.train.stages import Stage1MicrostructureTrainer, StageTrainConfig
+from creator_base.train.stage1 import Stage1PartBank
 from creator_base.vision.metrics import (
     RenderAndCompareMetrics,
     compare_multiview_renders,
@@ -47,7 +46,6 @@ from creator_base.vision.renderer import (
     camera_from_params_16d,
     normalize_rgb_tensor,
 )
-from creator_base.vocab.dynamic_vocab import DynamicPartVocab
 
 DEFAULT_VIEW_COUNTS: tuple[int, ...] = (0, 1, 2, 4, 6)
 DEFAULT_BEST_OF_N: tuple[int, ...] = (1, 2, 4)
@@ -414,6 +412,41 @@ def evaluate_single_visual_rollout(
     return ep, rc_metrics
 
 
+def _visual_signature(engine, targets, settings):
+    """Hash actual inputs once per sweep, including geometry and camera pixels."""
+    h = hashlib.sha256()
+
+    def add(value):
+        if isinstance(value, torch.Tensor):
+            value = value.detach().cpu().numpy()
+        if isinstance(value, np.ndarray):
+            add((value.dtype.str, value.shape))
+            h.update(value.tobytes())
+        elif isinstance(value, (list, tuple)):
+            h.update(f"list:{len(value)}:".encode())
+            for item in value:
+                add(item)
+        elif isinstance(value, dict):
+            h.update(f"dict:{len(value)}:".encode())
+            for key in sorted(value):
+                add(key)
+                add(value[key])
+        else:
+            data = repr(value).encode()
+            h.update(f"scalar:{len(data)}:".encode() + data)
+
+    add(("visual-v1", compute_model_fingerprint(engine.model), asdict(engine.model.cfg),
+         str(engine.device), settings, engine.vocab.connector is not None))
+    for i in range(len(engine.vocab)):
+        entry = engine.vocab.get_by_index(i)
+        add({k: v for k, v in vars(entry).items() if k != "mesh"})
+        add(None if entry.mesh is None else (entry.mesh.vertices, entry.mesh.faces))
+    for target in targets:
+        add((target.set_id, target.image_size, [vars(c) for c in target.cameras],
+             target.model_input_rgbs, target.target_rgbs, target.target_masks, target.target_depths))
+    return h.hexdigest()
+
+
 def sweep_multiview_scaling(
     engine: Creator2AssemblyEngine,
     targets: Sequence[VisualTargetSpec],
@@ -432,17 +465,27 @@ def sweep_multiview_scaling(
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
 
+    signature = None
+    if cdir is not None:
+        signature = _visual_signature(engine, targets, (
+            num_steps, enable_dual_stream, vocab_repeat_penalty, vocab_temperature, seed,
+        ))
     summary_rows: list[MultiViewScalingRow] = []
     all_episodes: list[VisualRolloutEpisodeResult] = []
     for v_req in view_counts:
         v_int = int(v_req)
         cell_file = (cdir / f"views_V{v_int}.json") if cdir is not None else None
         if resume and cell_file is not None and cell_file.is_file():
-            payload = json.loads(cell_file.read_text(encoding="utf8"))
-            eps = [VisualRolloutEpisodeResult(**e) for e in payload["episodes"]]
-            summary_rows.append(MultiViewScalingRow(**payload["summary"]))
-            all_episodes.extend(eps)
-            continue
+            try:
+                payload = json.loads(cell_file.read_text(encoding="utf8"))
+                if payload.get("signature") == [signature, v_int]:
+                    eps = [VisualRolloutEpisodeResult(**e) for e in payload["episodes"]]
+                    if len(eps) == len(targets):
+                        summary_rows.append(_aggregate_episodes(eps, num_views_input=v_int, steps_requested=num_steps))
+                        all_episodes.extend(eps)
+                        continue
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass  # Partial or obsolete cells are recomputed.
 
         eps: list[VisualRolloutEpisodeResult] = []
         for t_idx, tgt in enumerate(targets):
@@ -462,7 +505,7 @@ def sweep_multiview_scaling(
         if cell_file is not None:
             cell_file.write_text(
                 json.dumps(
-                    {"summary": row.to_dict(), "episodes": [e.to_dict() for e in eps]},
+                    {"signature": [signature, v_int], "summary": row.to_dict(), "episodes": [e.to_dict() for e in eps]},
                     indent=2,
                 ),
                 encoding="utf8",
@@ -727,7 +770,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Creator-Base Stage 2A Closed-Loop Visual Assembly & Multi-View Scaling Suite"
     )
-    p.add_argument("--ckpt", type=Path, required=True, help="Trained Stage 2A (or Stage 1) checkpoint (.pt)")
+    p.add_argument("--ckpt", type=Path, required=True, help="Trained Stage 2A (or Stage 1 with complete vision weights) checkpoint (.pt)")
     p.add_argument("--config", type=Path, default=None, help="Optional YAML config override")
     p.add_argument("--data-dir", type=Path, required=True, help="Stage 1 data dir with part_bank.pt & steps_train.pt")
     p.add_argument("--vision-cache-dir", type=Path, required=True, help="Stage 2A vision cache dir with views_meta.pt")
@@ -757,35 +800,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
-    model = Creator2Model(cfg)
-    trainer = Stage1MicrostructureTrainer(model, StageTrainConfig(device=args.device, freeze_mesh2token=True))
-    trainer.load_checkpoint(args.ckpt)
-    model = model.to(args.device).eval()
-    params = model.parameter_summary()
-    if params["total_inference"] > 40_000_000:
-        raise RuntimeError(f"Hard red-line violated: total_inference={params['total_inference']} > 40M")
-
+    model, checkpoint_meta = load_checkpoint_model(
+        args.ckpt, config_path=args.config, device=args.device, require_vision=True,
+    )
+    tol = float(model.cfg.verifier.penetration_tolerance_mm)
+    if not np.isfinite(tol) or abs(tol - 0.05) > 1e-9:
+        raise RuntimeError(f"Strict visual evaluation requires penetration_tolerance_mm=0.05, got {tol}")
     bank = Stage1PartBank.load(args.data_dir / "part_bank.pt")
-    ordered_pids = list(bank.part_ids)
-    train_steps_path = args.data_dir / "steps_train.pt"
-    if train_steps_path.is_file():
-        train_steps = torch.load(train_steps_path, map_location="cpu", weights_only=False)
-        ordered_pids = rank_part_ids_by_frequency(bank, train_steps)
-    part_ids = ordered_pids[: int(args.max_vocab_parts)] if args.max_vocab_parts > 0 else ordered_pids
-
-    connector = None
-    if args.connector_dir and Path(args.connector_dir).exists():
-        from creator_base.connectors import Pilot
-
-        connector = Pilot(args.connector_dir)
-
-    vocab: DynamicPartVocab = bank.to_dynamic_vocab(
-        model.mesh2token,
-        device=args.device,
-        part_ids=part_ids,
-        ldraw_dir=args.ldraw_dir,
-        connector=connector,
+    vocab, vocab_order = build_rollout_vocab(
+        model, bank, freq_steps_path=args.data_dir / "steps_train.pt",
+        max_vocab_parts=args.max_vocab_parts, ldraw_dir=args.ldraw_dir,
+        connector_dir=args.connector_dir, strict_physical_audit=True, device=args.device,
     )
     engine = Creator2AssemblyEngine(model=model, vocab=vocab, device=args.device)
     targets = load_targets_from_stage2_cache(
@@ -843,12 +868,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         all_episodes.extend(eps_b)
 
     meta = {
-        "checkpoint": str(args.ckpt),
+        **checkpoint_meta,
+        "vocab_order": vocab_order,
+        "penetration_tolerance_mm": tol,
+        "fine_mesh_ratio": sum(vocab.get_by_index(i).mesh is not None for i in range(len(vocab))) / len(vocab),
+        "connector_physics_enabled": vocab.connector is not None,
+        "seed": args.seed,
         "split": args.split,
         "num_targets": len(targets),
         "num_steps": int(args.num_steps),
         "dual_stream": bool(args.dual_stream),
-        "parameter_summary": params,
     }
     report_payload = {
         "meta": meta,

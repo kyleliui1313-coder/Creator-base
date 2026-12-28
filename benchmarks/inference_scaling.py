@@ -281,6 +281,7 @@ def load_checkpoint_model(
     *,
     config_path: str | Path | None = None,
     device: str = "cpu",
+    require_vision: bool = False,
 ) -> tuple[Creator2Model, dict[str, Any]]:
     """Load any trained Creator 2 checkpoint with strict core-weight integrity verification.
 
@@ -344,7 +345,7 @@ def load_checkpoint_model(
         required_missing = [
             k
             for k in missing
-            if not k.startswith(_OPTIONAL_LEGACY_SUFFIXES) and not k.startswith("vision_stem.")
+            if not k.startswith(_OPTIONAL_LEGACY_SUFFIXES) and (require_vision or not k.startswith("vision_stem."))
         ]
         if required_missing:
             raise ValueError(
