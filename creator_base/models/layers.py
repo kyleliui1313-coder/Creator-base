@@ -68,6 +68,10 @@ class MultiHeadAttentionQKNorm(nn.Module):
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        # Eval-only zero-overhead diagnostic probe (disabled during training & ONNX export)
+        self._record_attn_vis_len: int = 0
+        self._record_attn_local_offset: int = 0
+        self._last_local_to_vis_attn: float | None = None
 
     def forward(
         self,
@@ -105,6 +109,17 @@ class MultiHeadAttentionQKNorm(nn.Module):
             scores = scores.masked_fill(~mask, -1e4)
 
         attn = F.softmax(scores, dim=-1)
+        if not torch.jit.is_tracing() and self._record_attn_vis_len > 0:
+            v_len = int(self._record_attn_vis_len)
+            l_off = int(self._record_attn_local_offset)
+            if Lq > l_off and Lk >= v_len:
+                vis_mass = attn[:, :, l_off:, :v_len].sum(dim=-1)  # [B, H, L_local]
+                if key_padding_mask is not None and key_padding_mask.shape[1] == Lq:
+                    lm = key_padding_mask[:, l_off:].to(dtype=vis_mass.dtype).unsqueeze(1)
+                    denom = (lm.sum() * vis_mass.shape[1]).clamp_min(1.0)
+                    self._last_local_to_vis_attn = float(((vis_mass * lm).sum() / denom).detach().item())
+                else:
+                    self._last_local_to_vis_attn = float(vis_mass.mean().detach().item())
         attn = self.dropout(attn)
         out = torch.matmul(attn, v)
         out = out.transpose(1, 2).contiguous().view(B, Lq, self.dim)

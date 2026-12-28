@@ -597,6 +597,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
             args.resume,
             restore_training_state=True,
             unfreeze_deep_vision_stages=args.unfreeze_deep_vision_stages,
+            reset_optimizer=bool(getattr(args, "reset_optimizer_on_resume", False)),
+            override_optimizer_hparams=True,
         )
         start_epoch = int(rep.get("epoch", 0))
         start_global_step = int(rep.get("global_step", 0))
@@ -1130,6 +1132,11 @@ def main() -> None:
     source = p_ts2.add_mutually_exclusive_group(required=True)
     source.add_argument("--init-stage1", type=str)
     source.add_argument("--resume", type=str)
+    p_ts2.add_argument(
+        "--reset-optimizer-on-resume",
+        action="store_true",
+        help="Re-initialize optimizer/scaler & Phase 2 warmup when resuming (keeps weights + Stage 1 baseline)",
+    )
     p_ts2.add_argument("--max-noimg-drop", type=float, default=0.02,
                        help="Maximum absolute drop per blind task from Stage 1 (0.02 = 2 percentage points)")
     p_ts2.add_argument("--config", type=str, default=None)

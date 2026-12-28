@@ -56,12 +56,18 @@ memorizing fixed rendered views:
 - **Independent Phase 2 LR & Warmup**: `train-stage2` transitions Phase 1 (`warmup`)
   into Phase 2 (`joint`) with gentler base LRs (`--joint-muon-lr 8e-4`,
   `--joint-adamw-lr 5e-5`, `--joint-vision-backbone-lr 3e-5`) and an independent
-  linear warmup (`--joint-warmup-steps 500`) before cosine decay.
-- **Single-Pass View Mixing**: `--mix-single-view` samples V=1 batches with
-  `--single-view-prob 0.25` (75% V=4 / 25% V=1) within a single `1x` dataset pass
-  per epoch instead of running `2x` full passes.
+  linear warmup (`--joint-warmup-steps 500`) before cosine decay. Resuming an older
+  checkpoint applies current CLI LRs/weight decay cleanly, and `--reset-optimizer-on-resume`
+  restarts Phase 2 from a saved warmup/joint checkpoint with fresh optimizer state and
+  full secondary warmup while preserving the Stage 1 blind baseline.
+- **Single-Pass 100%-Coverage View Mixing**: `--mix-single-view` permutes the full
+  dataset once per epoch (`_UnifiedMixedViewBatchSampler`) and selects V=1 vs V=4 per
+  batch (`--single-view-prob 0.25`), covering 100% of unique samples with 0 duplicates.
 - **Regularization & Online Augmentation**: `--weight-decay 0.05`,
   padding-aware `--label-smoothing 0.05` (training only; evaluation CE stays unsmoothed),
   and geometry-preserving GPU photometric jitter + Random Erasing (`--image-aug`).
+- **Visual Pathway Diagnostics**: Validation logs `val_lift_color_acc`,
+  `val_lift_vocab_top5`, and eval-only `val_local_to_vis_attn` (mean local-to-vision
+  attention mass across backbone layers) to track whether the visual pathway opens.
 - **Ampere/Ada Precision**: `--bf16` enables native BF16 autocast without `GradScaler`
   (ideal for L4/A100), alongside automatic TF32 matmul acceleration on CUDA.

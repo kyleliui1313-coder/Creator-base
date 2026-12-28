@@ -738,6 +738,16 @@ def evaluate_stage2_loader(
     proj_uv_count = 0.0
     proj_vis_hits = 0.0
     proj_vis_count = 0.0
+    vis_attn_sum = 0.0
+    vis_attn_count = 0
+
+    backbone_attn_modules = [
+        blk.attn
+        for blk in (*model.backbone.prelude, *model.backbone.core, *model.backbone.coda)
+        if hasattr(blk, "attn") and hasattr(blk.attn, "_record_attn_vis_len")
+    ]
+    n_vis_tok = int(model.cfg.backbone.num_vision_tokens)
+    n_mode_tok = int(model.cfg.backbone.num_mode_style_tokens)
 
     ds_target: Any = getattr(loader, "dataset", None)
     while isinstance(ds_target, torch.utils.data.Subset):
@@ -770,6 +780,13 @@ def evaluate_stage2_loader(
                 else raw_mode
             )
 
+            macro_len = int(batch["macro_e_part"].shape[1])
+            local_off = n_vis_tok + n_mode_tok + macro_len
+            for am in backbone_attn_modules:
+                am._record_attn_vis_len = n_vis_tok
+                am._record_attn_local_offset = local_off
+                am._last_local_to_vis_attn = None
+
             with _make_autocast(dev, trainer.cfg.fp16 or trainer.cfg.bf16, bf16=trainer.cfg.bf16):
                 step_out = model.forward_step(
                     macro_e_part=_to_device(batch["macro_e_part"], dev),
@@ -795,6 +812,15 @@ def evaluate_stage2_loader(
                     candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), dev),
                     vision_chunk_size=trainer.vision_chunk_size,
                 )
+
+            attn_vals = [
+                am._last_local_to_vis_attn
+                for am in backbone_attn_modules
+                if am._last_local_to_vis_attn is not None
+            ]
+            if attn_vals:
+                vis_attn_sum += sum(attn_vals) / len(attn_vals)
+                vis_attn_count += 1
 
             t_focus = _to_device(batch["target_focus_idx"], dev)
             t_op = _to_device(batch["target_op"], dev)
@@ -896,6 +922,10 @@ def evaluate_stage2_loader(
                         proj_uv_abs_sum += float((p_uv - tu).abs().mean(dim=-1)[vis_only].sum().item())
                         proj_uv_count += float(vis_only.sum().item())
     finally:
+        for am in backbone_attn_modules:
+            am._record_attn_vis_len = 0
+            am._record_attn_local_offset = 0
+            am._last_local_to_vis_attn = None
         if prev_skip_images is not None and ds_target is not None:
             ds_target.skip_images = prev_skip_images
         if was_train:
@@ -916,6 +946,8 @@ def evaluate_stage2_loader(
         out[f"{prefix}_proj_uv_mae"] = proj_uv_abs_sum / proj_uv_count
     if proj_vis_count > 0.0:
         out[f"{prefix}_proj_vis_acc"] = proj_vis_hits / proj_vis_count
+    if vis_attn_count > 0:
+        out[f"{prefix}_local_to_vis_attn"] = vis_attn_sum / vis_attn_count
     return out
 
 
@@ -1016,6 +1048,60 @@ def evaluate_stage2_visual_lift(
     }
 
 
+class _IndexedMixedViewDataset(Dataset):
+    """Route `(sample_idx, use_v1)` keys to V=1 or V=4 dataset over one unified index space."""
+
+    def __init__(self, ds_v4: Dataset, ds_v1: Dataset) -> None:
+        self.ds_v4 = ds_v4
+        self.ds_v1 = ds_v1
+
+    def __len__(self) -> int:
+        return len(self.ds_v4)
+
+    def __getitem__(self, key: tuple[int, bool]) -> dict[str, Any]:
+        idx, use_v1 = key
+        return self.ds_v1[int(idx)] if use_v1 else self.ds_v4[int(idx)]
+
+
+class _UnifiedMixedViewBatchSampler:
+    """Single-permutation batch sampler guaranteeing 100% unique sample coverage per epoch.
+
+    Permutes `0..N-1` once, partitions into disjoint batches of size `batch_size`, and decides
+    per-batch whether to render/fetch V=1 (`single_view_prob`) or V=4 (`1 - single_view_prob`).
+    """
+
+    def __init__(
+        self,
+        num_samples: int,
+        batch_size: int,
+        *,
+        single_view_prob: float = 0.25,
+        shuffle: bool = True,
+        drop_last: bool = False,
+        seed: int | None = None,
+    ) -> None:
+        self.num_samples = int(num_samples)
+        self.batch_size = max(1, int(batch_size))
+        self.single_view_prob = float(single_view_prob)
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+        self.seed = seed
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return self.num_samples // self.batch_size
+        return (self.num_samples + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[tuple[int, bool]]]:
+        rng = np.random.default_rng(self.seed)
+        order = rng.permutation(self.num_samples) if self.shuffle else np.arange(self.num_samples)
+        limit = (self.num_samples // self.batch_size) * self.batch_size if self.drop_last else self.num_samples
+        for start in range(0, limit, self.batch_size):
+            chunk = order[start : start + self.batch_size]
+            use_v1 = float(rng.random()) < self.single_view_prob
+            yield [(int(i), use_v1) for i in chunk]
+
+
 def _iter_interleaved_loaders(
     loader_a: DataLoader | Sequence[dict[str, Any]],
     loader_b: DataLoader | Sequence[dict[str, Any]] | None,
@@ -1024,10 +1110,11 @@ def _iter_interleaved_loaders(
     single_view_prob: float = 0.25,
     seed: int | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Single-pass probabilistic mixer between V=4 (`loader_a`) and V=1 (`loader_b`).
+    """Single-pass 100%-coverage mixer between V=4 (`loader_a`) and V=1 (`loader_b`).
 
-    Yields exactly `len(loader_a)` batches per epoch (1x dataset pass instead of 2x), drawing
-    from `loader_b` with probability `single_view_prob` (default 25% V=1 / 75% V=4).
+    When both inputs are `DataLoader`s over equal-length aligned datasets, creates a single
+    random permutation over all `N` samples, slices disjoint batches (0 duplicates, 0 missed
+    samples), and selects V=1 vs V=4 per batch with probability `single_view_prob`.
     """
     p_v1 = float(single_view_prob)
     if loader_b is None or p_v1 <= 0.0:
@@ -1039,36 +1126,64 @@ def _iter_interleaved_loaders(
         yield from src_b
         return
 
+    if (
+        isinstance(loader_a, DataLoader)
+        and isinstance(loader_b, DataLoader)
+        and loader_a.batch_size is not None
+        and len(loader_a.dataset) == len(loader_b.dataset)
+    ):
+        shuffle = isinstance(loader_a.sampler, torch.utils.data.RandomSampler)
+        mixed_ds = _IndexedMixedViewDataset(loader_a.dataset, loader_b.dataset)
+        batch_sampler = _UnifiedMixedViewBatchSampler(
+            num_samples=len(loader_a.dataset),
+            batch_size=int(loader_a.batch_size),
+            single_view_prob=p_v1,
+            shuffle=shuffle,
+            drop_last=bool(loader_a.drop_last),
+            seed=seed,
+        )
+        unified_loader = DataLoader(
+            mixed_ds,
+            batch_sampler=batch_sampler,
+            num_workers=int(loader_a.num_workers),
+            collate_fn=loader_a.collate_fn,
+            pin_memory=bool(loader_a.pin_memory),
+        )
+        if use_thread_prefetch and int(loader_a.num_workers) == 0:
+            yield from ThreadedBatchPrefetcher(unified_loader)
+        else:
+            yield from unified_loader
+        return
+
+    # Sequence-of-batches fallback (e.g. unit tests): advance both in lockstep so every index is visited once
     target_batches = len(loader_a)
     rng = np.random.default_rng(seed)
 
-    def _mixed_single_pass() -> Iterator[dict[str, Any]]:
+    def _mixed_sequence_pass() -> Iterator[dict[str, Any]]:
         it_a = iter(loader_a)
         it_b = iter(loader_b)
-        alive_a = True
-        alive_b = True
-        yielded = 0
-        while yielded < target_batches and (alive_a or alive_b):
-            pick_b = alive_b and (not alive_a or float(rng.random()) < p_v1)
-            if pick_b:
-                try:
-                    yield next(it_b)
-                    yielded += 1
-                    continue
-                except StopIteration:
-                    alive_b = False
-            if alive_a:
-                try:
-                    yield next(it_a)
-                    yielded += 1
-                    continue
-                except StopIteration:
-                    alive_a = False
+        for _ in range(target_batches):
+            has_a = True
+            has_b = True
+            try:
+                ba = next(it_a)
+            except StopIteration:
+                has_a = False
+                ba = None
+            try:
+                bb = next(it_b)
+            except StopIteration:
+                has_b = False
+                bb = None
+            if not has_a and not has_b:
+                break
+            pick_b = has_b and (not has_a or float(rng.random()) < p_v1)
+            yield bb if pick_b else ba
 
     if use_thread_prefetch:
-        yield from ThreadedBatchPrefetcher(_mixed_single_pass())
+        yield from ThreadedBatchPrefetcher(_mixed_sequence_pass())
     else:
-        yield from _mixed_single_pass()
+        yield from _mixed_sequence_pass()
 
 
 def _phase_lr_factor(
@@ -1273,6 +1388,17 @@ def fit_stage2(
         for key, base in selection["baseline"].items():
             val_summary[f"baseline_noimg_{key}"] = base
             val_summary[f"val_lift_{key}"] = val_summary[f"val_{key}"] - val_summary[f"val_noimg_{key}"]
+        for diag_key in (
+            "color_acc",
+            "vocab_top5",
+            "early_focus_acc",
+            "early_vocab_top1",
+            "local_to_vis_attn",
+        ):
+            if f"val_{diag_key}" in val_summary and f"val_noimg_{diag_key}" in val_summary:
+                val_summary[f"val_lift_{diag_key}"] = (
+                    val_summary[f"val_{diag_key}"] - val_summary[f"val_noimg_{diag_key}"]
+                )
         visual, score, retained = _selection_scores(val_summary, selection["baseline"], max_noimg_drop)
         visual_improved = visual > selection["best_visual"]
         improved = retained and score > best_score

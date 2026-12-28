@@ -268,6 +268,15 @@ class MuonAdamW:
                         g["base_lr"] = self.vision_backbone_lr
                         g["lr"] = self.vision_backbone_lr
 
+    def set_weight_decay(self, weight_decay: float) -> None:
+        """Update weight_decay across all existing parameter groups while preserving optimizer state."""
+        wd = float(weight_decay)
+        self.weight_decay = wd
+        for opt in (self.muon, self.adamw):
+            if opt is not None:
+                for g in opt.param_groups:
+                    g["weight_decay"] = wd
+
     def apply_lr_factor(self, factor: float) -> None:
         """Set each param group's `lr = group['base_lr'] * factor` (safe across dynamic unfreezes)."""
         f = float(factor)

@@ -586,6 +586,12 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert np.isfinite(history[0]["train_total"]) and np.isfinite(history[1]["train_total"])
     assert "val_proj_vis_acc" in history[1] and np.isfinite(history[1]["val_proj_vis_acc"])
     assert "val_proj_uv_mae" in history[1] and np.isfinite(history[1]["val_proj_uv_mae"])
+    assert "val_local_to_vis_attn" in history[1] and 0.0 <= history[1]["val_local_to_vis_attn"] <= 1.0
+    assert "val_noimg_local_to_vis_attn" in history[1] and 0.0 <= history[1]["val_noimg_local_to_vis_attn"] <= 1.0
+    assert "val_lift_color_acc" in history[1] and np.isfinite(history[1]["val_lift_color_acc"])
+    assert "val_lift_local_to_vis_attn" in history[1] and np.isfinite(history[1]["val_lift_local_to_vis_attn"])
+    # Ensure eval-only attention probes are cleanly disabled after evaluate_stage2_loader
+    assert all(blk.attn._record_attn_vis_len == 0 for blk in model.backbone.coda)
     assert (run_dir / "best_stage2.pt").is_file()
     assert (run_dir / "best_visual_stage2.pt").is_file()
     assert (run_dir / "last_stage2.pt").is_file()
@@ -895,3 +901,144 @@ def test_stage2_online_image_aug_and_padding_aware_label_smoothing() -> None:
     # Zero label smoothing matches standard F.cross_entropy bit-for-bit
     loss_zero = _cross_entropy_loss(logits_a, target, label_smoothing=0.0, valid_mask=valid_mask)
     assert torch.allclose(loss_zero, torch.nn.functional.cross_entropy(logits_a, target, reduction="none"))
+
+
+def test_stage2_unified_mixed_view_sampler_100pct_coverage() -> None:
+    """Verify single-permutation DataLoader mixing achieves 100.0% unique coverage (0 missed, 0 dupes)."""
+    from torch.utils.data import DataLoader, Dataset
+    from creator_base.train.stage2 import _iter_interleaved_loaders
+
+    class _IndexedDummyDataset(Dataset):
+        def __init__(self, n: int, views: int) -> None:
+            self.n = n
+            self.views = views
+
+        def __len__(self) -> int:
+            return self.n
+
+        def __getitem__(self, idx: int) -> dict[str, int]:
+            return {"sample_id": int(idx), "views": self.views}
+
+    N = 1003  # Intentionally not divisible by batch_size=16
+    ds_v4 = _IndexedDummyDataset(N, views=4)
+    ds_v1 = _IndexedDummyDataset(N, views=1)
+    loader_v4 = DataLoader(ds_v4, batch_size=16, shuffle=True, num_workers=0)
+    loader_v1 = DataLoader(ds_v1, batch_size=16, shuffle=True, num_workers=0)
+
+    for use_pf in (False, True):
+        seen_ids: list[int] = []
+        n_v4_batches = 0
+        n_v1_batches = 0
+        for batch in _iter_interleaved_loaders(
+            loader_v4, loader_v1, use_thread_prefetch=use_pf, single_view_prob=0.25, seed=123
+        ):
+            views_list = batch["views"].tolist()
+            # Every batch must be strictly homogeneous (all V=4 or all V=1)
+            assert len(set(views_list)) == 1
+            if views_list[0] == 4:
+                n_v4_batches += 1
+            else:
+                n_v1_batches += 1
+            seen_ids.extend(batch["sample_id"].tolist())
+
+        # Exact 100% unique coverage, zero duplicates, zero missed samples!
+        assert len(seen_ids) == N
+        assert len(set(seen_ids)) == N
+        assert set(seen_ids) == set(range(N))
+        total_b = n_v4_batches + n_v1_batches
+        assert total_b == len(loader_v4)
+        assert 0.10 <= (n_v1_batches / total_b) <= 0.45
+
+
+def test_stage2_legacy_v1_resume_overrides_hparams_and_reanchors_warmup(tmp_path: Path) -> None:
+    """Verify resuming a legacy v1 checkpoint never clobbers new v2 LRs/weight_decay or skips 500-step warmup."""
+    cfg = Creator2Config()
+    # 1. Build & save a simulated legacy v1 joint checkpoint (old LRs, weight_decay=0.01, no phase2_start_step)
+    legacy_model = Creator2Model(cfg, include_aux_heads=True)
+    legacy_trainer = Stage2VisionSFTTrainer(
+        legacy_model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.01, freeze_mesh2token=True),
+        adapter_warmup=True,
+        vision_backbone_lr=6e-5,
+    )
+    legacy_trainer.unfreeze_joint_finetune(unfreeze_deep_vision_stages=2)
+    # Populate non-empty optimizer states to verify reset_optimizer wipes them vs standard resume preserves them
+    for opt in (legacy_trainer.optimizer.muon, legacy_trainer.optimizer.adamw):
+        if opt is not None:
+            for g in opt.param_groups:
+                for p in g["params"][:1]:
+                    p.grad = torch.ones_like(p) * 0.01
+    legacy_trainer.optimizer.clip_and_step(1.0)
+    legacy_trainer.optimizer.zero_grad()
+
+    legacy_ckpt = tmp_path / "legacy_v1_joint.pt"
+    baseline_sel = {
+        "baseline": {"focus_acc": 0.41, "vocab_top1": 0.21, "pair_top1": 0.35},
+        "best_visual": 0.33,
+        "max_noimg_drop": 0.02,
+    }
+    legacy_trainer.save_checkpoint(
+        legacy_ckpt,
+        epoch=2,
+        phase="joint",
+        global_step=16408,
+        best_score=0.32,
+        selection=baseline_sel,
+        phase2_start_step=None,
+    )
+    # Strip phase2_start_step key completely to simulate an authentic pre-PR#29 v1 checkpoint
+    raw = torch.load(legacy_ckpt, map_location="cpu", weights_only=False)
+    raw.pop("phase2_start_step", None)
+    torch.save(raw, legacy_ckpt)
+
+    # 2. Resume with override_optimizer_hparams=True (default): new v2 LRs & weight_decay MUST take effect!
+    v2_model = Creator2Model(cfg, include_aux_heads=True)
+    v2_trainer = Stage2VisionSFTTrainer(
+        v2_model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.05, freeze_mesh2token=True),
+        adapter_warmup=True,
+        vision_backbone_lr=6e-5,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
+    )
+    rep = v2_trainer.load_checkpoint(
+        legacy_ckpt, restore_training_state=True, reset_optimizer=False, override_optimizer_hparams=True
+    )
+    assert rep["phase2_start_step"] == 16408  # Re-anchored so 500-step Phase 2 warmup will run!
+    assert rep["selection"]["baseline"] == baseline_sel["baseline"]
+    assert abs(v2_trainer.optimizer.weight_decay - 0.05) < 1e-12
+    for g in v2_trainer.optimizer.muon.param_groups:
+        assert abs(g["base_lr"] - 8e-4) < 1e-12
+        assert abs(g["weight_decay"] - 0.05) < 1e-12
+    for g in v2_trainer.optimizer.adamw.param_groups:
+        assert abs(g["weight_decay"] - 0.05) < 1e-12
+        if g["group_name"] == "adamw":
+            assert abs(g["base_lr"] - 5e-5) < 1e-12
+        elif g["group_name"] == "vision_backbone":
+            assert abs(g["base_lr"] - 3e-5) < 1e-12
+    # Existing optimizer moments were preserved
+    assert len(v2_trainer.optimizer.muon.state) > 0
+
+    # 3. Resume with reset_optimizer=True (--reset-optimizer-on-resume): fresh optimizer + preserved Stage 1 baseline
+    v2_reset_model = Creator2Model(cfg, include_aux_heads=True)
+    v2_reset_trainer = Stage2VisionSFTTrainer(
+        v2_reset_model,
+        StageTrainConfig(device="cpu", muon_lr=1e-2, adamw_lr=3e-4, weight_decay=0.05, freeze_mesh2token=True),
+        adapter_warmup=True,
+        vision_backbone_lr=6e-5,
+        joint_muon_lr=8e-4,
+        joint_adamw_lr=5e-5,
+        joint_vision_backbone_lr=3e-5,
+    )
+    rep_reset = v2_reset_trainer.load_checkpoint(
+        legacy_ckpt, restore_training_state=True, reset_optimizer=True
+    )
+    assert rep_reset["reset_optimizer"] is True
+    assert rep_reset["phase2_start_step"] == 16408
+    assert rep_reset["selection"]["baseline"] == baseline_sel["baseline"]
+    assert len(v2_reset_trainer.optimizer.muon.state) == 0
+    assert len(v2_reset_trainer.optimizer.adamw.state) == 0
+    for g in v2_reset_trainer.optimizer.muon.param_groups:
+        assert abs(g["base_lr"] - 8e-4) < 1e-12
+        assert abs(g["weight_decay"] - 0.05) < 1e-12

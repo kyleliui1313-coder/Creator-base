@@ -543,6 +543,7 @@ class Stage2VisionSFTTrainer:
             if vision_backbone_lr is not None
             else float(self.cfg.adamw_lr) * 0.20
         )
+        self._init_vis_lr = vis_lr
         init_muon_lr = (
             self._joint_muon_lr
             if (not adapter_warmup and self._joint_muon_lr is not None)
@@ -728,6 +729,8 @@ class Stage2VisionSFTTrainer:
         *,
         restore_training_state: bool = False,
         unfreeze_deep_vision_stages: int = 2,
+        reset_optimizer: bool = False,
+        override_optimizer_hparams: bool = True,
     ) -> dict[str, Any]:
         raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
@@ -737,7 +740,7 @@ class Stage2VisionSFTTrainer:
         phase = str(raw.get("phase", "")) if isinstance(raw, dict) else ""
 
         if restore_training_state and isinstance(raw, dict):
-            # Re-align parameter freeze/unfreeze phase before restoring optimizer state
+            # Re-align parameter freeze/unfreeze phase before restoring/resetting optimizer state
             if phase == "joint":
                 if self._adapter_warmup:
                     self.unfreeze_joint_finetune(
@@ -750,14 +753,88 @@ class Stage2VisionSFTTrainer:
                     )
                 if self._freeze_shallow_vision:
                     self.unfreeze_vision()
-            self.optimizer.load_state_dict(raw["optimizer"])
-            if raw.get("scaler") is not None and self.scaler is not None:
-                self.scaler.load_state_dict(raw["scaler"])
+
+            if reset_optimizer:
+                # Re-initialize fresh optimizer & scaler for clean Phase 2 restart (e.g. from Epoch 1 best)
+                if phase in ("joint", "joint_full_vis"):
+                    scale_full = 0.5 if phase == "joint_full_vis" else 1.0
+                    eff_muon = (
+                        self._joint_muon_lr if self._joint_muon_lr is not None else self.cfg.muon_lr * 0.25
+                    ) * scale_full
+                    eff_adamw = (
+                        self._joint_adamw_lr if self._joint_adamw_lr is not None else self.cfg.adamw_lr * 0.5
+                    ) * scale_full
+                    eff_vis = (
+                        self._joint_vision_backbone_lr
+                        if self._joint_vision_backbone_lr is not None
+                        else self._init_vis_lr
+                    ) * scale_full
+                else:
+                    eff_muon = self.cfg.muon_lr * 0.25
+                    eff_adamw = self.cfg.adamw_lr * 0.5
+                    eff_vis = self._init_vis_lr
+                self.optimizer = MuonAdamW(
+                    self.model,
+                    muon_lr=eff_muon,
+                    adamw_lr=eff_adamw,
+                    weight_decay=self.cfg.weight_decay,
+                    vision_backbone_lr=eff_vis,
+                )
+                use_scaler = bool(self.cfg.fp16 and not self.cfg.bf16 and self.device.type == "cuda")
+                self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+            else:
+                self.optimizer.load_state_dict(raw["optimizer"])
+                if raw.get("scaler") is not None and self.scaler is not None:
+                    self.scaler.load_state_dict(raw["scaler"])
+                if override_optimizer_hparams:
+                    # Ensure newly configured CLI LRs & weight_decay are never silently clobbered by old ckpts
+                    self.optimizer.set_weight_decay(self.cfg.weight_decay)
+                    if phase in ("joint", "joint_full_vis"):
+                        scale_full = 0.5 if phase == "joint_full_vis" else 1.0
+                        j_muon = (
+                            self._joint_muon_lr * scale_full
+                            if self._joint_muon_lr is not None
+                            else None
+                        )
+                        j_adamw = (
+                            self._joint_adamw_lr * scale_full
+                            if self._joint_adamw_lr is not None
+                            else None
+                        )
+                        j_vis = (
+                            self._joint_vision_backbone_lr * scale_full
+                            if self._joint_vision_backbone_lr is not None
+                            else None
+                        )
+                        if j_muon is not None or j_adamw is not None or j_vis is not None:
+                            self.optimizer.set_base_lrs(
+                                muon_lr=j_muon,
+                                adamw_lr=j_adamw,
+                                vision_backbone_lr=j_vis,
+                            )
+                    else:
+                        self.optimizer.set_base_lrs(
+                            muon_lr=self.cfg.muon_lr * 0.25,
+                            adamw_lr=self.cfg.adamw_lr * 0.5,
+                            vision_backbone_lr=self._init_vis_lr,
+                        )
 
         if self.cfg.freeze_mesh2token:
             for p in self.model.mesh2token.parameters():
                 p.requires_grad = False
             self.model.mesh2token.eval()
+
+        saved_global_step = int(raw.get("global_step", 0)) if isinstance(raw, dict) else 0
+        saved_p2_start = (
+            int(raw["phase2_start_step"])
+            if isinstance(raw, dict) and raw.get("phase2_start_step") is not None
+            else None
+        )
+        # Re-anchor Phase 2 warmup when resetting optimizer OR resuming a legacy v1 joint ckpt lacking phase2_start_step
+        if restore_training_state and phase in ("joint", "joint_full_vis"):
+            if reset_optimizer or saved_p2_start is None:
+                saved_p2_start = saved_global_step
+
         return {
             "loaded_model": True,
             "missing": list(res.missing_keys),
@@ -765,12 +842,9 @@ class Stage2VisionSFTTrainer:
             "epoch": int(raw.get("epoch", 0)) if isinstance(raw, dict) else 0,
             "phase": phase,
             "selection": raw.get("selection"),
-            "global_step": int(raw.get("global_step", 0)) if isinstance(raw, dict) else 0,
-            "phase2_start_step": (
-                int(raw["phase2_start_step"])
-                if isinstance(raw, dict) and raw.get("phase2_start_step") is not None
-                else None
-            ),
+            "global_step": saved_global_step,
+            "phase2_start_step": saved_p2_start,
+            "reset_optimizer": bool(reset_optimizer),
             "best_score": float(raw.get("best_score", -float("inf"))) if isinstance(raw, dict) else -float("inf"),
         }
 
