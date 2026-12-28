@@ -12,7 +12,7 @@ from trimesh.ray.ray_pyembree import RayMeshIntersector
 from creator_base.geometry.kinematics import quat_to_rotmat_np
 from creator_base.rollout_trace import count
 
-from .solid import solid_gap
+from .solid import _caster, solid_gap
 
 
 @lru_cache(maxsize=16)
@@ -47,6 +47,44 @@ def _surface(vertices, faces, xy, side):
     return height
 
 
+def _surface_entry(entry, rotation, offset, site_point, basis, z_start, xy, side):
+    """Cast rays in the cached local-mesh BVH frame to avoid per-pose BVH rebuilds."""
+    ray = _caster(entry)
+    n = basis[:, 2]
+    if rotation is None:
+        local_dir = (-side) * n
+        shift = site_point + entry.centroid_mm
+        height = np.full(len(xy), np.nan)
+        for i in range(0, len(xy), 32768):
+            chunk = xy[i : i + 32768]
+            starts = np.column_stack((chunk, np.full(len(chunk), z_start)))
+            local_starts = starts @ basis.T + shift
+            local_dirs = np.broadcast_to(local_dir, local_starts.shape)
+            _, idx, hits = ray.intersects_id(
+                local_starts, local_dirs, multiple_hits=False, return_locations=True
+            )
+            if len(idx):
+                height[i + idx] = (hits - shift) @ n
+        return height
+
+    local_dir = ((-side) * n) @ rotation
+    n_rot = n @ rotation
+    height = np.full(len(xy), np.nan)
+    delta_off = site_point - offset
+    z_off = float((offset - site_point) @ n)
+    for i in range(0, len(xy), 32768):
+        chunk = xy[i : i + 32768]
+        starts = np.column_stack((chunk, np.full(len(chunk), z_start)))
+        local_starts = (starts @ basis.T + delta_off) @ rotation + entry.centroid_mm
+        local_dirs = np.broadcast_to(local_dir, local_starts.shape)
+        _, idx, hits = ray.intersects_id(
+            local_starts, local_dirs, multiple_hits=False, return_locations=True
+        )
+        if len(idx):
+            height[i + idx] = (hits - entry.centroid_mm) @ n_rot + z_off
+    return height
+
+
 def _mesh_gap(base, child, rotation, offset, site, tolerance):
     """Signed insertion-axis clearance over the shared footprint.
 
@@ -55,8 +93,9 @@ def _mesh_gap(base, child, rotation, offset, site, tolerance):
     """
     n, t = site["normal"], site["tangent"]
     basis = np.column_stack((t, np.cross(n, t), n))
-    a = (base.mesh.vertices - base.centroid_mm - site["point"]) @ basis
-    b = ((child.mesh.vertices - child.centroid_mm) @ rotation.T + offset - site["point"]) @ basis
+    site_point = np.asarray(site["point"], dtype=np.float64)
+    a = (base.mesh.vertices - base.centroid_mm - site_point) @ basis
+    b = ((child.mesh.vertices - child.centroid_mm) @ rotation.T + offset - site_point) @ basis
     lo = np.maximum(a.min(0), b.min(0))[:2]
     hi = np.minimum(a.max(0), b.max(0))[:2]
     # A single straight insertion is only supported for facing surfaces.
@@ -68,13 +107,16 @@ def _mesh_gap(base, child, rotation, offset, site, tolerance):
         return None
     x, y = [l + (np.arange(int(k)) + 0.5) * (h - l) / k for l, h, k in zip(lo, hi, dims)]
     xy = np.stack(np.meshgrid(x, y), axis=-1).reshape(-1, 2)
-    top = _surface(a, base.mesh.faces, xy, 1)
-    bottom = _surface(b, child.mesh.faces, xy, -1)
+    top = _surface_entry(base, None, None, site_point, basis, float(a[:, 2].max() + 1.0), xy, 1)
+    bottom = _surface_entry(child, rotation, offset, site_point, basis, float(b[:, 2].min() - 1.0), xy, -1)
     gaps = bottom - top
     finite = np.isfinite(gaps)
     if not finite.any() or not (finite & (np.abs(gaps) <= tolerance)).any():
         return None
     return float(gaps[finite].min())
+
+
+_DEFAULT_MESH_GAP = _mesh_gap
 
 
 def _press_fit_band(depths, start, end, exterior, interior, inner, center, axis, dirs, tolerance, report):
@@ -168,23 +210,38 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
     if len(depths) > 8192:
         return None
 
-    def radii(vertices, faces, inward):
-        ray = _ray_index(vertices, faces)
+    def radii(entry, rot, off, inward):
+        ray = _caster(entry)
         out = np.full((len(depths), len(dirs)), np.nan)
         for i in range(0, len(depths), 128):
             origins = np.repeat(depths[i : i + 128, None] * axis, len(dirs), axis=0)
             directions = np.tile(dirs, (len(origins) // len(dirs), 1))
             starts = origins + 5.0 * directions if inward else origins
-            _, hit, xyz = ray.intersects_id(
-                starts, -directions if inward else directions, multiple_hits=False, return_locations=True
-            )
-            if len(hit):
-                radius = np.sum((xyz - origins[hit]) * directions[hit], axis=1)
-                out[i : i + 128].flat[hit] = np.where(radius > 0, radius, np.nan)
+            ray_dirs = -directions if inward else directions
+            if rot is None:
+                local_starts = starts + center + entry.centroid_mm
+                local_dirs = ray_dirs
+                _, hit, xyz = ray.intersects_id(
+                    local_starts, local_dirs, multiple_hits=False, return_locations=True
+                )
+                if len(hit):
+                    xyz_rel = xyz - entry.centroid_mm - center
+                    radius = np.sum((xyz_rel - origins[hit]) * directions[hit], axis=1)
+                    out[i : i + 128].flat[hit] = np.where(radius > 0, radius, np.nan)
+            else:
+                local_starts = (starts + center - off) @ rot + entry.centroid_mm
+                local_dirs = ray_dirs @ rot
+                _, hit, xyz = ray.intersects_id(
+                    local_starts, local_dirs, multiple_hits=False, return_locations=True
+                )
+                if len(hit):
+                    xyz_rel = (xyz - entry.centroid_mm) @ rot.T + off - center
+                    radius = np.sum((xyz_rel - origins[hit]) * directions[hit], axis=1)
+                    out[i : i + 128].flat[hit] = np.where(radius > 0, radius, np.nan)
         return out
 
-    exterior = radii(va, shaft.mesh.faces, True)
-    interior = radii(vb, bore.mesh.faces, False)
+    exterior = radii(shaft, None, None, True)
+    interior = radii(bore, rotation, offset, False)
     gaps = interior - exterior
     if not np.isfinite(gaps).any():
         return None
@@ -222,7 +279,7 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report):
                     end,
                     exterior,
                     interior,
-                    radii(va, shaft.mesh.faces, False),
+                    radii(shaft, None, None, False),
                     center,
                     axis,
                     dirs,
@@ -336,10 +393,26 @@ def _evaluate(vocab, first, second, tolerance, info):
             info["stud_gate"] = "normal_angle"
             continue
         info["stud_gate"] = "matched"
-        # A stud may match multiple sockets. Reuse only the exact same
-        # frame, since translating the sampling lattice can change rounding.
-        frame = (id(stud), id(receiver), id(rot), id(site))
+        # _mesh_gap casts over the full shared footprint in the (t, n x t, n) basis;
+        # site["point"] only adds an identical constant shift to both meshes and cancels out.
+        # Deduplicate studs sharing the same normal plane and 90-deg equivalent grid axes
+        # when using the real _mesh_gap implementation and full (normal, tangent) frames.
+        if _mesh_gap is _DEFAULT_MESH_GAP and "tangent" in site:
+            n_arr = np.asarray(site["normal"], dtype=np.float64)
+            t_arr = np.asarray(site["tangent"], dtype=np.float64)
+            b_arr = np.cross(n_arr, t_arr)
+            n_key = tuple(np.round(n_arr, 6))
+            t_key = min(
+                tuple(np.round(t_arr, 6)),
+                tuple(np.round(-t_arr, 6)),
+                tuple(np.round(b_arr, 6)),
+                tuple(np.round(-b_arr, 6)),
+            )
+            frame = (id(stud), id(receiver), id(rot), n_key, t_key)
+        else:
+            frame = (id(stud), id(receiver), id(rot), id(site))
         if frame in sampled:
+            count("mesh_gap_plane_dedup_hits")
             continue
         sampled.add(frame)
         gap = _mesh_gap(stud, receiver, rot, off, site, tolerance)

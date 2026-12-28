@@ -187,6 +187,9 @@ class PhysicsVerifier:
         self.cfg = cfg or VerifierConfig()
         self._connector_vocab = None
         self._mesh_gaps = {}
+        self._obb_cache: dict[tuple, tuple[list[OrientedBox], np.ndarray, np.ndarray]] = {}
+        self._cg_adj: dict[int, list[tuple[int, int]]] | None = None
+        self._cg_sigs: list[tuple] | None = None
 
     def bind_connector_vocab(self, vocab) -> None:
         """Enable mesh checks only for a vocabulary with cached connectors."""
@@ -194,6 +197,36 @@ class PhysicsVerifier:
             raise ValueError("A connector detector is required")
         self._connector_vocab = vocab
         self._mesh_gaps.clear()
+        self._cg_adj = None
+        self._cg_sigs = None
+
+    @staticmethod
+    def _part_state_sig(part: AssemblyPartState) -> tuple:
+        return (
+            part.vocab_index,
+            part.part_id,
+            tuple(part.pos_mm),
+            tuple(part.quat_xyzw),
+            tuple(part.bbox_size_mm),
+            tuple(part.obb_center_offset_mm),
+            part.is_folded,
+            id(part.collision_boxes_local),
+        )
+
+    def _part_obbs_and_aabb(
+        self, part: AssemblyPartState
+    ) -> tuple[list[OrientedBox], np.ndarray, np.ndarray]:
+        key = self._part_state_sig(part)
+        cached = self._obb_cache.get(key)
+        if cached is not None:
+            return cached
+        if len(self._obb_cache) >= 4096:
+            self._obb_cache.clear()
+        obbs = part_to_obbs(part)
+        lo, hi = _part_world_aabb(obbs)
+        val = (obbs, lo, hi)
+        self._obb_cache[key] = val
+        return val
 
     def _pair_gap(self, a, b, boxes_a, boxes_b):
         pen, gap = multi_obb_penetration_and_gap_mm(boxes_a, boxes_b)
@@ -286,8 +319,7 @@ class PhysicsVerifier:
         collision. Valid placements always retain all supports, in order.
         """
         ignore = ignore_indices or set()
-        cand_obbs = part_to_obbs(candidate)
-        cand_lo, cand_hi = _part_world_aabb(cand_obbs)
+        cand_obbs, cand_lo, cand_hi = self._part_obbs_and_aabb(candidate)
 
         # Ground contact check (lowest point of part near y = 0)
         bottom_y = float(cand_lo[1])
@@ -314,8 +346,7 @@ class PhysicsVerifier:
             if idx in ignore:
                 continue
             active_count += 1
-            other_obbs = part_to_obbs(other)
-            o_lo, o_hi = _part_world_aabb(other_obbs)
+            other_obbs, o_lo, o_hi = self._part_obbs_and_aabb(other)
             # Fast AABB broadphase rejection before 15-axis SAT
             if (
                 cand_lo[0] > o_hi[0] + margin
@@ -407,10 +438,10 @@ class PhysicsVerifier:
         if n < 2:
             return adj
 
-        all_obbs = [part_to_obbs(p) for p in parts]
-        aabbs = [_part_world_aabb(o) for o in all_obbs]
-        lo_arr = np.stack([a[0] for a in aabbs], axis=0)
-        hi_arr = np.stack([a[1] for a in aabbs], axis=0)
+        cached = [self._part_obbs_and_aabb(p) for p in parts]
+        all_obbs = [c[0] for c in cached]
+        lo_arr = np.stack([c[1] for c in cached], axis=0)
+        hi_arr = np.stack([c[2] for c in cached], axis=0)
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         for i, j in self._broadphase_candidate_pairs(lo_arr, hi_arr, margin):
@@ -429,10 +460,162 @@ class PhysicsVerifier:
     ) -> dict[int, list[tuple[int, int]]]:
         """O(deg) incremental adjacency update after appending parts[new_idx]."""
         adj[new_idx] = []
+        seen: set[int] = set()
         for s_idx in support_indices:
-            if 0 <= s_idx < len(parts) and s_idx != new_idx:
-                adj[new_idx].append((int(s_idx), 1))
-                adj.setdefault(int(s_idx), []).append((new_idx, 1))
+            si = int(s_idx)
+            if 0 <= si < len(parts) and si != new_idx and si not in seen:
+                seen.add(si)
+                adj[new_idx].append((si, 1))
+                adj.setdefault(si, []).append((new_idx, 1))
+        return adj
+
+    def update_contact_graph_remove(
+        self,
+        adj: dict[int, list[tuple[int, int]]],
+        remove_idx: int,
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Incremental adjacency update after `parts.pop(remove_idx)`."""
+        rem = int(remove_idx)
+        new_adj: dict[int, list[tuple[int, int]]] = {}
+        for u, nbrs in adj.items():
+            if u == rem:
+                continue
+            nu = u - 1 if u > rem else u
+            new_nbrs: list[tuple[int, int]] = []
+            for v, ctype in nbrs:
+                if v == rem:
+                    continue
+                nv = v - 1 if v > rem else v
+                new_nbrs.append((nv, ctype))
+            new_adj[nu] = new_nbrs
+        return new_adj
+
+    def update_contact_graph_replace(
+        self,
+        adj: dict[int, list[tuple[int, int]]],
+        parts: Sequence[AssemblyPartState],
+        replace_idx: int,
+        support_indices: Sequence[int],
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Incremental adjacency update after `parts[replace_idx] = new_part`."""
+        rep = int(replace_idx)
+        for v, _ in adj.get(rep, ()):
+            if v in adj:
+                adj[v] = [(u, ct) for u, ct in adj[v] if u != rep]
+        adj[rep] = []
+        seen: set[int] = set()
+        for s_idx in support_indices:
+            si = int(s_idx)
+            if 0 <= si < len(parts) and si != rep and si not in seen:
+                seen.add(si)
+                adj[rep].append((si, 1))
+                adj.setdefault(si, []).append((rep, 1))
+        return adj
+
+    def invalidate_contact_graph(self) -> None:
+        """Clear cached incremental contact graph state."""
+        self._cg_adj = None
+        self._cg_sigs = None
+
+    def notify_contact_graph_append(
+        self,
+        parts: Sequence[AssemblyPartState],
+        new_idx: int,
+        support_indices: Sequence[int],
+    ) -> None:
+        """O(deg) update of cached incremental graph after appending `parts[new_idx]`."""
+        if (
+            self._cg_adj is None
+            or self._cg_sigs is None
+            or new_idx != len(parts) - 1
+            or len(self._cg_sigs) != new_idx
+        ):
+            self._cg_adj = None
+            self._cg_sigs = None
+            return
+        self.update_contact_graph_append(self._cg_adj, parts, new_idx, support_indices)
+        self._cg_sigs.append(self._part_state_sig(parts[new_idx]))
+
+    def notify_contact_graph_remove(
+        self,
+        parts: Sequence[AssemblyPartState],
+        remove_idx: int,
+    ) -> None:
+        """Incremental update of cached contact graph after `parts.pop(remove_idx)`."""
+        if (
+            self._cg_adj is None
+            or self._cg_sigs is None
+            or len(self._cg_sigs) != len(parts) + 1
+            or not (0 <= remove_idx < len(self._cg_sigs))
+        ):
+            self._cg_adj = None
+            self._cg_sigs = None
+            return
+        self._cg_adj = self.update_contact_graph_remove(self._cg_adj, remove_idx)
+        self._cg_sigs.pop(remove_idx)
+
+    def notify_contact_graph_replace(
+        self,
+        parts: Sequence[AssemblyPartState],
+        replace_idx: int,
+        support_indices: Sequence[int],
+    ) -> None:
+        """Incremental update of cached contact graph after `parts[replace_idx] = new_part`."""
+        if (
+            self._cg_adj is None
+            or self._cg_sigs is None
+            or len(self._cg_sigs) != len(parts)
+            or not (0 <= replace_idx < len(parts))
+        ):
+            self._cg_adj = None
+            self._cg_sigs = None
+            return
+        self.update_contact_graph_replace(self._cg_adj, parts, replace_idx, support_indices)
+        self._cg_sigs[replace_idx] = self._part_state_sig(parts[replace_idx])
+
+    def sync_contact_graph(
+        self,
+        parts: Sequence[AssemblyPartState],
+    ) -> dict[int, list[tuple[int, int]]]:
+        """Return exact undirected contact graph, reusing / incrementally updating cached edges.
+
+        Eliminates O(N^2) per-step full rebuilds in closed-loop rollouts while automatically
+        falling back to `build_contact_graph` whenever `parts` changes unexpectedly or starts
+        a new episode.
+        """
+        n = len(parts)
+        sigs = [self._part_state_sig(p) for p in parts]
+        if self._cg_adj is not None and self._cg_sigs is not None:
+            if sigs == self._cg_sigs:
+                return self._cg_adj
+            if n == len(self._cg_sigs) + 1 and sigs[:-1] == self._cg_sigs:
+                # Single newly appended part not yet notified: O(N) AABB + O(deg) narrow phase.
+                new_idx = n - 1
+                new_part = parts[new_idx]
+                new_obbs, n_lo, n_hi = self._part_obbs_and_aabb(new_part)
+                margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
+                supports: list[int] = []
+                for idx in range(new_idx):
+                    other_obbs, o_lo, o_hi = self._part_obbs_and_aabb(parts[idx])
+                    if (
+                        n_lo[0] > o_hi[0] + margin
+                        or o_lo[0] > n_hi[0] + margin
+                        or n_lo[1] > o_hi[1] + margin
+                        or o_lo[1] > n_hi[1] + margin
+                        or n_lo[2] > o_hi[2] + margin
+                        or o_lo[2] > n_hi[2] + margin
+                    ):
+                        continue
+                    pen, gap, _ = self._pair_gap(parts[idx], new_part, other_obbs, new_obbs)
+                    if pen <= self.cfg.penetration_tolerance_mm and gap <= self.cfg.contact_snap_tolerance_mm:
+                        supports.append(idx)
+                self.update_contact_graph_append(self._cg_adj, parts, new_idx, supports)
+                self._cg_sigs = sigs
+                return self._cg_adj
+
+        adj = self.build_contact_graph(parts)
+        self._cg_adj = adj
+        self._cg_sigs = sigs
         return adj
 
     def verify_subassembly_rigid(self, parts: Sequence[AssemblyPartState]) -> bool:
@@ -460,10 +643,10 @@ class PhysicsVerifier:
                 num_parts=0,
             )
 
-        all_obbs = [part_to_obbs(p) for p in parts]
-        aabbs = [_part_world_aabb(o) for o in all_obbs]
-        lo_arr = np.stack([a[0] for a in aabbs], axis=0)
-        hi_arr = np.stack([a[1] for a in aabbs], axis=0)
+        cached = [self._part_obbs_and_aabb(p) for p in parts]
+        all_obbs = [c[0] for c in cached]
+        lo_arr = np.stack([c[1] for c in cached], axis=0)
+        hi_arr = np.stack([c[2] for c in cached], axis=0)
         margin = self.cfg.contact_snap_tolerance_mm + self.cfg.penetration_tolerance_mm + 1e-3
 
         max_pen = 0.0
