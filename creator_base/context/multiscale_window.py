@@ -78,37 +78,51 @@ def _cluster_into_macro_blocks(
     max_blocks: int = 64,
 ) -> list[np.ndarray]:
     """Partition out-of-window parts into <=64 3D octree-like spatial clusters."""
+    import heapq
+
     if len(indices) == 0:
         return []
     if len(indices) <= max_blocks:
         return [np.array([idx], dtype=np.int64) for idx in indices]
 
     # Recursive spatial bisection along the longest bounding-box axis (deterministic 3D KD/octree).
-    clusters: list[np.ndarray] = [indices]
-    while len(clusters) < max_blocks:
-        # Pick the cluster with the largest number of parts (breaking ties by spatial span)
-        best_i = -1
-        best_score = -1.0
-        for i, cl in enumerate(clusters):
-            if len(cl) <= 1:
-                continue
-            pts = positions_mm[cl]
-            span = float(np.max(pts.max(axis=0) - pts.min(axis=0)))
-            score = len(cl) * (1.0 + span / 100.0)
-            if score > best_score:
-                best_score = score
-                best_i = i
-        if best_i < 0:
-            break
+    # Maintain a max-heap keyed by (-score, push_order) so each split is O(log K) instead of O(K).
+    seq = 0
 
-        cl = clusters.pop(best_i)
+    def _entry(cl: np.ndarray):
+        nonlocal seq
+        seq += 1
+        if len(cl) <= 1:
+            return (1.0, seq, cl)  # non-splittable sentinel (score < 0 -> never popped before real splits)
+        pts = positions_mm[cl]
+        span = float(np.max(pts.max(axis=0) - pts.min(axis=0)))
+        score = len(cl) * (1.0 + span / 100.0)
+        return (-score, seq, cl)
+
+    heap = [_entry(indices)]
+    done: list[np.ndarray] = []
+    while len(heap) + len(done) < max_blocks and heap:
+        neg_score, _ord, cl = heapq.heappop(heap)
+        if neg_score > 0.0 or len(cl) <= 1:
+            done.append(cl)
+            continue
         pts = positions_mm[cl]
         axis = int(np.argmax(pts.max(axis=0) - pts.min(axis=0)))
         order = np.argsort(pts[:, axis])
         mid = len(order) // 2
-        clusters.append(cl[order[:mid]])
-        clusters.append(cl[order[mid:]])
-    return clusters
+        left = cl[order[:mid]]
+        right = cl[order[mid:]]
+        if len(left) <= 1:
+            done.append(left)
+        else:
+            heapq.heappush(heap, _entry(left))
+        if len(right) <= 1:
+            done.append(right)
+        else:
+            heapq.heappush(heap, _entry(right))
+
+    # Deterministic order: remaining active clusters + finished leaves
+    return [c for _, _, c in sorted(heap, key=lambda x: x[1])] + done
 
 
 def build_multiscale_context(
@@ -175,40 +189,55 @@ def build_multiscale_context(
         local_indices = order[:max_local_parts].astype(np.int64)
         outside_indices = order[max_local_parts:].astype(np.int64)
 
-    # Populate Local Fine Stream
+    # Populate Local Fine Stream (vectorized gather)
+    n_loc = len(local_indices)
+    loc_vidx = [parts[int(g)].vocab_index for g in local_indices]
+    local_e[0, :n_loc] = e_vocab[loc_vidx].to(dev)
+    local_pos[0, :n_loc] = torch.from_numpy(positions[local_indices]).to(dev)
+    local_quat_np = np.stack([parts[int(g)].quat_xyzw for g in local_indices], axis=0).astype(np.float32)
+    local_quat[0, :n_loc] = torch.from_numpy(local_quat_np).to(dev)
+    local_mask[0, :n_loc] = True
+
+    loc_meta_np = np.zeros((n_loc, 16), dtype=np.float32)
     global_to_local = {int(g_idx): l_idx for l_idx, g_idx in enumerate(local_indices)}
+    contact_np = np.zeros((n_loc, n_loc), dtype=np.int64)
     for l_idx, g_idx in enumerate(local_indices):
-        p = parts[int(g_idx)]
-        local_e[0, l_idx] = e_vocab[p.vocab_index].to(dev)
-        local_pos[0, l_idx] = torch.from_numpy(p.pos_mm).to(dev)
-        local_quat[0, l_idx] = torch.from_numpy(p.quat_xyzw).to(dev)
-        local_mask[0, l_idx] = True
-
-        # 16D local part metadata
-        meta = np.zeros(16, dtype=np.float32)
-        meta[p.color_role % 8] = 1.0
-        meta[8] = min(len(adjacency.get(int(g_idx), ())) / 8.0, 1.0)
-        meta[9] = 1.0 if p.is_folded else 0.0
+        gi = int(g_idx)
+        p = parts[gi]
+        nbrs = adjacency.get(gi, ())
+        loc_meta_np[l_idx, p.color_role % 8] = 1.0
+        loc_meta_np[l_idx, 8] = min(len(nbrs) / 8.0, 1.0)
+        loc_meta_np[l_idx, 9] = 1.0 if p.is_folded else 0.0
         age = max(current_step - p.step_placed, 0)
-        meta[10] = float(np.log1p(age) / 6.0)
-        meta[11] = 1.0 if p.grounded else 0.0
-        meta[12:15] = p.bbox_size_mm / PHYSICAL_SCALE_MM
-        meta[15] = 1.0
-        local_meta[0, l_idx] = torch.from_numpy(meta).to(dev)
-
-        for nbr_g, edge_type in adjacency.get(int(g_idx), ()):
+        loc_meta_np[l_idx, 10] = float(np.log1p(age) / 6.0)
+        loc_meta_np[l_idx, 11] = 1.0 if p.grounded else 0.0
+        loc_meta_np[l_idx, 12:15] = p.bbox_size_mm / PHYSICAL_SCALE_MM
+        loc_meta_np[l_idx, 15] = 1.0
+        for nbr_g, edge_type in nbrs:
             nbr_l = global_to_local.get(int(nbr_g))
             if nbr_l is not None:
-                local_contact[0, l_idx, nbr_l] = int(edge_type) % 7
+                contact_np[l_idx, nbr_l] = int(edge_type) % 7
+    local_meta[0, :n_loc] = torch.from_numpy(loc_meta_np).to(dev)
+    local_contact[0, :n_loc, :n_loc] = torch.from_numpy(contact_np).to(dev)
 
     # Populate Global Macro-Blocks (64 super-tokens) for out-of-window parts
     if len(outside_indices) > 0:
         scene_center = positions.mean(axis=0)
         clusters = _cluster_into_macro_blocks(outside_indices, positions, max_blocks=num_global_blocks)
         macro_clusters = clusters
+        n_b = len(clusters)
+        macro_meta_np = np.zeros((n_b, 13), dtype=np.float32)
+        focus_pos = positions[focus_idx]
+
+        # Single vectorized gather + index_add_ for all macro-block embeddings (eliminates K tiny PyTorch ops)
+        flat_vidx: list[int] = []
+        flat_bidx: list[int] = []
+        counts_b = np.empty((n_b,), dtype=np.float32)
         for b_idx, cl in enumerate(clusters):
-            v_indices = [parts[int(i)].vocab_index for i in cl]
-            macro_e[0, b_idx] = e_vocab[v_indices].mean(dim=0).to(dev)
+            counts_b[b_idx] = float(len(cl))
+            for i in cl:
+                flat_vidx.append(parts[int(i)].vocab_index)
+                flat_bidx.append(b_idx)
 
             cl_pts = positions[cl]
             centroid = cl_pts.mean(axis=0)
@@ -221,16 +250,21 @@ def build_multiscale_context(
             density = float(len(cl) / max(float(np.prod(bbox_sz / 16.0)), 1.0))
             grounded_ratio = float(np.mean([1.0 if parts[int(i)].grounded else 0.0 for i in cl]))
 
-            m = np.zeros(13, dtype=np.float32)
-            m[0:3] = (centroid - positions[focus_idx]) / PHYSICAL_SCALE_MM
-            m[3:6] = bbox_sz / PHYSICAL_SCALE_MM
-            m[6:9] = outward
-            m[9] = min(density, 5.0) / 5.0
-            m[10] = float(np.log1p(len(cl)) / 6.0)
-            m[11] = grounded_ratio
-            m[12] = 1.0
-            macro_meta[0, b_idx] = torch.from_numpy(m).to(dev)
-            macro_mask[0, b_idx] = True
+            macro_meta_np[b_idx, 0:3] = (centroid - focus_pos) / PHYSICAL_SCALE_MM
+            macro_meta_np[b_idx, 3:6] = bbox_sz / PHYSICAL_SCALE_MM
+            macro_meta_np[b_idx, 6:9] = outward
+            macro_meta_np[b_idx, 9] = min(density, 5.0) / 5.0
+            macro_meta_np[b_idx, 10] = float(np.log1p(len(cl)) / 6.0)
+            macro_meta_np[b_idx, 11] = grounded_ratio
+            macro_meta_np[b_idx, 12] = 1.0
+
+        gathered = e_vocab[flat_vidx].to(dev)
+        b_idx_t = torch.tensor(flat_bidx, dtype=torch.long, device=dev)
+        macro_sum = torch.zeros((n_b, d_vocab), dtype=macro_e.dtype, device=dev)
+        macro_sum.index_add_(0, b_idx_t, gathered)
+        macro_e[0, :n_b] = macro_sum / torch.from_numpy(counts_b).to(dev).unsqueeze(-1)
+        macro_meta[0, :n_b] = torch.from_numpy(macro_meta_np).to(dev)
+        macro_mask[0, :n_b] = True
 
     return MultiScaleContext(
         local_indices=local_indices,
