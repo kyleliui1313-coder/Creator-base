@@ -11,7 +11,7 @@ Hard invariants:
   - Never modifies model architecture or parameter counts (39,007,765 <= 40M).
   - Never relaxes PhysicsVerifier 0.05 mm rigid tolerance or adds part-ID whitelists.
   - Strict closed-loop defaults: `allow_fallback=False`, `enable_compliance_settling=False`,
-    `require_compatible_contact=True`.
+    `require_compatible_contact=True`, `fine_mesh_ratio == 1.0`, `connector_physics_enabled == 1.0`.
 """
 
 from __future__ import annotations
@@ -33,22 +33,30 @@ import numpy as np
 import torch
 
 from creator_base.config import Creator2Config
+from creator_base.inference.engine import Creator2AssemblyEngine
 from creator_base.models.creator2 import Creator2Model
 from creator_base.train.stage1 import (
-    Stage1MicrostructureTrainer,
     Stage1PartBank,
     diagnose_stage1_pose,
     evaluate_stage1_rollout,
     rank_part_ids_by_frequency,
     select_stratified_steps,
 )
-from creator_base.train.stages import StageTrainConfig
 from creator_base.vocab.dynamic_vocab import DynamicPartVocab
 
 DEFAULT_LOOPS: tuple[int, ...] = (1, 2, 3, 4)
 DEFAULT_MAX_CANDIDATES: tuple[int, ...] = (8, 16, 32, 64, 128)
 DEFAULT_TOP_A_VALUES: tuple[int, ...] = (1, 2, 4)
 DEFAULT_ROLLOUT_STEPS: tuple[int, ...] = (20, 50)
+_CACHE_SCHEMA_VERSION = 2
+
+# Known optional keys that may be omitted in earlier Stage 1 checkpoints (zero/default-initialized).
+_OPTIONAL_LEGACY_SUFFIXES = (
+    "backbone.world_pose_proj.",
+    "heads.contact_manifold.angle_mode_head.",
+    "heads.contact_manifold.zero_delta_head.",
+)
+_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.")
 
 
 @dataclass
@@ -71,6 +79,7 @@ class LoopScalingRow:
     step_latency_p95_ms: float
     step_latency_mean_ms: float
     diag_wall_seconds: float
+    cache_signature: str = ""
     is_pareto_optimal: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -102,9 +111,11 @@ class SearchParetoRow:
     step_p95_ms: float
     step_p99_ms: float
     total_candidates_tried: int
+    total_steps_executed: int
     mean_candidates_per_step: float
     budget_exhausted_steps: int
     wall_seconds: float
+    cache_signature: str = ""
     is_pareto_optimal: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,13 +129,7 @@ def compute_pareto_frontier(
     minimize_key: str,
     tie_break_maximize_key: str | None = None,
 ) -> list[bool]:
-    """Identify non-dominated Pareto-optimal points (higher `maximize_key`, lower `minimize_key`).
-
-    Row `j` dominates row `i` iff:
-      `val_max(j) >= val_max(i)` AND `val_min(j) <= val_min(i)`
-      AND (strictly better on at least one of those two axes, OR equal on both and
-           strictly better on `tie_break_maximize_key`).
-    """
+    """Identify non-dominated Pareto-optimal points (higher `maximize_key`, lower `minimize_key`)."""
     n = len(rows)
     flags = [True] * n
     for i in range(n):
@@ -158,6 +163,55 @@ def _sha256_file(path: Path) -> str:
 def _sha256_ints(vals: Sequence[int]) -> str:
     payload = ",".join(str(int(x)) for x in vals).encode("utf8")
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _sha256_json(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def compute_model_fingerprint(model: Creator2Model) -> str:
+    """Deterministic SHA-256 fingerprint of model inference weights + config."""
+    h = hashlib.sha256()
+    for name, tensor in sorted(model.state_dict().items()):
+        if name.startswith(_AUX_HEAD_PREFIXES):
+            continue
+        arr = tensor.detach().cpu().contiguous().numpy()
+        h.update(name.encode("utf8"))
+        h.update(str(arr.shape).encode("utf8"))
+        h.update(arr.dtype.str.encode("utf8"))
+        h.update(arr.tobytes())
+    return h.hexdigest()[:16]
+
+
+def _vocab_fingerprint(vocab: DynamicPartVocab) -> str:
+    pids = [vocab.get_by_index(i).part_id for i in range(len(vocab))]
+    n_mesh = sum(1 for i in range(len(vocab)) if vocab.get_by_index(i).mesh is not None)
+    return _sha256_json(
+        {
+            "part_ids": pids,
+            "n_mesh": n_mesh,
+            "has_connector": vocab.connector is not None,
+        }
+    )
+
+
+def _steps_fingerprint(steps: Sequence[dict[str, Any]], part_bank: Stage1PartBank) -> str:
+    sample_keys = [
+        (
+            str(r.get("set_id", "")),
+            int(r.get("child_vocab_idx", -1)),
+            int(r.get("child_step", -1)),
+        )
+        for r in steps[:64]
+    ]
+    return _sha256_json(
+        {
+            "num_steps": len(steps),
+            "bank_part_ids": list(part_bank.part_ids),
+            "head_keys": sample_keys,
+        }
+    )
 
 
 @torch.no_grad()
@@ -228,20 +282,90 @@ def load_checkpoint_model(
     config_path: str | Path | None = None,
     device: str = "cpu",
 ) -> tuple[Creator2Model, dict[str, Any]]:
-    """Load any trained Creator 2 checkpoint and verify hard inference parameter bounds."""
+    """Load any trained Creator 2 checkpoint with strict core-weight integrity verification.
+
+    Refuses corrupt, empty, or partial/dummy checkpoints that fail to populate the core
+    `backbone.*` and `heads.*` (or `mesh2token.*`) tensors, preventing silent evaluation
+    on randomly initialized weights.
+    """
     cfg = Creator2Config.from_yaml(config_path) if config_path else Creator2Config()
     model = Creator2Model(cfg)
     ckpt_meta: dict[str, Any] = {"checkpoint": str(ckpt_path) if ckpt_path else None}
     if ckpt_path is not None:
         cp = Path(ckpt_path)
-        trainer = Stage1MicrostructureTrainer(
-            model, StageTrainConfig(device=device, freeze_mesh2token=True)
-        )
-        load_rep = trainer.load_checkpoint(cp)
+        if not cp.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {cp}")
+        raw = torch.load(cp, map_location="cpu", weights_only=False)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Checkpoint must be a state dict or dict with 'model', got {type(raw).__name__}")
+        if "model" in raw and isinstance(raw["model"], dict):
+            state_in = dict(raw["model"])
+            epoch = int(raw.get("epoch", 0))
+        elif "model_state_dict" in raw and isinstance(raw["model_state_dict"], dict):
+            state_in = dict(raw["model_state_dict"])
+            epoch = int(raw.get("epoch", 0))
+        else:
+            state_in = {k: v for k, v in raw.items() if isinstance(v, torch.Tensor)}
+            epoch = 0
+
+        if not state_in:
+            raise ValueError(f"Checkpoint {cp} contains no model parameter tensors.")
+
+        model_sd = model.state_dict()
+        # Filter out training-only auxiliary head weights cleanly
+        filtered: dict[str, torch.Tensor] = {}
+        unexpected: list[str] = []
+        shape_mismatches: list[str] = []
+        for k, v in state_in.items():
+            if k.startswith(_AUX_HEAD_PREFIXES):
+                continue
+            if k not in model_sd:
+                unexpected.append(k)
+                continue
+            if tuple(v.shape) != tuple(model_sd[k].shape):
+                shape_mismatches.append(f"{k}: ckpt {tuple(v.shape)} != model {tuple(model_sd[k].shape)}")
+                continue
+            if not torch.isfinite(v.float()).all():
+                raise ValueError(f"Checkpoint tensor {k} contains NaN/Inf values.")
+            filtered[k] = v
+
+        if unexpected:
+            raise ValueError(
+                f"Checkpoint {cp} has {len(unexpected)} unexpected non-aux key(s), e.g. {unexpected[:5]}"
+            )
+        if shape_mismatches:
+            raise ValueError(
+                f"Checkpoint {cp} has shape mismatch(es), e.g. {shape_mismatches[:5]}"
+            )
+
+        # Require complete coverage of core inference submodules (allowing only documented legacy optional keys
+        # and vision_stem when loading a Stage 1 geometry-only checkpoint).
+        missing = [k for k in model_sd.keys() if k not in filtered]
+        required_missing = [
+            k
+            for k in missing
+            if not k.startswith(_OPTIONAL_LEGACY_SUFFIXES) and not k.startswith("vision_stem.")
+        ]
+        if required_missing:
+            raise ValueError(
+                f"Checkpoint {cp} is incomplete: missing {len(required_missing)} required core weight(s), "
+                f"e.g. {required_missing[:8]}"
+            )
+
+        # Populate documented zero-initialized legacy optional keys explicitly before strict load
+        for k in list(missing):
+            if k.startswith("backbone.world_pose_proj."):
+                filtered[k] = model_sd[k].clone()
+
+        load_res = model.load_state_dict(filtered, strict=False)
         ckpt_meta["checkpoint_sha256"] = _sha256_file(cp)
         ckpt_meta["load_report"] = {
-            k: v for k, v in load_rep.items() if isinstance(v, (int, float, str, bool))
+            "loaded_keys": len(filtered),
+            "missing_optional_keys": len(load_res.missing_keys),
+            "unexpected_keys": len(load_res.unexpected_keys),
+            "epoch": epoch,
         }
+
     model = model.to(device).eval()
     params = model.parameter_summary()
     if params["total_inference"] > 40_000_000:
@@ -249,6 +373,7 @@ def load_checkpoint_model(
             f"Hard red-line violated: total_inference={params['total_inference']} > 40,000,000"
         )
     ckpt_meta["parameter_summary"] = params
+    ckpt_meta["model_fingerprint"] = compute_model_fingerprint(model)
     return model, ckpt_meta
 
 
@@ -261,6 +386,7 @@ def build_rollout_vocab(
     max_vocab_parts: int | None = 512,
     ldraw_dir: str | Path | None = None,
     connector_dir: str | Path | None = None,
+    strict_physical_audit: bool = True,
     device: str = "cpu",
 ) -> tuple[DynamicPartVocab, str]:
     """Build deterministic frequency-ordered DynamicPartVocab matching docs/STAGE1_EVALUATION.md."""
@@ -274,11 +400,25 @@ def build_rollout_vocab(
         part_ids: list[str] | None = ordered_pids[: int(max_vocab_parts)]
     else:
         part_ids = ordered_pids
-    connector = None
-    if connector_dir is not None and Path(connector_dir).exists():
-        from creator_base.connectors import Pilot
 
-        connector = Pilot(connector_dir)
+    connector = None
+    if connector_dir is not None:
+        cpath = Path(connector_dir)
+        if not cpath.exists():
+            if strict_physical_audit:
+                raise FileNotFoundError(
+                    f"Strict physical audit failed: connector_dir does not exist: {cpath}"
+                )
+        else:
+            from creator_base.connectors import Pilot
+
+            connector = Pilot(cpath)
+    elif strict_physical_audit:
+        raise ValueError("Strict physical audit requires a valid --connector-dir (Pilot detector).")
+
+    if ldraw_dir is not None and not Path(ldraw_dir).exists() and strict_physical_audit:
+        raise FileNotFoundError(f"Strict physical audit failed: ldraw_dir does not exist: {ldraw_dir}")
+
     vocab = part_bank.to_dynamic_vocab(
         model.mesh2token,
         device=device,
@@ -286,6 +426,14 @@ def build_rollout_vocab(
         ldraw_dir=ldraw_dir,
         connector=connector,
     )
+    if strict_physical_audit:
+        n_mesh = sum(1 for i in range(len(vocab)) if vocab.get_by_index(i).mesh is not None)
+        if len(vocab) == 0 or n_mesh != len(vocab):
+            raise RuntimeError(
+                f"Strict physical audit failed: fine_mesh_ratio={n_mesh}/{len(vocab)} != 1.0"
+            )
+        if vocab.connector is None:
+            raise RuntimeError("Strict physical audit failed: connector_physics_enabled != 1.0")
     return vocab, vocab_order_used
 
 
@@ -311,20 +459,49 @@ def sweep_num_loops(
     device: str = "cpu",
     cache_dir: str | Path | None = None,
     resume: bool = False,
+    model_fingerprint: str | None = None,
 ) -> list[LoopScalingRow]:
     """Sweep Backbone recurrence depth `num_loops in {1, 2, 3, 4}` for accuracy vs latency."""
     cdir = Path(cache_dir) if cache_dir is not None else None
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
 
+    m_fp = model_fingerprint or compute_model_fingerprint(model)
+    v_fp = _vocab_fingerprint(vocab)
+    s_fp = _steps_fingerprint(steps, part_bank)
+
     rows: list[LoopScalingRow] = []
     for r in loops:
         r_int = int(r)
-        cell_file = (cdir / f"loops_R{r_int}.json") if cdir is not None else None
+        sig = _sha256_json(
+            {
+                "v": _CACHE_SCHEMA_VERSION,
+                "kind": "loops",
+                "model_fp": m_fp,
+                "vocab_fp": v_fp,
+                "steps_fp": s_fp,
+                "num_loops": r_int,
+                "max_steps": int(max_steps),
+                "stratified": bool(stratified),
+                "steps_per_set": steps_per_set,
+                "seed": int(seed),
+                "top_f": int(top_f_focus),
+                "top_k": int(top_k_candidates),
+                "top_p": int(top_p_pairs),
+                "top_a": int(top_a_angles),
+                "lat_L": int(latency_local_parts),
+                "lat_runs": int(latency_runs),
+                "omr_dir": str(omr_dir) if omr_dir is not None else None,
+                "device": str(device),
+                "tol_mm": float(model.cfg.verifier.penetration_tolerance_mm),
+            }
+        )
+        cell_file = (cdir / f"loops_R{r_int}_{sig}.json") if cdir is not None else None
         if resume and cell_file is not None and cell_file.is_file():
             data = json.loads(cell_file.read_text(encoding="utf8"))
-            rows.append(LoopScalingRow(**data))
-            continue
+            if data.get("cache_signature") == sig:
+                rows.append(LoopScalingRow(**data))
+                continue
 
         p50_ms, p95_ms, mean_ms = _profile_forward_latency_ms(
             model,
@@ -380,6 +557,7 @@ def sweep_num_loops(
             step_latency_p95_ms=p95_ms,
             step_latency_mean_ms=mean_ms,
             diag_wall_seconds=wall_s,
+            cache_signature=sig,
         )
         if cell_file is not None:
             cell_file.write_text(json.dumps(row.to_dict(), indent=2), encoding="utf8")
@@ -428,6 +606,8 @@ def sweep_search_pareto(
     export_root: str | Path | None = None,
     cache_dir: str | Path | None = None,
     resume: bool = False,
+    strict_physical_audit: bool = True,
+    model_fingerprint: str | None = None,
 ) -> list[SearchParetoRow]:
     """Sweep `max_candidates x top_a x steps` strict closed-loop rollouts and compute Pareto frontier.
 
@@ -435,11 +615,30 @@ def sweep_search_pareto(
       - `allow_fallback=False`
       - `enable_compliance_settling=False`
       - `require_compatible_contact=True`
-      - `PhysicsVerifier` 0.05 mm tolerance untouched
+      - `PhysicsVerifier` tolerance == `0.05 mm`
+      - When `strict_physical_audit=True`: requires `fine_mesh_ratio == 1.0` and
+        `connector_physics_enabled == 1.0` (never silently degrades).
     """
+    tol = float(model.cfg.verifier.penetration_tolerance_mm)
+    if abs(tol - 0.05) > 1e-9:
+        raise RuntimeError(
+            f"Hard red-line violated: penetration_tolerance_mm={tol} != 0.05 mm"
+        )
+    if strict_physical_audit:
+        n_mesh = sum(1 for i in range(len(vocab)) if vocab.get_by_index(i).mesh is not None)
+        if len(vocab) == 0 or n_mesh != len(vocab):
+            raise RuntimeError(
+                f"Strict physical audit failed: fine_mesh_ratio={n_mesh}/{len(vocab)} != 1.0"
+            )
+        if vocab.connector is None:
+            raise RuntimeError("Strict physical audit failed: connector_physics_enabled != 1.0")
+
     cdir = Path(cache_dir) if cache_dir is not None else None
     if cdir is not None:
         cdir.mkdir(parents=True, exist_ok=True)
+
+    m_fp = model_fingerprint or compute_model_fingerprint(model)
+    v_fp = _vocab_fingerprint(vocab)
 
     all_rows: list[SearchParetoRow] = []
     for n_steps in rollout_steps_list:
@@ -449,51 +648,103 @@ def sweep_search_pareto(
                 n_s = int(n_steps)
                 a_val = int(top_a)
                 mc_val = int(max_cand)
-                tag = f"steps{n_s}_cand{mc_val}_topa{a_val}"
+                sig = _sha256_json(
+                    {
+                        "v": _CACHE_SCHEMA_VERSION,
+                        "kind": "pareto",
+                        "model_fp": m_fp,
+                        "vocab_fp": v_fp,
+                        "steps": n_s,
+                        "max_candidates": mc_val,
+                        "top_a": a_val,
+                        "num_loops": int(num_loops),
+                        "episodes": int(episodes),
+                        "episode_start": int(episode_start),
+                        "top_f": int(top_f_focus),
+                        "top_k": int(top_k_candidates),
+                        "top_p": int(top_p_pairs),
+                        "adaptive_search": bool(adaptive_search),
+                        "adaptive_max_focus": int(adaptive_max_focus),
+                        "adaptive_max_vocab": int(adaptive_max_vocab),
+                        "adaptive_max_pairs": int(adaptive_max_pairs),
+                        "vocab_repeat_penalty": float(vocab_repeat_penalty),
+                        "vocab_repeat_window": int(vocab_repeat_window),
+                        "vocab_temperature": float(vocab_temperature),
+                        "buildable_seeds_only": bool(buildable_seeds_only),
+                        "seed": int(seed),
+                        "device": str(device),
+                        "strict_physical_audit": bool(strict_physical_audit),
+                        "tol_mm": tol,
+                    }
+                )
+                tag = f"steps{n_s}_cand{mc_val}_topa{a_val}_R{int(num_loops)}_{sig}"
                 cell_file = (cdir / f"pareto_{tag}.json") if cdir is not None else None
                 if resume and cell_file is not None and cell_file.is_file():
                     data = json.loads(cell_file.read_text(encoding="utf8"))
-                    step_rows.append(SearchParetoRow(**data))
-                    continue
+                    if data.get("cache_signature") == sig:
+                        step_rows.append(SearchParetoRow(**data))
+                        continue
 
                 cell_export = (Path(export_root) / tag) if export_root is not None else None
+
+                # Count EVERY executed step (succeeded, stalled/failed, and budget-exhausted)
+                # directly via step_build invocation count without mutating stage1.py.
+                executed_steps = 0
+                orig_step_build = Creator2AssemblyEngine.step_build
+
+                def _counting_step_build(self_eng, *sb_args, **sb_kwargs):
+                    nonlocal executed_steps
+                    executed_steps += 1
+                    return orig_step_build(self_eng, *sb_args, **sb_kwargs)
+
                 t0 = perf_counter()
-                res = evaluate_stage1_rollout(
-                    model=model,
-                    vocab=vocab,
-                    num_episodes=episodes,
-                    episode_start=episode_start,
-                    max_model_candidates=mc_val,
-                    num_steps=n_s,
-                    num_loops=num_loops,
-                    top_k_candidates=top_k_candidates,
-                    top_f_focus=top_f_focus,
-                    top_p_pairs=top_p_pairs,
-                    top_a_angles=a_val,
-                    allow_fallback=False,
-                    adaptive_search=adaptive_search,
-                    adaptive_max_focus=adaptive_max_focus,
-                    adaptive_max_vocab=adaptive_max_vocab,
-                    adaptive_max_pairs=adaptive_max_pairs,
-                    adaptive_max_angles=a_val,
-                    vocab_repeat_penalty=vocab_repeat_penalty,
-                    vocab_repeat_window=vocab_repeat_window,
-                    vocab_temperature=vocab_temperature,
-                    buildable_seeds_only=buildable_seeds_only,
-                    seed=seed,
-                    require_compatible_contact=True,
-                    enable_compliance_settling=False,
-                    device=device,
-                    export_dir=cell_export,
-                )
+                Creator2AssemblyEngine.step_build = _counting_step_build  # type: ignore[method-assign]
+                try:
+                    res = evaluate_stage1_rollout(
+                        model=model,
+                        vocab=vocab,
+                        num_episodes=episodes,
+                        episode_start=episode_start,
+                        max_model_candidates=mc_val,
+                        num_steps=n_s,
+                        num_loops=num_loops,
+                        top_k_candidates=top_k_candidates,
+                        top_f_focus=top_f_focus,
+                        top_p_pairs=top_p_pairs,
+                        top_a_angles=a_val,
+                        allow_fallback=False,
+                        adaptive_search=adaptive_search,
+                        adaptive_max_focus=adaptive_max_focus,
+                        adaptive_max_vocab=adaptive_max_vocab,
+                        adaptive_max_pairs=adaptive_max_pairs,
+                        adaptive_max_angles=a_val,
+                        vocab_repeat_penalty=vocab_repeat_penalty,
+                        vocab_repeat_window=vocab_repeat_window,
+                        vocab_temperature=vocab_temperature,
+                        buildable_seeds_only=buildable_seeds_only,
+                        seed=seed,
+                        require_compatible_contact=True,
+                        enable_compliance_settling=False,
+                        device=device,
+                        export_dir=cell_export,
+                    )
+                finally:
+                    Creator2AssemblyEngine.step_build = orig_step_build  # type: ignore[method-assign]
                 wall_s = perf_counter() - t0
+
+                # Post-run strict audit invariants
+                if res.get("allow_fallback", 1.0) != 0.0 or res.get("enable_compliance_settling", 1.0) != 0.0:
+                    raise RuntimeError("Strict closed-loop invariant violated in rollout report.")
+                if strict_physical_audit:
+                    if float(res.get("fine_mesh_ratio", 0.0)) < 1.0 - 1e-9:
+                        raise RuntimeError(
+                            f"Strict physical audit failed: fine_mesh_ratio={res.get('fine_mesh_ratio')}"
+                        )
+                    if float(res.get("connector_physics_enabled", 0.0)) < 1.0 - 1e-9:
+                        raise RuntimeError("Strict physical audit failed: connector_physics_enabled != 1.0")
+
                 step_sec = res.get("step_seconds", {})
                 ep_count = int(res.get("episodes", 0))
-                total_steps_exec = max(
-                    sum(int(e.get("steps_succeeded", 0)) for e in res.get("episode_summaries", []))
-                    + len(res.get("budget_exhausted_steps", [])),
-                    1,
-                )
                 total_cands = int(round(float(res.get("total_model_candidates_tried", 0.0))))
                 row = SearchParetoRow(
                     steps_requested=n_s,
@@ -519,18 +770,20 @@ def sweep_search_pareto(
                     step_p95_ms=float(step_sec.get("p95", 0.0)) * 1000.0,
                     step_p99_ms=float(step_sec.get("p99", 0.0)) * 1000.0,
                     total_candidates_tried=total_cands,
-                    mean_candidates_per_step=float(total_cands) / float(total_steps_exec),
+                    total_steps_executed=int(executed_steps),
+                    mean_candidates_per_step=float(total_cands) / float(max(executed_steps, 1)),
                     budget_exhausted_steps=int(len(res.get("budget_exhausted_steps", []))),
                     wall_seconds=wall_s,
+                    cache_signature=sig,
                 )
                 if cell_file is not None:
                     cell_file.write_text(json.dumps(row.to_dict(), indent=2), encoding="utf8")
                 print(
-                    f"[pareto] steps={n_s} max_cand={mc_val} top_a={a_val}: "
+                    f"[pareto] steps={n_s} max_cand={mc_val} top_a={a_val} R={num_loops}: "
                     f"succ={row.completed_episodes}/{row.episodes} "
                     f"comp={row.completion_rate*100:.1f}% parts={row.global_unique_parts_used} "
-                    f"P50={row.step_p50_ms:.1f}ms cands={row.total_candidates_tried} "
-                    f"(wall={row.wall_seconds:.1f}s)",
+                    f"P50={row.step_p50_ms:.1f}ms cands={row.total_candidates_tried}/{row.total_steps_executed}steps "
+                    f"({row.mean_candidates_per_step:.1f}/step, wall={row.wall_seconds:.1f}s)",
                     flush=True,
                 )
                 step_rows.append(row)
@@ -591,7 +844,7 @@ def render_markdown_report(
                 [
                     f"### {n_steps}-Step Strict Rollout",
                     "",
-                    "| `max_cand` | `Top-A` | Full Success | Buildable Success | Completion | Distinct Parts | P50 (ms) | P95 (ms) | Candidates | Budget Hits | Pareto |",
+                    "| `max_cand` | `Top-A` | Full Success | Buildable Success | Completion | Distinct Parts | P50 (ms) | P95 (ms) | Cands (avg/step) | Budget Hits | Pareto |",
                     "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
                 ]
             )
@@ -602,7 +855,8 @@ def render_markdown_report(
                     f"{r.buildable_seed_completed_episodes}/{r.buildable_seed_episodes} "
                     f"({r.buildable_seed_full_episode_success_rate*100:.1f}%) | "
                     f"{r.completion_rate*100:.1f}% | {r.global_unique_parts_used} | "
-                    f"{r.step_p50_ms:.1f} | {r.step_p95_ms:.1f} | {r.total_candidates_tried} | "
+                    f"{r.step_p50_ms:.1f} | {r.step_p95_ms:.1f} | "
+                    f"{r.total_candidates_tried} ({r.mean_candidates_per_step:.1f}) | "
                     f"{r.budget_exhausted_steps} | {'YES' if r.is_pareto_optimal else ''} |"
                 )
             lines.append("")
@@ -620,8 +874,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--mode", choices=("all", "loops", "pareto"), default="all")
     p.add_argument("--out-dir", type=Path, required=True, help="Output directory for reports & cell cache")
-    p.add_argument("--resume", action="store_true", help="Reuse cached per-cell JSONs under out-dir/cells")
+    p.add_argument("--resume", action="store_true", help="Reuse signature-verified cached per-cell JSONs under out-dir/cells")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument(
+        "--allow-unverified-assets",
+        action="store_true",
+        help="Disable strict fine_mesh_ratio==1.0 and Pilot connector checks (for synthetic smoke tests only)",
+    )
 
     # Sweep 1: num_loops
     p.add_argument("--loops", type=int, nargs="+", default=list(DEFAULT_LOOPS))
@@ -650,9 +909,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     cells_dir = args.out_dir / "cells"
+    strict_audit = not bool(args.allow_unverified_assets)
 
     model, meta = load_checkpoint_model(args.ckpt, config_path=args.config, device=args.device)
     bank = Stage1PartBank.load(args.data_dir / "part_bank.pt")
+    m_fp = str(meta["model_fingerprint"])
 
     loop_rows: list[LoopScalingRow] = []
     if args.mode in ("all", "loops"):
@@ -672,10 +933,19 @@ def main(argv: Sequence[str] | None = None) -> None:
                     seen.add(pid)
                     used_pids.append(pid)
         connector = None
-        if args.connector_dir and Path(args.connector_dir).exists():
-            from creator_base.connectors import Pilot
+        if args.connector_dir is not None:
+            cpath = Path(args.connector_dir)
+            if not cpath.exists():
+                if strict_audit:
+                    raise FileNotFoundError(
+                        f"Strict physical audit failed: connector_dir does not exist: {cpath}"
+                    )
+            else:
+                from creator_base.connectors import Pilot
 
-            connector = Pilot(args.connector_dir)
+                connector = Pilot(cpath)
+        elif strict_audit:
+            raise ValueError("Strict physical audit requires --connector-dir.")
         pose_vocab = bank.to_dynamic_vocab(
             model.mesh2token,
             device=args.device,
@@ -683,6 +953,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             ldraw_dir=args.ldraw_dir,
             connector=connector,
         )
+        if strict_audit:
+            n_mesh = sum(1 for i in range(len(pose_vocab)) if pose_vocab.get_by_index(i).mesh is not None)
+            if len(pose_vocab) == 0 or n_mesh != len(pose_vocab) or pose_vocab.connector is None:
+                raise RuntimeError(
+                    f"Strict physical audit failed on pose vocab: fine_mesh_ratio={n_mesh}/{len(pose_vocab)}, "
+                    f"connector={pose_vocab.connector is not None}"
+                )
         loop_rows = sweep_num_loops(
             model=model,
             vocab=pose_vocab,
@@ -698,6 +975,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             device=args.device,
             cache_dir=cells_dir,
             resume=args.resume,
+            model_fingerprint=m_fp,
         )
 
     pareto_rows: list[SearchParetoRow] = []
@@ -711,6 +989,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             max_vocab_parts=args.max_vocab_parts,
             ldraw_dir=args.ldraw_dir,
             connector_dir=args.connector_dir,
+            strict_physical_audit=strict_audit,
             device=args.device,
         )
         pareto_rows = sweep_search_pareto(
@@ -730,11 +1009,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             export_root=(args.out_dir / "rollouts") if args.export_rollouts else None,
             cache_dir=cells_dir,
             resume=args.resume,
+            strict_physical_audit=strict_audit,
+            model_fingerprint=m_fp,
         )
 
     meta["vocab_order_used"] = vocab_order_used
     meta["seed"] = int(args.seed)
     meta["device"] = args.device
+    meta["strict_physical_audit"] = strict_audit
     report = {
         "meta": meta,
         "loop_scaling": [r.to_dict() for r in loop_rows],

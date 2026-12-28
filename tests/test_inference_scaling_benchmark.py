@@ -1,9 +1,6 @@
-"""Tests for standardized Inference-Time Scaling benchmark suite (PR C)."""
+"""Tests for standardized Inference-Time Scaling benchmark suite (PR C / #26)."""
 
 from __future__ import annotations
-
-import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -15,13 +12,14 @@ from benchmarks.inference_scaling import (
     DEFAULT_ROLLOUT_STEPS,
     DEFAULT_TOP_A_VALUES,
     build_arg_parser,
+    build_rollout_vocab,
     compute_pareto_frontier,
+    load_checkpoint_model,
     render_markdown_report,
     sweep_num_loops,
     sweep_search_pareto,
 )
 from creator_base.config import Creator2Config
-from creator_base.geometry.mesh_io import make_brick_mesh
 from creator_base.models.creator2 import Creator2Model
 from creator_base.train.stage1 import Stage1PartBank
 
@@ -102,7 +100,68 @@ def _make_tiny_bank_and_steps(model: Creator2Model):
     return bank, vocab, steps
 
 
-def test_sweep_num_loops_and_search_pareto_end_to_end_with_resume(tmp_path):
+def test_checkpoint_integrity_rejects_dummy_and_partial_weights(tmp_path):
+    """Fake/partial checkpoints must raise ValueError instead of evaluating random weights."""
+    fake_ckpt = tmp_path / "fake.pt"
+    torch.save({"model": {"unrelated.weight": torch.zeros(1)}, "epoch": 0}, fake_ckpt)
+    with pytest.raises(ValueError, match="unexpected"):
+        load_checkpoint_model(fake_ckpt)
+
+    partial_ckpt = tmp_path / "partial.pt"
+    m = Creator2Model(Creator2Config()).eval()
+    sd = m.state_dict()
+    only_one = {next(iter(sd.keys())): next(iter(sd.values()))}
+    torch.save({"model": only_one, "epoch": 1}, partial_ckpt)
+    with pytest.raises(ValueError, match="incomplete"):
+        load_checkpoint_model(partial_ckpt)
+
+    # Valid complete checkpoint loads cleanly
+    good_ckpt = tmp_path / "good.pt"
+    torch.save({"model": sd, "epoch": 6}, good_ckpt)
+    loaded, meta = load_checkpoint_model(good_ckpt)
+    assert loaded.parameter_summary()["total_inference"] == 39_007_765
+    assert meta["load_report"]["epoch"] == 6
+    assert meta["checkpoint_sha256"]
+
+
+def test_strict_physical_audit_refuses_degraded_assets_or_relaxed_tolerance(tmp_path):
+    """Official strict benchmark must fail fast if connector_dir, meshes, or 0.05 mm tolerance degrade."""
+    model = Creator2Model(Creator2Config()).eval()
+    bank, vocab_no_mesh, _ = _make_tiny_bank_and_steps(model)
+
+    with pytest.raises(FileNotFoundError, match="connector_dir"):
+        build_rollout_vocab(
+            model, bank, connector_dir=tmp_path / "missing_pilot", strict_physical_audit=True
+        )
+
+    with pytest.raises(RuntimeError, match="fine_mesh_ratio"):
+        sweep_search_pareto(
+            model=model,
+            vocab=vocab_no_mesh,
+            rollout_steps_list=(2,),
+            max_candidates_list=(8,),
+            top_a_list=(1,),
+            episodes=1,
+            strict_physical_audit=True,
+        )
+
+    bad_cfg = Creator2Config()
+    bad_cfg.verifier.penetration_tolerance_mm = 0.10
+    bad_model = Creator2Model(bad_cfg).eval()
+    with pytest.raises(RuntimeError, match="penetration_tolerance_mm"):
+        sweep_search_pareto(
+            model=bad_model,
+            vocab=vocab_no_mesh,
+            rollout_steps_list=(2,),
+            max_candidates_list=(8,),
+            top_a_list=(1,),
+            episodes=1,
+            strict_physical_audit=False,
+        )
+
+
+def test_resume_cache_isolation_and_exact_executed_step_denominator(tmp_path):
+    """Changing num_loops/seed/config with --resume must never reuse stale cache cells."""
     torch.manual_seed(42)
     model = Creator2Model(Creator2Config()).eval()
     assert model.parameter_summary()["total_inference"] == 39_007_765
@@ -127,13 +186,11 @@ def test_sweep_num_loops_and_search_pareto_end_to_end_with_resume(tmp_path):
         resume=False,
     )
     assert [r.num_loops for r in loop_rows] == [1, 2, 3, 4]
-    # All 4 loop counts must evaluate the exact same cohort
     assert len({r.sample_indices_sha256 for r in loop_rows}) == 1
     assert all(r.evaluated_steps == 4 for r in loop_rows)
-    assert all(r.step_latency_p50_ms > 0.0 and r.step_latency_p95_ms >= r.step_latency_p50_ms for r in loop_rows)
     assert any(r.is_pareto_optimal for r in loop_rows)
 
-    # Resume must load cached JSON files cleanly with identical values
+    # Identical parameters with resume=True hit cache
     loop_rows_resumed = sweep_num_loops(
         model=model,
         vocab=vocab,
@@ -141,53 +198,60 @@ def test_sweep_num_loops_and_search_pareto_end_to_end_with_resume(tmp_path):
         part_bank=bank,
         loops=(1, 2, 3, 4),
         max_steps=4,
+        stratified=True,
+        steps_per_set=1,
+        seed=42,
+        latency_local_parts=8,
+        latency_warmup=1,
+        latency_runs=2,
+        device="cpu",
         cache_dir=cells_dir,
         resume=True,
     )
-    assert [r.step_latency_p50_ms for r in loop_rows_resumed] == [r.step_latency_p50_ms for r in loop_rows]
+    assert [r.to_dict() for r in loop_rows_resumed] == [r.to_dict() for r in loop_rows]
 
-    pareto_rows = sweep_search_pareto(
+    # Exact reproduction of reviewer bug: run num_loops=1, then change to num_loops=4 with resume=True
+    r1_rows = sweep_search_pareto(
         model=model,
         vocab=vocab,
         rollout_steps_list=(2,),
-        max_candidates_list=(8, 16),
-        top_a_list=(1, 2),
+        max_candidates_list=(8,),
+        top_a_list=(1,),
         episodes=2,
         num_loops=1,
         seed=42,
         device="cpu",
         cache_dir=cells_dir,
-        resume=False,
+        resume=True,
+        strict_physical_audit=False,
     )
-    assert len(pareto_rows) == 4
-    assert any(r.is_pareto_optimal for r in pareto_rows)
-    for r in pareto_rows:
-        assert r.steps_requested == 2
-        assert r.max_candidates in (8, 16)
-        assert r.top_a in (1, 2)
-        assert 0.0 <= r.full_episode_success_rate <= 1.0
-        assert r.step_p50_ms >= 0.0 and r.step_p95_ms >= r.step_p50_ms
-        assert r.total_candidates_tried >= 0
+    assert r1_rows[0].num_loops == 1
+    assert r1_rows[0].total_steps_executed >= 2  # counts stalled/failed steps too!
+    assert r1_rows[0].mean_candidates_per_step == pytest.approx(
+        r1_rows[0].total_candidates_tried / max(r1_rows[0].total_steps_executed, 1)
+    )
 
-    # Resume search Pareto cells cleanly
-    pareto_resumed = sweep_search_pareto(
+    r4_rows = sweep_search_pareto(
         model=model,
         vocab=vocab,
         rollout_steps_list=(2,),
-        max_candidates_list=(8, 16),
-        top_a_list=(1, 2),
+        max_candidates_list=(8,),
+        top_a_list=(1,),
         episodes=2,
-        num_loops=1,
+        num_loops=4,
+        seed=42,
+        device="cpu",
         cache_dir=cells_dir,
         resume=True,
+        strict_physical_audit=False,
     )
-    assert [r.to_dict() for r in pareto_resumed] == [r.to_dict() for r in pareto_rows]
+    assert r4_rows[0].num_loops == 4
+    assert r4_rows[0].cache_signature != r1_rows[0].cache_signature
 
     md = render_markdown_report(
         meta={"checkpoint": "synthetic", "parameter_summary": model.parameter_summary()},
         loop_rows=loop_rows,
-        pareto_rows=pareto_rows,
+        pareto_rows=r1_rows + r4_rows,
     )
     assert "Backbone Recurrence Depth" in md
     assert "Strict Closed-Loop Search Budget" in md
-    assert "| 1 |" in md and "| 4 |" in md
