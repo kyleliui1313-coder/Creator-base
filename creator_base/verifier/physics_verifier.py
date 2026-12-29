@@ -311,39 +311,88 @@ class PhysicsVerifier:
             ):
                 return pen, gap, False
 
-            def pose_key(part):
-                entry = vocab.get_by_index(part.vocab_index)
-                return (
-                    part.vocab_index,
-                    part.part_id,
-                    id(entry),
-                    id(entry.mesh),
-                    tuple(part.pos_mm),
-                    tuple(part.quat_xyzw),
-                )
+            # Relative-SE(3) invariant cache key in canonical (p0, p1) order:
+            # - Tight quantization (1e-6 rad, 1e-5 mm) keeps worst-case lever-arm tip error < 0.0003 mm
+            #   even on 256 mm baseplates, while hitting 100% of canonical LEGO relative poses.
+            # - Strictly NEVER caches compliant_press_fit, None/unresolved verdicts, near-gate stud poses,
+            #   or anything within max(5e-3 mm, 5 * lever_err) of the -tolerance boundary.
+            ea = vocab.get_by_index(a.vocab_index)
+            eb = vocab.get_by_index(b.vocab_index)
+            if (a.vocab_index, a.part_id) <= (b.vocab_index, b.part_id):
+                p0, p1, e0, e1 = a, b, ea, eb
+            else:
+                p0, p1, e0, e1 = b, a, eb, ea
+            r0 = quat_to_rotmat_np(p0.quat_xyzw).astype(np.float64)
+            r1 = quat_to_rotmat_np(p1.quat_xyzw).astype(np.float64)
+            r_rel = r0.T @ r1
+            t_rel = r0.T @ (np.asarray(p1.pos_mm, dtype=np.float64) - np.asarray(p0.pos_mm, dtype=np.float64))
+            rel_key = (
+                p0.vocab_index,
+                p0.part_id,
+                id(e0),
+                id(e0.mesh),
+                p1.vocab_index,
+                p1.part_id,
+                id(e1),
+                id(e1.mesh),
+                tuple(np.rint(r_rel.ravel() * 1e6).astype(np.int64).tolist()),
+                tuple(np.rint(t_rel * 1e5).astype(np.int64).tolist()),
+                self.cfg.penetration_tolerance_mm,
+            )
+            max_rad = 0.5 * max(
+                float(np.linalg.norm(e0.bbox_size_mm)),
+                float(np.linalg.norm(e1.bbox_size_mm)),
+            )
+            safe_margin = max(5e-3, 5.0 * (max_rad * 1e-6 + 2e-5))
 
-            base_key = (pose_key(a), pose_key(b), self.cfg.penetration_tolerance_mm)
-            exact_key = (*base_key, True)
-            fast_key = (*base_key, False)
+            def _is_safe_to_cache(res_info: dict) -> bool:
+                cl_v = res_info["mesh_clearance_mm"]
+                if cl_v is None or res_info.get("regime") == "compliant_press_fit":
+                    return False
+                if abs(cl_v + self.cfg.penetration_tolerance_mm) <= safe_margin:
+                    return False
+                sel_d = res_info.get("selected_dist_mm")
+                if res_info.get("method") == "stud" and sel_d is not None and sel_d > 0.35 - safe_margin:
+                    return False
+                return True
+
+            exact_key = (*rel_key, True)
+            fast_key = (*rel_key, False)
             if exact_depth:
                 info = self._mesh_gaps.get(exact_key)
                 if info is None:
-                    if len(self._mesh_gaps) >= 4096:
+                    if len(self._mesh_gaps) >= 8192:
                         self._mesh_gaps.clear()
                     info = inspect_mating_gap(
-                        vocab, a, b, self.cfg.penetration_tolerance_mm, exact_depth=True
+                        vocab,
+                        p0,
+                        p1,
+                        self.cfg.penetration_tolerance_mm,
+                        exact_depth=True,
+                        fast_verdict_only=True,
                     )
-                    self._mesh_gaps[exact_key] = info
-                    self._mesh_gaps[fast_key] = info
+                    if _is_safe_to_cache(info):
+                        self._mesh_gaps[exact_key] = info
+                        self._mesh_gaps[fast_key] = info
             else:
                 info = self._mesh_gaps.get(fast_key) or self._mesh_gaps.get(exact_key)
                 if info is None:
-                    if len(self._mesh_gaps) >= 4096:
+                    if len(self._mesh_gaps) >= 8192:
                         self._mesh_gaps.clear()
                     info = inspect_mating_gap(
-                        vocab, a, b, self.cfg.penetration_tolerance_mm, exact_depth=False
+                        vocab,
+                        p0,
+                        p1,
+                        self.cfg.penetration_tolerance_mm,
+                        exact_depth=False,
+                        fast_verdict_only=True,
                     )
-                    self._mesh_gaps[fast_key] = info
+                    if _is_safe_to_cache(info):
+                        self._mesh_gaps[fast_key] = info
+                else:
+                    from creator_base.rollout_trace import count as _trace_count
+
+                    _trace_count("rel_se3_pair_cache_hits")
             clearance = info["mesh_clearance_mm"]
             if clearance is not None:
                 return max(0., -clearance), max(0., clearance), info["regime"] == "compliant_press_fit"

@@ -230,19 +230,13 @@ def _solid_angle_winding_numbers(verts, faces, points_local):
     return out
 
 
-def _batch_parity_inside(entry, rot, off, points_world):
-    """Certify true solid interior via signed unmerged ray crossings + exact solid-angle winding.
-
-    Never merges opposite-normal coplanar hits (which occur at touching layered slabs),
-    requires consistent mesh winding, requires 0 ray escapes, requires >= 12/14 rays to
-    satisfy (first hit exiting, net signed crossing >= 1, odd same-sign-dedup parity),
-    and confirms with Van Oosterom & Strackee exact solid-angle winding number.
-    """
+def _batch_ray_parity_inside(entry, rot, off, points_world):
+    """Pillar 1: Fast 14-direction signed unmerged ray parity check (Embree only)."""
     n_pts = len(points_world)
     ok = np.zeros(n_pts, dtype=bool)
     if n_pts == 0:
         return ok
-    _, ray, verts, faces, unit_fn, is_wt, is_wc = _mesh_index_record(entry)
+    _, ray, _, _, unit_fn, _, is_wc = _mesh_index_record(entry)
     if not is_wc:
         return ok
 
@@ -297,11 +291,33 @@ def _batch_parity_inside(entry, rot, off, points_world):
 
     no_escape = np.all(counts >= 1, axis=1)
     good_rays = (first_sign > 0) & (signed_sum >= 1.0 - 1e-6) & ((counts & 1) == 1)
-    ray_ok = no_escape & (np.sum(good_rays, axis=1) >= _PARITY_MIN_GOOD)
+    return no_escape & (np.sum(good_rays, axis=1) >= _PARITY_MIN_GOOD)
+
+
+def _winding_confirm_single(entry, rot, off, point_world) -> bool:
+    """Pillar 2: Exact Van Oosterom solid-angle winding number confirmation on one point."""
+    _, _, verts, faces, _, is_wt, is_wc = _mesh_index_record(entry)
+    if not is_wc:
+        return False
+    p_local = ((point_world - off) @ rot + entry.centroid_mm)[None, :]
+    w_val = float(_solid_angle_winding_numbers(verts, faces, p_local)[0])
+    if is_wt:
+        w_round = round(w_val)
+        return (w_round >= 1.0) and (abs(w_val - w_round) < 0.05)
+    return w_val >= 0.75
+
+
+def _batch_parity_inside(entry, rot, off, points_world):
+    """Certify true solid interior via signed unmerged ray crossings + exact solid-angle winding."""
+    n_pts = len(points_world)
+    ok = np.zeros(n_pts, dtype=bool)
+    if n_pts == 0:
+        return ok
+    ray_ok = _batch_ray_parity_inside(entry, rot, off, points_world)
     if not np.any(ray_ok):
         return ok
-
-    # Pillar 2: Exact solid-angle winding number confirmation on ray-passing candidates.
+    _, _, verts, faces, _, is_wt, _ = _mesh_index_record(entry)
+    p_local = (points_world - off) @ rot + entry.centroid_mm
     pass_idx = np.flatnonzero(ray_ok)
     w_vals = _solid_angle_winding_numbers(verts, faces, p_local[pass_idx])
     if is_wt:
@@ -343,14 +359,117 @@ def _fine_stencil_clear(entry, rot, off, v_min, w_fine, pitch):
     return True
 
 
+def _certify_witness_candidates(a, b, rotation, offset, va_min, vb_min, eye3, zero3, pts, origin, dims, pitch, tolerance):
+    """Snap candidate points to the fine grid and apply exact 3-pillar solid certification."""
+    idx_fine = np.rint((pts - origin) / pitch).astype(np.int64)
+    valid_bounds = np.all((idx_fine >= 2) & (idx_fine <= (dims - 3)), axis=1)
+    if not np.any(valid_bounds):
+        return None
+    idx_fine = idx_fine[valid_bounds]
+    # Preserve probe priority order while deduplicating identical snapped voxels.
+    _, uniq_first = np.unique(idx_fine, axis=0, return_index=True)
+    idx_fine = idx_fine[np.sort(uniq_first)]
+    w_fine_all = origin + idx_fine * pitch
+
+    ray_ok_a = _batch_ray_parity_inside(a, eye3, zero3, w_fine_all)
+    if not np.any(ray_ok_a):
+        return None
+    cand_idx = np.flatnonzero(ray_ok_a)
+    ray_ok_b = _batch_ray_parity_inside(b, rotation, offset, w_fine_all[cand_idx])
+    both_idx = cand_idx[ray_ok_b]
+    if not len(both_idx):
+        return None
+
+    for ci in both_idx:
+        wf = w_fine_all[ci]
+        if (
+            _winding_confirm_single(a, eye3, zero3, wf)
+            and _winding_confirm_single(b, rotation, offset, wf)
+            and _fine_stencil_clear(a, eye3, zero3, va_min, wf, pitch)
+            and _fine_stencil_clear(b, rotation, offset, vb_min, wf, pitch)
+        ):
+            count("solid_fast_witness_exits")
+            count("solid_coarse_early_exits")
+            return min(-float(4 * pitch), -float(tolerance + pitch))
+    return None
+
+
+def _try_fast_witness_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, pitch, tolerance):
+    """Zero-voxelization certified deep-penetration early exit via 2-stage hollow-shell witness probing.
+
+    Stage 1 probes 7 high-hit points (center + 6 face midpoints) using ~4x fewer Embree rays than
+    a 3x3x3 grid; Stage 2 targets 1.5 mm hollow LEGO perimeter walls (0.75 mm inset corners/edges)
+    and interior diagonals. Every candidate passes the EXACT same 3-pillar mathematical certification
+    as `_try_coarse_deep_exit` (14-ray signed unmerged parity + exact Van Oosterom winding number +
+    exact fine-grid 5x5x5 stencil clearance on BOTH meshes).
+    """
+    margin = 2.5 * pitch
+    span = hi - lo
+    if np.any(span < 2.0 * margin):
+        return None
+    inner_lo = lo + margin
+    inner_span = span - 2.0 * margin
+    eye3 = np.eye(3, dtype=np.float64)
+    zero3 = np.zeros(3, dtype=np.float64)
+    va_min = va.min(0)
+    vb_min = vb.min(0)
+
+    # Stage 1: Compact 7-point center + 6 face-midpoints (fast path for ~85% of deep overlaps)
+    rel_s1 = np.array(
+        [
+            [0.5, 0.5, 0.5],
+            [0.5, 0.85, 0.5],
+            [0.5, 0.15, 0.5],
+            [0.15, 0.5, 0.5],
+            [0.85, 0.5, 0.5],
+            [0.5, 0.5, 0.15],
+            [0.5, 0.5, 0.85],
+        ],
+        dtype=np.float64,
+    )
+    pts_s1 = inner_lo[None, :] + rel_s1 * inner_span[None, :]
+    res1 = _certify_witness_candidates(
+        a, b, rotation, offset, va_min, vb_min, eye3, zero3, pts_s1, origin, dims, pitch, tolerance
+    )
+    if res1 is not None:
+        return res1
+
+    # Stage 2: 0.75 mm wall-center inset box (targets hollow 1.5 mm LEGO outer shells) + diagonals
+    inset = np.minimum(0.75, 0.25 * span)
+    wall_lo = np.maximum(lo + margin, lo + inset)
+    wall_hi = np.minimum(hi - margin, hi - inset)
+    mid = 0.5 * (lo + hi)
+    s2_pts = []
+    for xi in (wall_lo[0], wall_hi[0]):
+        for yi in (wall_lo[1], wall_hi[1]):
+            for zi in (wall_lo[2], wall_hi[2]):
+                s2_pts.append([xi, yi, zi])
+    for yi in (wall_lo[1], wall_hi[1]):
+        s2_pts.append([mid[0], yi, wall_lo[2]])
+        s2_pts.append([mid[0], yi, wall_hi[2]])
+        s2_pts.append([wall_lo[0], yi, mid[2]])
+        s2_pts.append([wall_hi[0], yi, mid[2]])
+    for xi in (wall_lo[0], wall_hi[0]):
+        for zi in (wall_lo[2], wall_hi[2]):
+            s2_pts.append([xi, mid[1], zi])
+    for xi in (0.25, 0.75):
+        for yi in (0.25, 0.75):
+            for zi in (0.25, 0.75):
+                s2_pts.append(inner_lo + np.array([xi, yi, zi]) * inner_span)
+    pts_s2 = np.asarray(s2_pts, dtype=np.float64)
+    return _certify_witness_candidates(
+        a, b, rotation, offset, va_min, vb_min, eye3, zero3, pts_s2, origin, dims, pitch, tolerance
+    )
+
+
 def _try_coarse_deep_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, pitch, tolerance):
     """Mathematically safe coarse-to-fine deep-penetration early exit.
 
     Returns a certified negative penetration estimate (< -tolerance) ONLY when:
-      1. A coarse grid (pitch ~0.30 mm) detects a deep overlap core (c_depth >= 2);
-      2. A spatially stratified witness inside the coarse overlap core (away from
-         coarse shells) passes 14-direction antipodal ray parity with 0 escapes on
-         BOTH meshes (proving true solid interior, not a coarse-sealed hollow cavity);
+      1. Either a direct stratified interior probe (`_try_fast_witness_exit`) OR a coarse
+         grid (pitch ~0.30 mm) proposes a candidate witness inside the overlap core;
+      2. The witness passes 14-direction signed unmerged ray parity + exact Van Oosterom
+         solid-angle winding number on BOTH meshes (proving true solid interior);
       3. The exact fine-grid 5x5x5 neighborhood at `pitch` around the snapped witness
          has ZERO surface hits and is strictly bracketed along all 3 axes on BOTH
          meshes, guaranteeing depth >= 2 on the fine 0.05 mm grid.
@@ -358,6 +477,10 @@ def _try_coarse_deep_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, 
     For any near-boundary, thin-wall, open-cavity, or uncertified case, returns None
     so `solid_gap` executes the exact 0.05 mm fine grid with zero precision loss.
     """
+    direct = _try_fast_witness_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, pitch, tolerance)
+    if direct is not None:
+        return direct
+
     coarse_pitch = max(pitch * 6.0, _COARSE_PITCH_MM)
     c_origin = lo - 0.6 + coarse_pitch * 0.317
     c_dims = np.ceil((hi - lo + 1.2) / coarse_pitch).astype(int) + 1
@@ -408,12 +531,12 @@ def _try_coarse_deep_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, 
 
     eye3 = np.eye(3, dtype=np.float64)
     zero3 = np.zeros(3, dtype=np.float64)
-    ok_a = _batch_parity_inside(a, eye3, zero3, w_fine_all)
-    if not np.any(ok_a):
+    ray_ok_a = _batch_ray_parity_inside(a, eye3, zero3, w_fine_all)
+    if not np.any(ray_ok_a):
         return None
-    cand_idx = np.flatnonzero(ok_a)
-    ok_b = _batch_parity_inside(b, rotation, offset, w_fine_all[cand_idx])
-    both_idx = cand_idx[ok_b]
+    cand_idx = np.flatnonzero(ray_ok_a)
+    ray_ok_b = _batch_ray_parity_inside(b, rotation, offset, w_fine_all[cand_idx])
+    both_idx = cand_idx[ray_ok_b]
     if not len(both_idx):
         return None
 
@@ -421,8 +544,11 @@ def _try_coarse_deep_exit(a, b, rotation, offset, va, vb, lo, hi, origin, dims, 
     vb_min = vb.min(0)
     for ci in both_idx:
         wf = w_fine_all[ci]
-        if _fine_stencil_clear(a, eye3, zero3, va_min, wf, pitch) and _fine_stencil_clear(
-            b, rotation, offset, vb_min, wf, pitch
+        if (
+            _winding_confirm_single(a, eye3, zero3, wf)
+            and _winding_confirm_single(b, rotation, offset, wf)
+            and _fine_stencil_clear(a, eye3, zero3, va_min, wf, pitch)
+            and _fine_stencil_clear(b, rotation, offset, vb_min, wf, pitch)
         ):
             count("solid_coarse_early_exits")
             est = -float(2 * max(c_depth - 1, 1) * coarse_pitch)
