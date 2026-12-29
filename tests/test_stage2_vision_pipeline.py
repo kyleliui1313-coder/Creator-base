@@ -1324,7 +1324,9 @@ def test_pure_vision_aux_heads_strict_3d_context_independence() -> None:
 
 def test_stage2_vision_aux_labels_complete_across_omr_and_skipped_steps(tmp_path: Path) -> None:
     """Verify BoW & color labels capture ALL parts from full OMR and from skipped-step legacy history."""
+    from torch.utils.data import DataLoader
     from creator_base.train.stage1 import Stage1SequenceDataset
+    from creator_base.train.stage2 import evaluate_stage2_loader
 
     s1_dir, omr_dir, ldraw_dir, _ = _make_tiny_stage1_and_omr_workspace(tmp_path)
     vis_dir = tmp_path / "vis_cache"
@@ -1374,7 +1376,160 @@ def test_stage2_vision_aux_labels_complete_across_omr_and_skipped_steps(tmp_path
         s1_dir, vis_dir, split="train", num_views=4, image_size=64,
         part_bank=shared_bank, views_meta=vmeta_legacy, base_dataset=base_ds, max_local_parts=8,
     )
+    assert ds_legacy.has_complete_vision_labels is False
+    assert sid0 in ds_legacy.missing_vision_label_sets
     bow_idx, col_hist, _ = ds_legacy._set_vision_targets[sid0]
-    assert 2 in set(bow_idx.tolist())  # Skipped-step history part MUST NOT be missed!
-    assert float(col_hist[5]) > 0.0    # Skipped-step color MUST be included!
+    assert 2 in set(bow_idx.tolist())  # Fallback target table still captures skipped-step history
+    assert float(col_hist[5]) > 0.0
     assert abs(float(col_hist.sum()) - 1.0) < 1e-6
+
+    # 4) Legacy caches must NEVER silently supervise BoW/color aux losses:
+    #    - target_vis_labels_valid is False
+    #    - train_step and evaluate_stage2_loader strictly mask out vis_bow_bce & vis_color_kl
+    #    - fit_stage2 fails fast with ValueError when vis_aux_weight > 0 (and allows vis_aux_weight == 0)
+    leg_item = ds_legacy[0]
+    assert bool(leg_item["target_vis_labels_valid"].item()) is False
+
+    # Restore original part_bank e_vocab length for model compatibility
+    shared_bank.e_vocab = shared_bank.e_vocab[:-1]
+    ds_legacy_train = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, max_local_parts=8,
+    )
+    ds_legacy_val = Stage2VisionDataset(
+        s1_dir, vis_dir, split="val", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, max_local_parts=8,
+    )
+    collate_fn = lambda items: collate_stage2_batch(items, e_vocab=shared_bank.e_vocab)
+    leg_train_loader = DataLoader(ds_legacy_train, batch_size=2, shuffle=False, collate_fn=collate_fn)
+    leg_val_loader = DataLoader(ds_legacy_val, batch_size=2, shuffle=False, collate_fn=collate_fn)
+
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer_on = Stage2VisionSFTTrainer(
+        model, StageTrainConfig(device="cpu", vis_aux_weight=0.5, vision_drop_prob=0.0), adapter_warmup=True
+    )
+    batch = next(iter(leg_train_loader))
+    bd = trainer_on.train_step(batch, num_loops=1, vision_drop_prob_override=0.0)
+    assert "vis_bow_bce" not in bd.terms and "vis_color_kl" not in bd.terms
+    assert "vis_bbox_l1" in bd.terms  # part_pos_mm is complete OMR even in legacy views_meta.pt
+    eval_m = evaluate_stage2_loader(trainer_on, leg_val_loader, num_loops=1, prefix="val")
+    assert "val_vis_bow_bce" not in eval_m and "val_vis_color_kl" not in eval_m
+    assert "val_vis_bow_f1" not in eval_m and "val_vis_dom_color_acc" not in eval_m
+
+    with pytest.raises(ValueError, match="prep-stage2"):
+        fit_stage2(
+            trainer_on, leg_train_loader, val_loader=leg_val_loader,
+            warmup_epochs=1, joint_epochs=0, num_loops=1, max_train_batches=1, val_max_batches=1,
+        )
+
+    # With vis_aux_weight=0.0, legacy cache is explicitly allowed
+    trainer_off = Stage2VisionSFTTrainer(
+        model, StageTrainConfig(device="cpu", vis_aux_weight=0.0, vision_drop_prob=0.0), adapter_warmup=True
+    )
+    hist = fit_stage2(
+        trainer_off, leg_train_loader, val_loader=leg_val_loader,
+        warmup_epochs=1, joint_epochs=0, num_loops=1, max_train_batches=1, val_max_batches=1,
+    )
+    assert len(hist) == 1
+
+
+def test_frontier_anchor_uv_uses_chronological_placement_order_across_paths() -> None:
+    """Same-STEP ties, submodel step resets, and truncated windows must all anchor on the true last placed part."""
+    from creator_base.context.multiscale_window import AssemblyPartState, build_multiscale_context
+    from creator_base.inference.ort_backend import _compute_frontier_anchor_uv_np
+    from creator_base.vision.renderer import make_lookat_camera, project_points_to_ndc_torch
+
+    torch.manual_seed(123)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    d = cfg.backbone.d_model
+    e_vocab = torch.randn(8, d)
+
+    # Construct 10 chronologically placed parts where:
+    # - parts 0..4 share step_placed=5 (earlier parts in a multi-part STEP)
+    # - parts 5..8 share step_placed=9 (higher step counter from an earlier submodel!)
+    # - part 9 (the ACTUAL last placed part) has step_placed=1 (submodel reset!) and distinct position.
+    step_vals = [5, 5, 5, 5, 5, 9, 9, 9, 9, 1]
+    parts = [
+        AssemblyPartState(
+            instance_id=i,
+            part_id=f"p{i}",
+            vocab_index=i % 8,
+            pos_mm=np.array([(i - 4.5) * 10.0, 5.0 + i * 2.0, (i % 3 - 1) * 8.0], dtype=np.float32),
+            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            bbox_size_mm=np.array([8.0, 9.6, 8.0], dtype=np.float32),
+            color_role=i % 8,
+            step_placed=step_vals[i],
+            grounded=(i == 0),
+        )
+        for i in range(10)
+    ]
+
+    # 1) Non-truncated window (N=10 <= 12) AND truncated window (N=10 > 6):
+    #    both must preserve strict ascending placement order with part 9 at the LAST valid slot!
+    ctx_full = build_multiscale_context(parts, e_vocab, max_local_parts=12, num_global_blocks=4, current_step=10)
+    assert list(ctx_full.local_indices) == list(range(10))
+    assert int(np.flatnonzero(ctx_full.local_mask[0].numpy())[-1]) == 9
+
+    ctx_trunc = build_multiscale_context(parts, e_vocab, max_local_parts=6, num_global_blocks=4, current_step=10)
+    assert np.all(np.diff(ctx_trunc.local_indices) > 0)
+    assert int(ctx_trunc.local_indices[-1]) == 9
+    assert np.allclose(ctx_trunc.local_pos_mm[0, 5].numpy(), parts[9].pos_mm, atol=1e-5)
+
+    # 2) Verify PyTorch forward_step(anchor_uv=None) and ORT _compute_frontier_anchor_uv_np BOTH anchor on part 9
+    cam = make_lookat_camera(
+        eye_mm=np.array([0.0, 80.0, 220.0], dtype=np.float32),
+        target_mm=np.array([0.0, 15.0, 0.0], dtype=np.float32),
+        fov_deg=40.0,
+        width=640,
+        height=640,
+    )
+    cam_t = torch.from_numpy(cam.params_16d()).view(1, 1, 16)
+    img = torch.randn(1, 3, 640, 640)
+
+    expected_uv_last, _, _ = project_points_to_ndc_torch(
+        torch.from_numpy(parts[9].pos_mm).view(1, 1, 3), cam_t, image_size=640
+    )
+    expected_uv_last = expected_uv_last[:, 0, 0, :]  # [1, 2]
+    wrong_uv_step9_first, _, _ = project_points_to_ndc_torch(
+        torch.from_numpy(parts[5].pos_mm).view(1, 1, 3), cam_t, image_size=640
+    )
+    wrong_uv_step9_first = wrong_uv_step9_first[:, 0, 0, :]  # [1, 2]
+
+    for ctx in (ctx_full, ctx_trunc):
+        ort_uv = _compute_frontier_anchor_uv_np(
+            local_pos_mm=ctx.local_pos_mm.numpy(),
+            local_mask=ctx.local_mask.numpy(),
+            camera_params=cam_t.numpy(),
+            local_meta=ctx.local_meta.numpy(),
+            image_size=640,
+        )
+        assert np.allclose(ort_uv, expected_uv_last.numpy(), atol=1e-5)
+        assert not np.allclose(ort_uv, wrong_uv_step9_first.numpy(), atol=1e-2)
+
+        with torch.no_grad():
+            pyr = model.vision_stem.encode_pyramid(img)
+            out_auto = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=None, num_loops=1,
+            )
+            out_last = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=expected_uv_last, num_loops=1,
+            )
+            out_wrong = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=wrong_uv_step9_first, num_loops=1,
+            )
+        assert torch.allclose(out_auto.actions.vocab_logits, out_last.actions.vocab_logits, atol=1e-5)
+        assert float((out_auto.actions.vocab_logits - out_wrong.actions.vocab_logits).abs().max()) > 1e-4

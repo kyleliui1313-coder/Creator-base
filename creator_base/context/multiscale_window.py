@@ -178,7 +178,9 @@ def build_multiscale_context(
         # Combined relevance: 1 graph hop ~ 25 mm spatial proximity
         relevance = dists_mm / PHYSICAL_SCALE_MM + 0.5 * np.minimum(hops, 20.0)
         order = np.argsort(relevance)
-        local_indices = order[:max_local_parts].astype(np.int64)
+        # Preserve chronological placement order inside the local window so the last valid
+        # local slot is always the true active frontier in both truncated and non-truncated windows.
+        local_indices = np.sort(order[:max_local_parts]).astype(np.int64)
         outside_indices = order[max_local_parts:].astype(np.int64)
 
     # Populate Local Fine Stream (vectorized gather)

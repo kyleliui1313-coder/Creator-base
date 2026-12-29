@@ -1156,6 +1156,9 @@ class Stage2VisionSFTTrainer:
                 if apply_proj
                 else None,
                 vis_aux_valid_mask=vis_aux_valid if apply_proj else None,
+                vis_aux_label_valid_mask=_to_device(batch.get("target_vis_labels_valid"), self.device)
+                if apply_proj
+                else None,
                 vis_aux_weight=self.cfg.vis_aux_weight,
             )
             scaled_loss = bd.total / float(accum)

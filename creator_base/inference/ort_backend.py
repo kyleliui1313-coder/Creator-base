@@ -97,12 +97,11 @@ def _compute_frontier_anchor_uv_np(
     if L == 0 or not bool(mask_b.any()):
         return np.full((B, 2), -2.0, dtype=np.float32)
 
-    if local_meta is not None and local_meta.shape[-1] > 10:
-        ages = np.where(mask_b, np.asarray(local_meta[..., 10], dtype=np.float32), 1e6)
-        frontier_idx = np.argmin(ages, axis=1)
-    else:
-        idx_grid = np.broadcast_to(np.arange(L, dtype=np.int64)[None, :], (B, L))
-        frontier_idx = np.maximum(np.where(mask_b, idx_grid, -1).max(axis=1), 0)
+    # Local slots are strictly ordered chronologically by placement order (see
+    # build_multiscale_context), so the last valid slot in local_mask is always the true frontier.
+    _ = local_meta
+    idx_grid = np.broadcast_to(np.arange(L, dtype=np.int64)[None, :], (B, L))
+    frontier_idx = np.maximum(np.where(mask_b, idx_grid, -1).max(axis=1), 0)
 
     b_idx = np.arange(B, dtype=np.int64)
     frontier_pos = local_pos_mm[b_idx, frontier_idx][:, None, :]  # [B, 1, 3]

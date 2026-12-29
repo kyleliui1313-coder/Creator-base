@@ -40,6 +40,7 @@ from creator_base.train.stage2 import (
     evaluate_stage2_visual_lift,
     fit_stage2,
     prepare_stage2_vision_cache,
+    validate_stage2_vision_aux_labels,
 )
 from creator_base.train.stages import (
     Stage0Mesh2TokenTrainer,
@@ -731,6 +732,10 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
 
     if val_loader is None or not len(train_loader_v4):
         raise ValueError("Stage 2 requires nonempty training and validation caches")
+    validate_stage2_vision_aux_labels(
+        [train_ds_v4, val_ds],
+        vis_aux_weight=args.vis_aux_weight,
+    )
     history = fit_stage2(
         trainer,
         train_loader_v4,

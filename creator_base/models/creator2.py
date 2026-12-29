@@ -159,13 +159,11 @@ class Creator2Model(nn.Module):
             and local_e_part.shape[1] > 0
             and bool(local_mask.any())
         ):
-            # local_meta[..., 10] is log1p(age)/6 -> minimum among valid parts is active frontier
-            if local_meta is not None and local_meta.shape[-1] > 10:
-                ages = local_meta[..., 10].float().masked_fill(~local_mask.to(torch.bool), 1e6)
-                frontier_idx = ages.argmin(dim=1)  # [B]
-            else:
-                idx_grid = torch.arange(local_e_part.shape[1], device=device).unsqueeze(0).expand(B, -1)
-                frontier_idx = idx_grid.masked_fill(~local_mask.to(torch.bool), -1).amax(dim=1).clamp_min(0)
+            # Local slots are strictly ordered chronologically by placement order (see
+            # build_multiscale_context), so the last valid slot in local_mask is always the most
+            # recently placed frontier part (immune to same-STEP ties & OMR submodel step resets).
+            idx_grid = torch.arange(local_e_part.shape[1], device=device).unsqueeze(0).expand(B, -1)
+            frontier_idx = idx_grid.masked_fill(~local_mask.to(torch.bool), -1).amax(dim=1).clamp_min(0)
             b_idx = torch.arange(B, device=device)
             frontier_pos = local_pos_mm[b_idx, frontier_idx].unsqueeze(1)  # [B, 1, 3]
             f_uv, f_in, _ = project_points_to_ndc_torch(

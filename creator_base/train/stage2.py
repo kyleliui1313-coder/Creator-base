@@ -569,9 +569,12 @@ class Stage2VisionDataset(Dataset):
                             cdict[int(st_i)] = cri
 
         self._set_vision_targets: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._set_has_complete_vision_labels: dict[str, bool] = {}
         for sid in self._split_set_ids:
             vm_s = self.views_meta[sid]
-            if "part_vocab_idx" in vm_s and "part_color_role" in vm_s:
+            has_complete = "part_vocab_idx" in vm_s and "part_color_role" in vm_s
+            self._set_has_complete_vision_labels[sid] = has_complete
+            if has_complete:
                 pv_arr = np.asarray(vm_s["part_vocab_idx"], dtype=np.int64)
                 valid_pv = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
                 bow_idx = np.unique(valid_pv)
@@ -601,6 +604,10 @@ class Stage2VisionDataset(Dataset):
                 bbox_mm = np.array([16.0, 16.0, 9.6], dtype=np.float32)
             self._set_vision_targets[sid] = (bow_idx, ch.astype(np.float32), bbox_mm)
         self._vocab_size = v_size
+        self.missing_vision_label_sets: list[str] = [
+            sid for sid in self._split_set_ids if not self._set_has_complete_vision_labels[sid]
+        ]
+        self.has_complete_vision_labels: bool = len(self.missing_vision_label_sets) == 0
 
     def __len__(self) -> int:
         return len(self.valid_indices)
@@ -723,16 +730,17 @@ class Stage2VisionDataset(Dataset):
             if self.num_views > 1:
                 p_vis.fill(-1.0)
 
-        # Derive true active-frontier anchor_uv from most recently placed valid local part (no target leakage).
+        # Derive true active-frontier anchor_uv from the most recently placed valid local part
+        # using strict chronological placement order (local_mask's last valid slot, matching
+        # build_multiscale_context / Creator2Model.forward_step / ORTCreator2Backend identically).
         # Uses sentinel -2.0 when wild-camera dropped or unmatched so PoseFreeDeformableFoveation falls back cleanly.
         V_sel = int(p_uv.shape[0])
         anc_uv = np.full((V_sel, 2), -2.0, dtype=np.float32)
         if not wild_dropped:
             lm_np = item["local_mask"].numpy().astype(bool)
-            if lm_np.any():
-                meta_np = item["local_meta"].numpy()
-                ages = np.where(lm_np, meta_np[:, 10], 1e6)
-                frontier_l = int(np.argmin(ages))
+            valid_slots = np.flatnonzero(lm_np)
+            if valid_slots.size > 0:
+                frontier_l = int(valid_slots[-1])
                 for v_i in range(V_sel):
                     if p_vis[v_i, frontier_l] >= -0.5:
                         anc_uv[v_i] = np.clip(p_uv[v_i, frontier_l], -1.0, 1.0)
@@ -750,6 +758,9 @@ class Stage2VisionDataset(Dataset):
         item["target_vis_bow"] = torch.from_numpy(bow_vec)
         item["target_vis_color_hist"] = torch.from_numpy(col_hist.copy())
         item["target_vis_bbox_mm"] = torch.from_numpy(bbox_mm.copy())
+        item["target_vis_labels_valid"] = torch.tensor(
+            bool(self._set_has_complete_vision_labels[true_sid]), dtype=torch.bool
+        )
         item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
         # Mode ID: 1 = single-view reference image, 2 = 4-view canonical inspection
         item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
@@ -771,6 +782,7 @@ def collate_stage2_batch(
         "target_vis_bow",
         "target_vis_color_hist",
         "target_vis_bbox_mm",
+        "target_vis_labels_valid",
         "step_index",
         "mode_id",
     ):
@@ -985,6 +997,7 @@ def evaluate_stage2_loader(
             t_vbow = None if force_no_image else _to_device(batch.get("target_vis_bow"), dev)
             t_vcol = None if force_no_image else _to_device(batch.get("target_vis_color_hist"), dev)
             t_vbb = None if force_no_image else _to_device(batch.get("target_vis_bbox_mm"), dev)
+            t_vvalid = None if force_no_image else _to_device(batch.get("target_vis_labels_valid"), dev)
 
             bd = assembly_decision_loss(
                 actions=step_out.actions,
@@ -1013,6 +1026,7 @@ def evaluate_stage2_loader(
                 target_vis_bow=t_vbow,
                 target_vis_color_hist=t_vcol,
                 target_vis_bbox_mm=t_vbb,
+                vis_aux_label_valid_mask=t_vvalid,
                 vis_aux_weight=trainer.cfg.vis_aux_weight,
             )
             for k, v in bd.terms.items():
@@ -1083,23 +1097,29 @@ def evaluate_stage2_loader(
 
             if not force_no_image and step_out.vision_aux is not None:
                 vaux = step_out.vision_aux
-                if vaux.bow_logits is not None and t_vbow is not None:
-                    tb = t_vbow.float() > 0.5
-                    pb = vaux.bow_logits.float() >= 0.0
+                lbl_ok = (
+                    t_vvalid.to(device=vaux.color_hist_logits.device, dtype=torch.bool)
+                    if t_vvalid is not None
+                    else torch.ones(int(vaux.color_hist_logits.shape[0]), dtype=torch.bool, device=vaux.color_hist_logits.device)
+                )
+                if vaux.bow_logits is not None and t_vbow is not None and bool(lbl_ok.any()):
+                    tb = t_vbow[lbl_ok].float() > 0.5
+                    pb_logits = vaux.bow_logits[lbl_ok].float()
+                    pb = pb_logits >= 0.0
                     vis_bow_tp += float((pb & tb).sum().item())
                     vis_bow_fp += float((pb & ~tb).sum().item())
                     vis_bow_fn += float((~pb & tb).sum().item())
-                    k20 = min(20, int(vaux.bow_logits.shape[-1]))
-                    top20 = vaux.bow_logits.float().topk(k20, dim=-1).indices
+                    k20 = min(20, int(pb_logits.shape[-1]))
+                    top20 = pb_logits.topk(k20, dim=-1).indices
                     hits20 = tb.gather(1, top20).float().sum(dim=-1)
                     pos_per_row = tb.float().sum(dim=-1)
                     has_pos = pos_per_row > 0.5
                     if bool(has_pos.any()):
                         vis_bow_rec20_sum += float((hits20[has_pos] / pos_per_row[has_pos]).sum().item())
                         vis_bow_rec20_n += float(has_pos.sum().item())
-                if t_vcol is not None:
-                    p_col = torch.softmax(vaux.color_hist_logits.float(), dim=-1)
-                    t_c = t_vcol.float()
+                if t_vcol is not None and bool(lbl_ok.any()):
+                    p_col = torch.softmax(vaux.color_hist_logits[lbl_ok].float(), dim=-1)
+                    t_c = t_vcol[lbl_ok].float()
                     t_c = t_c / t_c.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                     vis_col_l1_sum += float((p_col - t_c).abs().sum(dim=-1).sum().item())
                     vis_dom_col_hits += float((p_col.argmax(dim=-1) == t_c.argmax(dim=-1)).sum().item())
@@ -1412,6 +1432,35 @@ def _selection_scores(metrics: dict[str, float], baseline: dict[str, float],
     return visual, (visual + sum(blind) / len(blind)) / 2, retained
 
 
+def _unwrap_stage2_dataset(obj: Any) -> Stage2VisionDataset | None:
+    ds = getattr(obj, "dataset", obj)
+    while isinstance(ds, torch.utils.data.Subset):
+        ds = ds.dataset
+    return ds if isinstance(ds, Stage2VisionDataset) else None
+
+
+def validate_stage2_vision_aux_labels(
+    sources: Sequence[Any],
+    *,
+    vis_aux_weight: float,
+) -> None:
+    """Fail fast when pure-vision aux supervision is enabled on a legacy cache missing full OMR labels."""
+    if float(vis_aux_weight) <= 0.0:
+        return
+    for src in sources:
+        if src is None:
+            continue
+        ds = _unwrap_stage2_dataset(src)
+        if ds is not None and not ds.has_complete_vision_labels:
+            sample = ", ".join(ds.missing_vision_label_sets[:5])
+            raise ValueError(
+                f"Legacy views_meta.pt is missing complete OMR part_vocab_idx/part_color_role for "
+                f"{len(ds.missing_vision_label_sets)} {ds.split} set(s) (e.g. {sample}) while "
+                f"vis_aux_weight={float(vis_aux_weight):.3g}. Run `prep-stage2` (default resume=True) "
+                f"to backfill metadata with zero JPEG re-renders, or pass `--vis-aux-weight 0`."
+            )
+
+
 def fit_stage2(
     trainer: Stage2VisionSFTTrainer,
     train_loader_v4: DataLoader | Sequence[dict[str, Any]],
@@ -1477,6 +1526,10 @@ def fit_stage2(
 
     if val_loader is None or not len(val_loader) or (val_max_batches is not None and val_max_batches < 1):
         raise ValueError("Checkpoint selection requires a nonempty validation sample")
+    validate_stage2_vision_aux_labels(
+        [train_loader_v4, train_loader_v1, val_loader],
+        vis_aux_weight=trainer.cfg.vis_aux_weight,
+    )
     if not 0 <= max_noimg_drop <= 1:
         raise ValueError("max_noimg_drop must be in [0, 1]")
     if selection is None:

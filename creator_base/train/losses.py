@@ -474,6 +474,7 @@ def assembly_decision_loss(
     target_vis_color_hist: torch.Tensor | None = None,
     target_vis_bbox_mm: torch.Tensor | None = None,
     vis_aux_valid_mask: torch.Tensor | None = None,
+    vis_aux_label_valid_mask: torch.Tensor | None = None,
     vis_aux_weight: float = 0.5,
 ) -> LossBreakdown:
     """Unified Stage 1 & Stage 2 supervised loss across Focus, Op, Open Vocab, Contact, MTP, Critic.
@@ -721,10 +722,15 @@ def assembly_decision_loss(
             if vis_aux_valid_mask is not None
             else torch.ones(B_vis, dtype=torch.bool, device=vision_aux.color_hist_logits.device)
         )
+        v_label_mask = (
+            v_mask & vis_aux_label_valid_mask.to(device=v_mask.device, dtype=torch.bool)
+            if vis_aux_label_valid_mask is not None
+            else v_mask
+        )
         if bool(v_mask.any()):
             vis_aux_total = vision_aux.color_hist_logits.new_tensor(0.0)
             has_vis_aux = False
-            if vision_aux.bow_logits is not None and target_vis_bow is not None:
+            if vision_aux.bow_logits is not None and target_vis_bow is not None and bool(v_label_mask.any()):
                 t_bow = target_vis_bow.to(
                     device=vision_aux.bow_logits.device, dtype=torch.float32
                 ).clamp(0.0, 1.0)
@@ -733,19 +739,19 @@ def assembly_decision_loss(
                 per_bow = F.binary_cross_entropy_with_logits(
                     vision_aux.bow_logits.float(), t_bow, pos_weight=pos_w, reduction="none"
                 ).mean(dim=-1)
-                loss_bow = _masked_mean(per_bow, v_mask)
+                loss_bow = _masked_mean(per_bow, v_label_mask)
                 vis_aux_total = vis_aux_total + loss_bow
                 terms["vis_bow_bce"] = float(loss_bow.detach().item())
                 has_vis_aux = True
 
-            if target_vis_color_hist is not None:
+            if target_vis_color_hist is not None and bool(v_label_mask.any()):
                 t_ch = target_vis_color_hist.to(
                     device=vision_aux.color_hist_logits.device, dtype=torch.float32
                 ).clamp_min(0.0)
                 t_ch = t_ch / t_ch.sum(dim=-1, keepdim=True).clamp_min(1e-6)
                 log_p = F.log_softmax(vision_aux.color_hist_logits.float(), dim=-1)
                 per_col = -(t_ch * log_p).sum(dim=-1)
-                loss_col = _masked_mean(per_col, v_mask)
+                loss_col = _masked_mean(per_col, v_label_mask)
                 vis_aux_total = vis_aux_total + loss_col
                 terms["vis_color_kl"] = float(loss_col.detach().item())
                 has_vis_aux = True
