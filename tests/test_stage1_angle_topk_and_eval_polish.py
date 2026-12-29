@@ -54,7 +54,7 @@ def test_decode_topk_pairs_multi_angle_parity_and_distinct_modes() -> None:
     torch.manual_seed(11)
     model = Creator2Model(Creator2Config()).eval()
     summary = model.parameter_summary()
-    assert summary["total_inference"] == 39_209_365
+    assert summary["total_inference"] == 39_500_693
     assert summary["mesh2token"] == 4_483_924
 
     cm = model.heads.contact_manifold

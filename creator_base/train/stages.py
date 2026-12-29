@@ -604,6 +604,9 @@ class Stage2VisionSFTTrainer:
             "backbone.world_pose_proj.",
             "backbone.vis_lift_norm.",
             "backbone.vis_lift_proj.",
+            "vision_stem.edge_80_to_40.",
+            "vision_stem.plucker_proj.",
+            "vision_stem.cross_view_attn.",
         )
         skip = ("vision_stem.backbone.",) if preserve_vision_backbone else ()
         filtered = {k: v for k, v in sd.items() if not k.startswith(skip)}
@@ -864,7 +867,14 @@ class Stage2VisionSFTTrainer:
         sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
         if restore_training_state and not (raw.get("optimizer") and raw.get("selection")):
             raise ValueError("Stage 2 resume requires optimizer and original no-image baseline")
-        opt_new_prefixes = ("backbone.vis_lift_norm.", "backbone.vis_lift_proj.", "vision_aux.")
+        opt_new_prefixes = (
+            "backbone.vis_lift_norm.",
+            "backbone.vis_lift_proj.",
+            "vision_aux.",
+            "vision_stem.edge_80_to_40.",
+            "vision_stem.plucker_proj.",
+            "vision_stem.cross_view_attn.",
+        )
         expected = self.model.state_dict()
         missing_non_opt = [
             k for k in expected if k not in sd and not k.startswith(opt_new_prefixes)

@@ -255,6 +255,84 @@ def project_points_to_ndc_torch(
     return uv, in_view, z_safe
 
 
+def compute_plucker_rays_torch(
+    camera_params: torch.Tensor,
+    grid_h: int,
+    grid_w: int,
+) -> torch.Tensor:
+    """Compute per-patch 6D world-space Plücker ray coordinates `(d_w, o_w x d_w)`.
+
+    Matches `decode_camera_params_16d` and `transform_camera_params_se3` exactly:
+      - OpenCV camera ray at patch center `(u_n, v_n) = ((c + 0.5) / grid_w, (r + 0.5) / grid_h)`:
+          d_c = normalize([(u_n - cx_n) / fx_n, (v_n - cy_n) / fy_n, 1.0])
+      - World direction and O(1)-scaled camera origin (`o_w / 500 mm`):
+          d_w = normalize(R_cam^T @ d_c),   o_w = -R_cam^T @ (t_cam_mm / 500.0)
+      - Plücker 6D vector `[d_w (3), o_w x d_w (3)]`, identically zero on wild/all-zero cameras.
+      - Executes strictly in FP32 with bounded unit fallbacks for wild cameras so FP16/BF16
+        autocast can never overflow `rx^2 + ry^2` or produce `inf * 0 = NaN`.
+      - Pure tensor arithmetic (explicit cross product, no dynamic control flow) for ONNX opset 17.
+
+    Args:
+        camera_params: `[B, 16]` or `[B, V, 16]` normalized 16D camera descriptors.
+        grid_h:        vertical patch grid resolution (e.g., 10 for V=1 or 5 for V=4).
+        grid_w:        horizontal patch grid resolution (e.g., 10 for V=1 or 5 for V=4).
+
+    Returns:
+        plucker: `[B, V, grid_h * grid_w, 6]` float32 world-space Plücker ray tensor.
+    """
+    dev_type = camera_params.device.type if camera_params.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        cam = camera_params.float()
+        if cam.ndim == 2:
+            cam = cam.unsqueeze(1)  # [B, 1, 16]
+        B, V, _ = cam.shape
+        device = cam.device
+
+        is_known_bool = cam.abs().sum(dim=-1, keepdim=True) > 1e-6  # [B, V, 1]
+        is_known = is_known_bool.to(dtype=torch.float32)
+
+        # Substitute safe identity rotation & unit focal length on wild (all-zero) cameras so
+        # intermediate rays stay O(1) and never divide by tiny values or overflow under AMP.
+        eye3 = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3)
+        R_raw = cam[..., :9].reshape(B, V, 3, 3)
+        R_cam = torch.where(is_known_bool.unsqueeze(-1), R_raw, eye3)
+        t_n = torch.where(is_known_bool, cam[..., 9:12], torch.zeros_like(cam[..., 9:12]))
+        ones1 = torch.ones_like(cam[..., 12:13])
+        zeros1 = torch.zeros_like(cam[..., 12:13])
+        fx_n = torch.where(is_known_bool, cam[..., 12:13].clamp_min(1e-2), ones1)
+        fy_n = torch.where(is_known_bool, cam[..., 13:14].clamp_min(1e-2), ones1)
+        cx_n = torch.where(is_known_bool, cam[..., 14:15], zeros1)
+        cy_n = torch.where(is_known_bool, cam[..., 15:16], zeros1)
+
+        ys = (torch.arange(int(grid_h), device=device, dtype=torch.float32) + 0.5) / float(grid_h)
+        xs = (torch.arange(int(grid_w), device=device, dtype=torch.float32) + 0.5) / float(grid_w)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        u_n = gx.reshape(1, 1, -1)  # [1, 1, N]
+        v_n = gy.reshape(1, 1, -1)  # [1, 1, N]
+
+        rx = (u_n - cx_n) / fx_n    # [B, V, N]
+        ry = (v_n - cy_n) / fy_n    # [B, V, N]
+        rz = torch.ones_like(rx)
+        d_c = torch.stack([rx, ry, rz], dim=-1)  # [B, V, N, 3]
+        d_c = d_c * torch.rsqrt((d_c * d_c).sum(dim=-1, keepdim=True).clamp_min(1e-12))
+
+        # Row-vector multiplication: v @ R_cam == R_cam^T @ v
+        d_w = torch.matmul(d_c, R_cam)  # [B, V, N, 3]
+        d_w = d_w * torch.rsqrt((d_w * d_w).sum(dim=-1, keepdim=True).clamp_min(1e-12))
+        o_w = -torch.matmul(t_n.unsqueeze(-2), R_cam)  # [B, V, 1, 3]
+
+        ox, oy, oz = o_w[..., 0], o_w[..., 1], o_w[..., 2]
+        dx, dy, dz = d_w[..., 0], d_w[..., 1], d_w[..., 2]
+        m_w = torch.stack(
+            [oy * dz - oz * dy, oz * dx - ox * dz, ox * dy - oy * dx],
+            dim=-1,
+        )  # [B, V, N, 3]
+
+        plucker = torch.cat([d_w, m_w], dim=-1)  # [B, V, N, 6]
+        return plucker * is_known.unsqueeze(-1)
+
+
+
 def camera_from_params_16d(
     params: np.ndarray,
     width: int = 640,

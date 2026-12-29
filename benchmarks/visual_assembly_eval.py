@@ -35,6 +35,10 @@ import torch
 from benchmarks.inference_scaling import build_rollout_vocab, compute_model_fingerprint, load_checkpoint_model
 from creator_base.inference.engine import Creator2AssemblyEngine
 from creator_base.train.stage1 import Stage1PartBank
+from creator_base.vision.blueprint import (
+    carve_visual_hull_from_views,
+    compute_residual_blueprint,
+)
 from creator_base.vision.metrics import (
     RenderAndCompareMetrics,
     compare_multiview_renders,
@@ -128,6 +132,9 @@ class VisualRolloutEpisodeResult:
     wall_seconds: float
     render_compare_ms: float
     seed: int
+    hull_iou: float | None = None
+    hull_recall: float | None = None
+    hull_precision: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -382,6 +389,21 @@ def evaluate_single_visual_rollout(
     )
     rc_ms = (perf_counter() - t_rc) * 1000.0
 
+    hull_iou: float | None = None
+    hull_recall: float | None = None
+    hull_precision: float | None = None
+    if target.num_views() >= 2:
+        hull = carve_visual_hull_from_views(
+            target.target_rgbs[: target.num_views()],
+            target.cameras[: target.num_views()],
+            target_masks=target.target_masks[: target.num_views()] if target.target_masks else None,
+            grid_res=24,
+        )
+        rep = compute_residual_blueprint(hull, session.parts, max_clusters=0)
+        hull_iou = float(rep.hull_iou)
+        hull_recall = float(rep.hull_recall)
+        hull_precision = float(rep.hull_precision)
+
     phys_metrics = engine.verifier.evaluate_assembly(session.parts)
     steps_ok = len(session.parts)
     distinct_parts = len({p.part_id for p in session.parts})
@@ -408,6 +430,9 @@ def evaluate_single_visual_rollout(
         wall_seconds=wall_s,
         render_compare_ms=rc_ms,
         seed=int(seed),
+        hull_iou=hull_iou,
+        hull_recall=hull_recall,
+        hull_precision=hull_precision,
     )
     return ep, rc_metrics
 

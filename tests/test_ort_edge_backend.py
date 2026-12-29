@@ -36,7 +36,7 @@ def test_ort_fp32_int8_end_to_end_parity_and_latency_breakdown(tmp_path):
     torch.manual_seed(42)
     cfg = Creator2Config()
     model = Creator2Model(cfg).eval()
-    assert model.parameter_summary()["total_inference"] == 39_209_365
+    assert model.parameter_summary()["total_inference"] == 39_500_693
 
     fp32_be = ORTCreator2Backend.from_model(
         model, tmp_path / "ort_bundle", precision="fp32", provider="cpu", local_parts_export_len=8
@@ -127,7 +127,7 @@ def test_pluggable_ort_backend_inside_assembly_engine(tmp_path):
         model, tmp_path / "engine_ort", precision="fp32", provider="cpu", local_parts_export_len=8
     )
     engine = Creator2AssemblyEngine(model, vocab, device="cpu", inference_backend=ort_be)
-    res = engine.assemble(num_steps=3, allow_fallback=True, require_compatible_contact=False)
+    res = engine.assemble(num_steps=3, force_op="ADD", allow_fallback=True, require_compatible_contact=False)
     assert len(res.parts) == 3
     assert len(res.actions) == 3
     assert "backend_timings_ms" in engine.last_step_diagnostics
