@@ -33,6 +33,7 @@ _AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.", "vision_aux.")
 from creator_base.config import Creator2Config
 from creator_base.context.multiscale_window import AssemblyPartState
 from creator_base.export.onnx_export import (
+    INT8_QUANT_POLICY,
     ExportedONNXBundle,
     export_creator2_onnx_bundle,
     quantize_onnx_bundle_int8,
@@ -310,12 +311,20 @@ def compute_onnx_export_fingerprint(
     local_parts_export_len: int,
     opset_version: int,
     precision: str,
+    quant_policy: str | None = None,
 ) -> str:
-    """Compute a deterministic SHA-256 fingerprint binding model weights, config & export args."""
+    """Compute a deterministic SHA-256 fingerprint binding model weights, config, export args & quant policy."""
+    prec_norm = precision.strip().lower()
+    q_pol = (
+        quant_policy
+        if quant_policy is not None
+        else (INT8_QUANT_POLICY if prec_norm == "int8" else "fp32")
+    )
     h = hashlib.sha256()
     meta = {
         "v": _EXPORT_MANIFEST_VERSION,
-        "precision": precision.strip().lower(),
+        "precision": prec_norm,
+        "quant_policy": q_pol,
         "local_parts_export_len": int(local_parts_export_len),
         "opset_version": int(opset_version),
         "d_model": int(model.cfg.backbone.d_model),
@@ -346,13 +355,28 @@ def _manifest_matches(manifest_path: Path, expected_fingerprint: str) -> bool:
     return data.get("export_fingerprint") == expected_fingerprint
 
 
-def _write_manifest(manifest_path: Path, fingerprint: str, *, precision: str, opset_version: int, local_parts_export_len: int) -> None:
+def _write_manifest(
+    manifest_path: Path,
+    fingerprint: str,
+    *,
+    precision: str,
+    opset_version: int,
+    local_parts_export_len: int,
+    quant_policy: str | None = None,
+) -> None:
+    prec_norm = precision.strip().lower()
+    q_pol = (
+        quant_policy
+        if quant_policy is not None
+        else (INT8_QUANT_POLICY if prec_norm == "int8" else "fp32")
+    )
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(
         json.dumps(
             {
                 "version": _EXPORT_MANIFEST_VERSION,
                 "precision": precision,
+                "quant_policy": q_pol,
                 "opset_version": int(opset_version),
                 "local_parts_export_len": int(local_parts_export_len),
                 "export_fingerprint": fingerprint,
@@ -393,7 +417,8 @@ class ORTCreator2Backend:
         if intra_op_num_threads is not None:
             opts.intra_op_num_threads = int(intra_op_num_threads)
         else:
-            opts.intra_op_num_threads = max(1, min((os.cpu_count() or 4) // 2, 8))
+            # Hybrid P+E CPUs scale cleanly up to 75% logical cores (cap 16) with allow_spinning=0.
+            opts.intra_op_num_threads = max(1, min(((os.cpu_count() or 4) * 3) // 4, 16))
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
 
         self.sess_part = ort.InferenceSession(str(bundle.part_encoder), sess_options=opts, providers=self.providers)
@@ -401,8 +426,18 @@ class ORTCreator2Backend:
         self.sess_fovea = ort.InferenceSession(str(bundle.vision_foveation), sess_options=opts, providers=self.providers)
         self.sess_prelude = ort.InferenceSession(str(bundle.assembly_prelude), sess_options=opts, providers=self.providers)
         self._prelude_input_names = {inp.name for inp in self.sess_prelude.get_inputs()}
+        self._supports_dynamic_macro = any(
+            inp.name == "macro_mask" and isinstance(inp.shape[1], str)
+            for inp in self.sess_prelude.get_inputs()
+            if len(inp.shape) >= 2
+        )
         self.sess_core = ort.InferenceSession(str(bundle.assembly_core), sess_options=opts, providers=self.providers)
         self.sess_coda = ort.InferenceSession(str(bundle.assembly_coda_heads), sess_options=opts, providers=self.providers)
+        self._supports_dynamic_macro = self._supports_dynamic_macro and any(
+            inp.name == "macro_mask" and isinstance(inp.shape[1], str)
+            for inp in self.sess_coda.get_inputs()
+            if len(inp.shape) >= 2
+        )
         self.sess_contact = ort.InferenceSession(str(bundle.contact_head), sess_options=opts, providers=self.providers)
         self.last_timings_ms: dict[str, Any] = {}
 
@@ -723,10 +758,19 @@ class ORTCreator2Backend:
 
         # 2. Assembly Prelude (2L + 3D pairwise bias + optional 3D->2D lifted visual residual)
         t1 = perf_counter()
+        macro_e_np = np.asarray(macro_e_part, dtype=np.float32)
+        macro_meta_np = np.asarray(macro_meta, dtype=np.float32)
+        orig_n_macro = int(macro_mask_np.shape[1])
+        trimmed_empty_macro = False
+        if self._supports_dynamic_macro and orig_n_macro > 0 and not bool(macro_mask_np.any()):
+            macro_e_np = macro_e_np[:, :0]
+            macro_meta_np = macro_meta_np[:, :0]
+            macro_mask_np = macro_mask_np[:, :0]
+            trimmed_empty_macro = True
         prelude_feed: dict[str, Any] = {
             "vision_tokens": vis_np,
-            "macro_e_part": np.asarray(macro_e_part, dtype=np.float32),
-            "macro_meta": np.asarray(macro_meta, dtype=np.float32),
+            "macro_e_part": macro_e_np,
+            "macro_meta": macro_meta_np,
             "macro_mask": macro_mask_np,
             "local_e_part": local_e_np,
             "local_meta": local_meta_np,
@@ -784,6 +828,9 @@ class ORTCreator2Backend:
                 "local_mask": local_mask_np,
             },
         )
+        if trimmed_empty_macro:
+            pad_focus = np.full((B, orig_n_macro), -1e4, dtype=focus_logits.dtype)
+            focus_logits = np.concatenate([pad_focus, focus_logits], axis=1)
         coda_heads_ms = (perf_counter() - t2) * 1000.0
 
         # 5. Cosine open-vocabulary retrieval

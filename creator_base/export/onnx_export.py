@@ -25,6 +25,9 @@ from creator_base.context.multiscale_window import compute_pairwise_3d_features
 from creator_base.models.creator2 import Creator2Model
 
 
+INT8_QUANT_POLICY: str = "qint8_per_channel_matmul_gemm_v1"
+
+
 class _PartEncoderWrapper(nn.Module):
     def __init__(self, model: Creator2Model) -> None:
         super().__init__()
@@ -461,9 +464,9 @@ def export_creator2_onnx_bundle(
         output_names=["h_anchor", "full_mask", "base_local_bias"],
         dynamic_axes={
             "vision_tokens": {0: "B"},
-            "macro_e_part": {0: "B"},
-            "macro_meta": {0: "B"},
-            "macro_mask": {0: "B"},
+            "macro_e_part": {0: "B", 1: "L_macro"},
+            "macro_meta": {0: "B", 1: "L_macro"},
+            "macro_mask": {0: "B", 1: "L_macro"},
             "local_e_part": {0: "B", 1: "L_local"},
             "local_meta": {0: "B", 1: "L_local"},
             "local_pos_mm": {0: "B", 1: "L_local"},
@@ -527,7 +530,7 @@ def export_creator2_onnx_bundle(
             "h": {0: "B", 1: "L_total"},
             "full_mask": {0: "B", 1: "L_total"},
             "base_local_bias": {0: "B", 2: "L_local", 3: "L_local"},
-            "macro_mask": {0: "B"},
+            "macro_mask": {0: "B", 1: "L_macro"},
             "local_mask": {0: "B", 1: "L_local"},
             "focus_logits": {0: "B", 1: "L_cand"},
             "op_logits": {0: "B"},
@@ -673,7 +676,9 @@ def quantize_onnx_bundle_int8(bundle: ExportedONNXBundle, output_dir: str | Path
             quantize_dynamic(
                 str(prep_src),
                 str(dst),
-                weight_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+                op_types_to_quantize=["MatMul", "Gemm"],
                 extra_options={"DefaultTensorType": TensorProto.FLOAT},
             )
             return dst

@@ -321,9 +321,13 @@ class Stage1MicrostructureTrainer:
             adamw_lr=self.cfg.adamw_lr,
             weight_decay=self.cfg.weight_decay,
         )
-        use_scaler = bool(self.cfg.fp16 and self.device.type == "cuda")
+        use_scaler = bool(self.cfg.fp16 and not self.cfg.bf16 and self.device.type == "cuda")
         self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self._accum_step = 0
+        self.last_grad_norm: float | None = None
         self.optimizer.zero_grad()
 
     def load_stage0b_checkpoint(self, ckpt_path: str | Path) -> dict[str, Any]:
@@ -416,7 +420,7 @@ class Stage1MicrostructureTrainer:
         accum = max(1, int(self.cfg.grad_accum_steps))
         local_mask = _to_device(batch["local_mask"], self.device)
 
-        with _make_autocast(self.device, self.cfg.fp16):
+        with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
             e_vocab = _resolve_live_vocab(self.model, batch, self.device)
             step_out = self.model.forward_step(
                 macro_e_part=_to_device(batch["macro_e_part"], self.device),
@@ -470,6 +474,14 @@ class Stage1MicrostructureTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
+            from creator_base.train.telemetry import compute_grad_norm
+
+            raw_gn = compute_grad_norm(self.model)
+            if self.scaler is not None:
+                scale = max(float(self.scaler.get_scale()), 1.0)
+                self.last_grad_norm = raw_gn / scale
+            else:
+                self.last_grad_norm = raw_gn
             self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
             self.optimizer.zero_grad()
         return bd
@@ -1229,6 +1241,14 @@ class Stage2VisionSFTTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
+            from creator_base.train.telemetry import compute_grad_norm
+
+            raw_gn = compute_grad_norm(self.model)
+            if self.scaler is not None:
+                scale = max(float(self.scaler.get_scale()), 1.0)
+                self.last_grad_norm = raw_gn / scale
+            else:
+                self.last_grad_norm = raw_gn
             self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
             self.optimizer.zero_grad()
         return bd
@@ -1341,7 +1361,7 @@ class Stage3RLVRGRPOTrainer:
 
         saved_fp = self._fake_quantize_weights(self.model) if self.qat_enabled else []
         try:
-            with _make_autocast(self.device, self.cfg.fp16):
+            with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
                 out = self.model.forward_step(
                     **common_kwargs,
                     gradient_checkpointing=self.cfg.gradient_checkpointing,
