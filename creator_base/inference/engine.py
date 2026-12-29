@@ -1311,6 +1311,9 @@ class Creator2AssemblyEngine:
             diag["accepted_pair_rank"] = p_rank
             diag["accepted_joint_rank"] = joint_rank
             diag["accepted_angle_rank"] = a_rank
+            diag["accepted_parent_instance_id"] = (
+                int(parent_part_ref.instance_id) if parent_part_ref is not None else None
+            )
             diag["accepted_parent_port_idx"] = parent_port_idx
             diag["accepted_child_port_idx"] = child_port_idx
             diag["accepted_parent_is_support"] = bool(parent_is_support)

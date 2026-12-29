@@ -788,18 +788,25 @@ def grpo_policy_loss(
     critic_target: torch.Tensor | None = None,
     clip_eps: float = 0.2,
     kl_beta: float = 0.04,
+    precomputed_advantages: torch.Tensor | None = None,
+    critic_mask: torch.Tensor | None = None,
 ) -> LossBreakdown:
     """Stage 3 RLVR Group Relative Policy Optimization (GRPO) loss on deterministic Verifier rewards.
 
     Args:
-        log_probs:     [G] current policy log-prob per rollout in a group of size G
-        old_log_probs: [G] rollout behavior policy log-prob (detached)
-        ref_log_probs: [G] frozen SFT reference policy log-prob (detached)
-        rewards:       [G] deterministic PhysicsVerifier RLVR scalar rewards
+        log_probs:              [G] current policy log-prob per rollout transition
+        old_log_probs:          [G] rollout behavior policy log-prob (detached)
+        ref_log_probs:          [G] frozen SFT reference policy log-prob (detached)
+        rewards:                [G] deterministic PhysicsVerifier RLVR scalar rewards
+        precomputed_advantages: Optional [G] episode-level normalized advantages (avoids length bias)
+        critic_mask:            Optional [..., 3] mask (e.g. [1, 1, 0] to protect Stage 2 visual dim)
     """
     mean_r = rewards.mean()
-    std_r = rewards.std().clamp_min(1e-5)
-    advantages = ((rewards - mean_r) / std_r).detach()
+    if precomputed_advantages is not None:
+        advantages = precomputed_advantages.to(device=log_probs.device, dtype=log_probs.dtype).detach()
+    else:
+        std_r = rewards.std().clamp_min(1e-5)
+        advantages = ((rewards - mean_r) / std_r).detach()
 
     ratio = torch.exp((log_probs - old_log_probs.detach()).clamp(-20.0, 20.0))
     surr1 = ratio * advantages
@@ -818,8 +825,13 @@ def grpo_policy_loss(
     }
 
     if critic_pred is not None and critic_target is not None:
-        c_loss = F.mse_loss(critic_pred, critic_target.float())
-        total = total + 0.5 * c_loss
+        sq_err = (critic_pred.float() - critic_target.float()).pow(2)
+        if critic_mask is not None:
+            cm = critic_mask.to(device=sq_err.device, dtype=sq_err.dtype)
+            c_loss = (sq_err * cm).sum() / cm.sum().clamp_min(1.0)
+        else:
+            c_loss = sq_err.mean()
+        total = total + 0.5 * c_loss.to(dtype=total.dtype)
         terms["critic_mse"] = float(c_loss.detach().item())
 
     terms["total"] = float(total.detach().item())
