@@ -40,6 +40,7 @@ def _load_model(checkpoint: Path | None) -> Creator2Model:
         for parent_name, parent_mod, attrs in (
             ("backbone", model.backbone, ("world_pose_proj", "vis_lift_norm", "vis_lift_proj")),
             ("vision_stem", model.vision_stem, ("edge_80_to_40", "plucker_proj", "cross_view_attn")),
+            ("heads.vocab_color", model.heads.vocab_color, ("vis_xattn",)),
         ):
             for attr in attrs:
                 mod = getattr(parent_mod, attr)

@@ -282,7 +282,12 @@ def test_stage2_trainer_load_order_freeze_and_phase_transitions(tmp_path: Path) 
     # Phase 1: backbone & heads frozen except world_pose_proj; mesh2token frozen; shallow stages stay eval()
     assert not any(p.requires_grad for p in s2_model.mesh2token.parameters())
     assert all(p.requires_grad for p in s2_model.backbone.world_pose_proj.parameters())
-    assert not any(p.requires_grad for p in s2_model.heads.parameters())
+    assert all(p.requires_grad for p in s2_model.heads.vocab_color.vis_xattn.parameters())
+    assert not any(
+        p.requires_grad
+        for n, p in s2_model.heads.named_parameters()
+        if not n.startswith("vocab_color.vis_xattn.")
+    )
     s2_model.train()
     assert not s2_model.vision_stem.backbone.stages[0].training
 

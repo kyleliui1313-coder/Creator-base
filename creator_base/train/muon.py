@@ -165,12 +165,23 @@ class MuonAdamW:
             if name.startswith("vision_stem.backbone.") or ".vision_stem.backbone." in name:
                 vision_bb_params.append(p)
                 continue
+            # Keep zero-initialized cross-modal/visual residual bridges in AdamW rather than Muon:
+            # Muon's Newton-Schulz polar factor U V^T has Frobenius norm sqrt(min(m, n)), which
+            # immediately destroys step-0 zero-initialization and injects OOD shockwaves.
+            _adamw_only_tokens = (
+                "emb",
+                "head",
+                "queries",
+                "vis_lift",
+                "cross_view_attn",
+                "plucker_proj",
+                "world_pose_proj",
+                "vis_xattn",
+            )
             is_hidden_matrix = (
                 p.ndim == 2
                 and min(p.shape) >= 64
-                and "emb" not in name
-                and "head" not in name
-                and "queries" not in name
+                and not any(tok in name for tok in _adamw_only_tokens)
             )
             if is_hidden_matrix:
                 muon_params.append(p)

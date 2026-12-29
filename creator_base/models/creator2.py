@@ -258,6 +258,7 @@ class Creator2Model(nn.Module):
             child_anchor_idx=child_anchor_idx,
             candidate_cos_sin=candidate_cos_sin,
             candidate_delta_mm=candidate_delta_mm,
+            vision_tokens=bb_out.vision_tokens,
         )
 
         proj_uv = None

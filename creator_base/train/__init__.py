@@ -44,6 +44,7 @@ from creator_base.train.stage2 import (
     evaluate_stage2_visual_lift,
     fit_stage2,
     prepare_stage2_vision_cache,
+    select_stratified_stage2_indices,
 )
 from creator_base.train.stages import (
     AuxGPUWorker,
@@ -95,6 +96,7 @@ __all__ = [
     "prepare_stage1_dataset",
     "prepare_stage2_vision_cache",
     "repartition_stage0b_cache",
+    "select_stratified_stage2_indices",
     "stage0_mesh2token_loss",
     "step_batch",
     "sweep_contact_threshold",

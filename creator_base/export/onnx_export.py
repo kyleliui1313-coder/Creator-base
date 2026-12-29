@@ -186,6 +186,7 @@ class _AssemblyCodaHeadsWrapper(nn.Module):
         local_offset = n_vis + n_mode + n_macro
 
         h_out = self.backbone.forward_coda(h, full_mask, base_local_bias, local_offset, n_local)
+        vis_out = h_out[:, :n_vis]
         mode_out = h_out[:, n_vis : n_vis + n_mode]
         macro_out = h_out[:, n_vis + n_mode : local_offset]
         local_out = h_out[:, local_offset : local_offset + n_local]
@@ -197,6 +198,7 @@ class _AssemblyCodaHeadsWrapper(nn.Module):
             local_tokens=local_out,
             macro_mask=macro_mask,
             local_mask=local_mask,
+            vision_tokens=vis_out,
         )
         return (
             act.focus_logits,
