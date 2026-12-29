@@ -253,22 +253,35 @@ def carve_visual_hull_from_views(
     )
 
 
-def voxelize_assembly_parts(
+def _voxelize_assembly_parts_with_oob(
     parts: Sequence[AssemblyPartState],
     hull: VisualHullBlueprint,
-) -> np.ndarray:
-    """Rasterize placed `AssemblyPartState` OBBs (or multi-OBBs) onto `hull`'s 3D voxel grid."""
+    *,
+    max_exact_oob_cells: int = 100_000,
+) -> tuple[np.ndarray, int]:
+    """Rasterize placed `AssemblyPartState` OBBs on `hull`'s infinite lattice.
+
+    Returns:
+        occ:        `[R, R, R]` bool occupancy inside `[hull.bbox_min_mm, hull.bbox_max_mm]`.
+        oob_count:  deduplicated count of occupied lattice voxels falling strictly OUTSIDE
+                    the `[0, R)^3` hull grid so far-away misplaced parts are penalized
+                    identically to nearby misplaced parts (zero reward-hacking loophole).
+    """
     R = int(hull.grid_res)
     occ = np.zeros((R, R, R), dtype=bool)
     if not parts:
-        return occ
+        return occ, 0
 
     bmin = hull.bbox_min_mm
     vsz = hull.voxel_size_mm
-    xs = bmin[0] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[0]
-    ys = bmin[1] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[1]
-    zs = bmin[2] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[2]
+    xs_grid = bmin[0] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[0]
+    ys_grid = bmin[1] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[1]
+    zs_grid = bmin[2] + (np.arange(R, dtype=np.float32) + 0.5) * vsz[2]
     min_half = 0.5 * vsz  # ensure thin plates/tiles occupy at least one voxel layer
+    voxel_vol = float(vsz[0] * vsz[1] * vsz[2])
+
+    oob_coords: set[tuple[int, int, int]] = set()
+    oob_overflow_est = 0
 
     for p in parts:
         R_part = quat_to_rotmat_np(p.quat_xyzw).astype(np.float32)
@@ -293,17 +306,78 @@ def voxelize_assembly_parts(
 
             lo = np.floor((c_w - aabb_half - bmin) / vsz).astype(np.int64)
             hi = np.ceil((c_w + aabb_half - bmin) / vsz).astype(np.int64)
-            ix0, iy0, iz0 = np.maximum(lo, 0)
-            ix1, iy1, iz1 = np.minimum(hi, R)
-            if ix0 >= ix1 or iy0 >= iy1 or iz0 >= iz1:
+            hi = np.maximum(hi, lo + 1)
+
+            fully_in_bounds = bool(np.all(lo >= 0) and np.all(hi <= R))
+            if fully_in_bounds:
+                ix0, iy0, iz0 = int(lo[0]), int(lo[1]), int(lo[2])
+                ix1, iy1, iz1 = int(hi[0]), int(hi[1]), int(hi[2])
+                gx, gy, gz = np.meshgrid(
+                    xs_grid[ix0:ix1], ys_grid[iy0:iy1], zs_grid[iz0:iz1], indexing="ij"
+                )
+                cand = np.stack([gx, gy, gz], axis=-1) - c_w
+                local = cand @ R_w
+                inside = np.all(np.abs(local) <= half[None, None, None, :], axis=-1)
+                occ[ix0:ix1, iy0:iy1, iz0:iz1] |= inside
                 continue
 
-            gx, gy, gz = np.meshgrid(xs[ix0:ix1], ys[iy0:iy1], zs[iz0:iz1], indexing="ij")
-            cand = np.stack([gx, gy, gz], axis=-1) - c_w  # [dx, dy, dz, 3]
-            local = cand @ R_w  # world -> OBB local frame (R_w^T @ v)
-            inside = np.all(np.abs(local) <= half[None, None, None, :], axis=-1)
-            occ[ix0:ix1, iy0:iy1, iz0:iz1] |= inside
+            dims = hi - lo
+            n_cand = int(dims[0]) * int(dims[1]) * int(dims[2])
+            if n_cand <= int(max_exact_oob_cells):
+                ix_arr = np.arange(int(lo[0]), int(hi[0]), dtype=np.int64)
+                iy_arr = np.arange(int(lo[1]), int(hi[1]), dtype=np.int64)
+                iz_arr = np.arange(int(lo[2]), int(hi[2]), dtype=np.int64)
+                wx = bmin[0] + (ix_arr.astype(np.float32) + 0.5) * vsz[0]
+                wy = bmin[1] + (iy_arr.astype(np.float32) + 0.5) * vsz[1]
+                wz = bmin[2] + (iz_arr.astype(np.float32) + 0.5) * vsz[2]
+                gx, gy, gz = np.meshgrid(wx, wy, wz, indexing="ij")
+                cand = np.stack([gx, gy, gz], axis=-1) - c_w
+                local = cand @ R_w
+                inside = np.all(np.abs(local) <= half[None, None, None, :], axis=-1)
+                li, lj, lk = np.nonzero(inside)
+                if li.size > 0:
+                    gx_i = ix_arr[li]
+                    gy_i = iy_arr[lj]
+                    gz_i = iz_arr[lk]
+                    in_m = (
+                        (gx_i >= 0) & (gx_i < R)
+                        & (gy_i >= 0) & (gy_i < R)
+                        & (gz_i >= 0) & (gz_i < R)
+                    )
+                    if np.any(in_m):
+                        occ[gx_i[in_m], gy_i[in_m], gz_i[in_m]] = True
+                    oob_m = ~in_m
+                    if np.any(oob_m):
+                        for x_idx, y_idx, z_idx in zip(
+                            gx_i[oob_m].tolist(), gy_i[oob_m].tolist(), gz_i[oob_m].tolist()
+                        ):
+                            oob_coords.add((x_idx, y_idx, z_idx))
+            else:
+                # Guard against pathological oversized synthetic boxes while still penalizing volume
+                in_slice_cnt = 0
+                ix0, iy0, iz0 = np.maximum(lo, 0)
+                ix1, iy1, iz1 = np.minimum(hi, R)
+                if ix0 < ix1 and iy0 < iy1 and iz0 < iz1:
+                    gx, gy, gz = np.meshgrid(
+                        xs_grid[ix0:ix1], ys_grid[iy0:iy1], zs_grid[iz0:iz1], indexing="ij"
+                    )
+                    cand = np.stack([gx, gy, gz], axis=-1) - c_w
+                    local = cand @ R_w
+                    inside = np.all(np.abs(local) <= half[None, None, None, :], axis=-1)
+                    occ[ix0:ix1, iy0:iy1, iz0:iz1] |= inside
+                    in_slice_cnt = int(inside.sum())
+                est_total = max(1, int(round(float(np.prod(2.0 * half)) / max(voxel_vol, 1e-6))))
+                oob_overflow_est += max(1, est_total - in_slice_cnt)
 
+    return occ, len(oob_coords) + oob_overflow_est
+
+
+def voxelize_assembly_parts(
+    parts: Sequence[AssemblyPartState],
+    hull: VisualHullBlueprint,
+) -> np.ndarray:
+    """Rasterize placed `AssemblyPartState` OBBs (or multi-OBBs) onto `hull`'s 3D voxel grid."""
+    occ, _ = _voxelize_assembly_parts_with_oob(parts, hull)
     return occ
 
 
@@ -369,9 +443,14 @@ def compute_residual_blueprint(
     frontier_pos_mm: np.ndarray | None = None,
     max_clusters: int = 16,
 ) -> ResidualBlueprintReport:
-    """Compute live 3D `Target_3D - Built_3D` metrics, frontier growth directions, and clusters."""
+    """Compute live 3D `Target_3D - Built_3D` metrics, frontier growth directions, and clusters.
+
+    Counts occupied lattice voxels of built parts even when they fall outside `hull`'s bounding
+    cube so far-away misplaced parts always penalize `hull_iou`, `hull_precision`, and
+    `outside_hull_voxels` consistently.
+    """
     target_occ = hull.voxel_occ
-    built_occ = voxelize_assembly_parts(built_parts, hull)
+    built_occ, oob_voxels = _voxelize_assembly_parts_with_oob(built_parts, hull)
 
     inter = target_occ & built_occ
     union = target_occ | built_occ
@@ -379,11 +458,11 @@ def compute_residual_blueprint(
     outside = built_occ & (~target_occ)
 
     t_cnt = int(target_occ.sum())
-    b_cnt = int(built_occ.sum())
+    b_cnt = int(built_occ.sum()) + int(oob_voxels)
     i_cnt = int(inter.sum())
-    u_cnt = int(union.sum())
+    u_cnt = int(union.sum()) + int(oob_voxels)
     r_cnt = int(rem.sum())
-    o_cnt = int(outside.sum())
+    o_cnt = int(outside.sum()) + int(oob_voxels)
 
     hull_iou = float(i_cnt) / float(u_cnt) if u_cnt > 0 else 1.0
     hull_recall = float(i_cnt) / float(t_cnt) if t_cnt > 0 else 1.0

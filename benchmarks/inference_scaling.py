@@ -55,6 +55,9 @@ _OPTIONAL_LEGACY_SUFFIXES = (
     "backbone.world_pose_proj.",
     "backbone.vis_lift_norm.",
     "backbone.vis_lift_proj.",
+    "vision_stem.edge_80_to_40.",
+    "vision_stem.plucker_proj.",
+    "vision_stem.cross_view_attn.",
     "heads.contact_manifold.angle_mode_head.",
     "heads.contact_manifold.zero_delta_head.",
 )
@@ -355,9 +358,18 @@ def load_checkpoint_model(
                 f"e.g. {required_missing[:8]}"
             )
 
-        # Populate documented zero-initialized legacy optional keys explicitly before strict load
+        # Populate documented zero-initialized legacy optional keys explicitly before load
         for k in list(missing):
-            if k.startswith(("backbone.world_pose_proj.", "backbone.vis_lift_norm.", "backbone.vis_lift_proj.")):
+            if k.startswith(
+                (
+                    "backbone.world_pose_proj.",
+                    "backbone.vis_lift_norm.",
+                    "backbone.vis_lift_proj.",
+                    "vision_stem.edge_80_to_40.",
+                    "vision_stem.plucker_proj.",
+                    "vision_stem.cross_view_attn.",
+                )
+            ):
                 filtered[k] = model_sd[k].clone()
 
         load_res = model.load_state_dict(filtered, strict=False)

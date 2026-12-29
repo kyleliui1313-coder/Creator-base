@@ -525,10 +525,10 @@ class PoseFreeDeformableFoveation(nn.Module):
 
 
 class CrossViewTokenAttention(nn.Module):
-    """Lightweight QK-Norm cross-view/global self-attention over Plücker-tagged visual tokens.
+    """Lightweight QK-Norm Plücker-conditioned cross-view/global self-attention over visual tokens.
 
-    Enables multi-view epipolar triangulation across views (e.g. V=4 x 25 = 100 tokens)
-    and single-view global spatial reasoning before tokens enter the Assembly Backbone.
+    Allows Plücker-ray-tagged tokens across views (e.g. V=4 x 25 = 100 tokens) to exchange
+    cross-view information before entering the Assembly Backbone (without hard epipolar masking).
     Zero-initialized `out_proj` preserves exact step-0 identity for legacy checkpoints.
     """
 
@@ -556,8 +556,8 @@ class CrossViewTokenAttention(nn.Module):
         q = self.q_norm(q.view(B, N, self.n_heads, self.head_dim).transpose(1, 2))
         k = self.k_norm(k.view(B, N, self.n_heads, self.head_dim).transpose(1, 2))
         v = v.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
-        attn = F.softmax(scores, dim=-1)
+        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+        attn = F.softmax(scores, dim=-1).to(dtype=v.dtype)
         out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, N, self.d_inner)
         return x + self.out_proj(out)
 

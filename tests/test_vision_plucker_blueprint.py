@@ -326,3 +326,117 @@ def test_visual_hull_carving_and_residual_blueprint_3d() -> None:
     rep_bad = compute_residual_blueprint(hull, [p0, p1, p2, p_bad])
     assert rep_bad.outside_hull_voxels > rep3.outside_hull_voxels
     assert rep_bad.hull_precision < rep3.hull_precision
+
+
+def test_plucker_and_vision_stem_fp16_wild_camera_zero_nan() -> None:
+    """FP16/BF16 AMP with all-zero (wild) cameras must produce exact zeros and 0 NaNs."""
+    vs = VisionStem().eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(vs.plucker_proj.weight, std=0.05)
+        torch.nn.init.normal_(vs.cross_view_attn.out_proj.weight, std=0.05)
+
+    wild_cam = torch.zeros(2, 4, 16)
+    valid_cam = _canonical_cam_batch(num_views=4)
+    mixed_cam = torch.cat([valid_cam, torch.zeros_like(valid_cam)], dim=0)  # [2, 4, 16]
+    imgs = torch.randn(2, 4, 3, 640, 640)
+
+    for amp_dtype in (torch.float16, torch.bfloat16):
+        with torch.no_grad(), torch.amp.autocast("cpu", dtype=amp_dtype):
+            r_wild = compute_plucker_rays_torch(wild_cam, 5, 5)
+            assert torch.isfinite(r_wild).all()
+            assert torch.all(r_wild == 0.0)
+
+            r_mixed = compute_plucker_rays_torch(mixed_cam, 5, 5)
+            assert torch.isfinite(r_mixed).all()
+            assert torch.all(r_mixed[1] == 0.0)
+            assert r_mixed[0].abs().sum().item() > 0.0
+
+            vis_out = vs(imgs, camera_params=mixed_cam)
+            assert torch.isfinite(vis_out).all()
+
+
+def test_legacy_stage2_ckpt_loads_in_visual_and_ort_benchmark_loaders(tmp_path: Path) -> None:
+    """Pre-PR31 Stage 2A checkpoints (missing the 10 new VisionStem keys) must load cleanly in eval scripts."""
+    from benchmarks.bench_ort_edge import _load_model as load_ort_bench_model
+    from benchmarks.inference_scaling import load_checkpoint_model
+
+    model = Creator2Model(Creator2Config()).eval()
+    new_prefixes = (
+        "vision_stem.edge_80_to_40.",
+        "vision_stem.plucker_proj.",
+        "vision_stem.cross_view_attn.",
+    )
+    legacy_sd = {k: v for k, v in model.state_dict().items() if not k.startswith(new_prefixes)}
+    assert len(model.state_dict()) - len(legacy_sd) == 10
+
+    ckpt = tmp_path / "legacy_stage2_pre_pr31.pt"
+    torch.save({"model": legacy_sd, "epoch": 2}, ckpt)
+
+    loaded_vis, meta = load_checkpoint_model(ckpt, device="cpu", require_vision=True)
+    assert meta["parameter_summary"]["total_inference"] == 39_500_693
+    assert torch.all(loaded_vis.vision_stem.plucker_proj.weight == 0.0)
+    assert torch.all(loaded_vis.vision_stem.cross_view_attn.out_proj.weight == 0.0)
+    assert torch.all(loaded_vis.vision_stem.edge_80_to_40[2].weight == 0.0)
+
+    loaded_ort = load_ort_bench_model(ckpt)
+    assert loaded_ort.parameter_summary()["total_inference"] == 39_500_693
+
+
+def test_visual_hull_penalizes_far_out_of_bounds_parts_consistently() -> None:
+    """A misplaced part far outside hull.bbox_max_mm must penalize Hull IoU just like an adjacent misplaced part."""
+    from creator_base.vision.blueprint import VisualHullBlueprint, voxelize_assembly_parts
+
+    brick_size = np.array([16.0, 9.6, 16.0], dtype=np.float32)
+    bmin = np.array([-32.0, 0.0, -32.0], dtype=np.float32)
+    bmax = np.array([32.0, 32.0, 32.0], dtype=np.float32)
+    R = 16
+    vsz = (bmax - bmin) / float(R)
+
+    dummy_hull = VisualHullBlueprint(
+        voxel_occ=np.zeros((R, R, R), dtype=bool),
+        voxel_rgb=np.zeros((R, R, R, 3), dtype=np.uint8),
+        bbox_min_mm=bmin,
+        bbox_max_mm=bmax,
+        voxel_size_mm=vsz,
+        grid_res=R,
+        num_views=4,
+        occupied_count=0,
+        volume_mm3=0.0,
+    )
+
+    def _part(idx: int, pos_xyz: tuple[float, float, float]) -> AssemblyPartState:
+        return AssemblyPartState(
+            instance_id=idx,
+            part_id="3003.dat",
+            vocab_index=0,
+            pos_mm=np.array(pos_xyz, dtype=np.float32),
+            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            bbox_size_mm=brick_size.copy(),
+            color_role=0,
+        )
+
+    p_true = _part(0, (0.0, 6.0, 0.0))
+    target_occ = voxelize_assembly_parts([p_true], dummy_hull)
+    hull = VisualHullBlueprint(
+        voxel_occ=target_occ,
+        voxel_rgb=np.zeros((R, R, R, 3), dtype=np.uint8),
+        bbox_min_mm=bmin,
+        bbox_max_mm=bmax,
+        voxel_size_mm=vsz,
+        grid_res=R,
+        num_views=4,
+        occupied_count=int(target_occ.sum()),
+        volume_mm3=float(target_occ.sum() * np.prod(vsz)),
+    )
+
+    rep_exact = compute_residual_blueprint(hull, [p_true])
+    rep_near_extra = compute_residual_blueprint(hull, [p_true, _part(1, (16.0, 6.0, 0.0))])
+    rep_far_extra = compute_residual_blueprint(hull, [p_true, _part(2, (500.0, 6.0, 500.0))])
+
+    assert rep_exact.hull_iou == pytest.approx(1.0)
+    assert rep_exact.outside_hull_voxels == 0
+    assert rep_near_extra.hull_iou == pytest.approx(0.5, abs=0.05)
+    assert rep_far_extra.hull_iou == pytest.approx(rep_near_extra.hull_iou, abs=0.05)
+    assert rep_far_extra.hull_precision == pytest.approx(rep_near_extra.hull_precision, abs=0.05)
+    assert rep_far_extra.outside_hull_voxels == rep_near_extra.outside_hull_voxels
+
