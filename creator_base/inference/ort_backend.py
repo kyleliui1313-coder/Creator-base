@@ -27,7 +27,7 @@ import torch
 # Sentinel |u| > 1.5 selects pose-free full-coverage foveation inside vision_foveation.onnx
 # (matching PyTorch VisionStem.forward_from_pyramid(..., anchor_uv=None)).
 UNANCHORED_UV_SENTINEL: float = 2.0
-_EXPORT_MANIFEST_VERSION = 2
+_EXPORT_MANIFEST_VERSION = 3
 _AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.", "vision_aux.")
 
 from creator_base.config import Creator2Config

@@ -11,7 +11,7 @@ import torch.nn.functional as F
 
 from creator_base.config import VisionStemConfig
 from creator_base.models.layers import RMSNorm
-from creator_base.vision.renderer import project_points_to_ndc_torch
+from creator_base.vision.renderer import compute_plucker_rays_torch, project_points_to_ndc_torch
 
 
 class LayerNorm2d(nn.Module):
@@ -269,8 +269,10 @@ class ConvNeXtPicoBackbone(nn.Module):
         self,
         x: torch.Tensor,
         gradient_checkpointing: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return_80x80: bool = False,
+    ) -> tuple[torch.Tensor, ...]:
         # x: [B, 3, 640, 640]
+        feat_80x80 = x
         feat_40x40 = x
         use_gc = bool(gradient_checkpointing and self.training)
         for i in range(4):
@@ -284,9 +286,13 @@ class ConvNeXtPicoBackbone(nn.Module):
                     x = torch.utils.checkpoint.checkpoint(blk, x, use_reentrant=False)
                 else:
                     x = blk(x)
-            if i == 2:
-                feat_40x40 = x  # [B, 256, 40, 40]
-        feat_20x20 = x          # [B, 512, 20, 20]
+            if i == 1:
+                feat_80x80 = x  # [B, 128, 80, 80] (stride 8, sharp stud/seam edges)
+            elif i == 2:
+                feat_40x40 = x  # [B, 256, 40, 40] (stride 16, high-res detail)
+        feat_20x20 = x          # [B, 512, 20, 20] (stride 32, global semantics)
+        if return_80x80:
+            return feat_80x80, feat_40x40, feat_20x20
         return feat_40x40, feat_20x20
 
 
@@ -518,8 +524,46 @@ class PoseFreeDeformableFoveation(nn.Module):
         return self.out_norm(fused_toks), fused_uvs
 
 
+class CrossViewTokenAttention(nn.Module):
+    """Lightweight QK-Norm cross-view/global self-attention over Plücker-tagged visual tokens.
+
+    Enables multi-view epipolar triangulation across views (e.g. V=4 x 25 = 100 tokens)
+    and single-view global spatial reasoning before tokens enter the Assembly Backbone.
+    Zero-initialized `out_proj` preserves exact step-0 identity for legacy checkpoints.
+    """
+
+    def __init__(self, d_model: int = 448, d_inner: int = 128, n_heads: int = 4) -> None:
+        super().__init__()
+        if d_inner % n_heads != 0:
+            raise ValueError(f"d_inner ({d_inner}) must be divisible by n_heads ({n_heads})")
+        self.d_model = int(d_model)
+        self.d_inner = int(d_inner)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_inner // self.n_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+
+        self.norm = RMSNorm(self.d_model)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_inner, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, N, _ = x.shape
+        h = self.norm(x)
+        q, k, v = self.qkv(h).split(self.d_inner, dim=-1)
+        q = self.q_norm(q.view(B, N, self.n_heads, self.head_dim).transpose(1, 2))
+        k = self.k_norm(k.view(B, N, self.n_heads, self.head_dim).transpose(1, 2))
+        v = v.view(B, N, self.n_heads, self.head_dim).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = F.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, N, self.d_inner)
+        return x + self.out_proj(out)
+
+
 class VisionStem(nn.Module):
-    """Module 2: Native 640x640 VisionStem (~10.0M total, no pixel reconstruction head).
+    """Module 2: Native 640x640 VisionStem (~9.95M total, no pixel reconstruction head).
 
     Produces a constant 136 visual tokens across all operating modes:
       1. Single wild reference image:   100 global (10x10) + 36 fovea (6x6) = 136
@@ -545,6 +589,16 @@ class VisionStem(nn.Module):
             nn.Conv2d(c.dims[2], c.d_model, kernel_size=1, bias=False),
             LayerNorm2d(c.d_model),
         )
+        # Sharp H/8 (80x80) stud/seam edge fusion into 40x40 pyramid (zero-init residual)
+        self.edge_80_to_40 = nn.Sequential(
+            nn.Conv2d(
+                c.dims[1], c.dims[1], kernel_size=3, stride=2, padding=1, groups=c.dims[1], bias=False
+            ),
+            LayerNorm2d(c.dims[1]),
+            nn.Conv2d(c.dims[1], c.d_model, kernel_size=1, bias=False),
+        )
+        nn.init.zeros_(self.edge_80_to_40[2].weight)
+
         self.proj_20x20 = nn.Sequential(
             nn.Conv2d(c.dims[3], c.d_model, kernel_size=1, bias=False),
             LayerNorm2d(c.d_model),
@@ -554,6 +608,11 @@ class VisionStem(nn.Module):
         self.global_pos_emb = nn.Parameter(torch.randn(1, c.num_global_tokens, c.d_model) * 0.02)
         self.view_type_emb = nn.Parameter(torch.randn(4, c.d_model) * 0.02)
         self.stream_type_emb = nn.Parameter(torch.randn(2, c.d_model) * 0.02)  # 0=target, 1=current
+
+        # Per-patch 6D world-space Plücker ray projection + cross-view epipolar attention (zero-init)
+        self.plucker_proj = nn.Linear(6, c.d_model, bias=False)
+        nn.init.zeros_(self.plucker_proj.weight)
+        self.cross_view_attn = CrossViewTokenAttention(d_model=c.d_model, d_inner=128, n_heads=4)
 
         # No-image blind-box placeholder + style modulation
         self.no_image_tokens = nn.Parameter(torch.randn(1, c.total_vision_tokens, c.d_model) * 0.02)
@@ -581,20 +640,24 @@ class VisionStem(nn.Module):
         B, V, C, H, W = images.shape
         flat = images.reshape(B * V, C, H, W)
         if chunk_size is not None and int(chunk_size) > 0 and flat.shape[0] > int(chunk_size):
-            f40_chunks: list[torch.Tensor] = []
+            p40_chunks: list[torch.Tensor] = []
             f20_chunks: list[torch.Tensor] = []
             for start in range(0, flat.shape[0], int(chunk_size)):
-                c40, c20 = self.backbone(
+                c80, c40, c20 = self.backbone(
                     flat[start : start + int(chunk_size)],
                     gradient_checkpointing=gradient_checkpointing,
+                    return_80x80=True,
                 )
-                f40_chunks.append(c40)
+                p40_chunks.append(self.proj_40x40(c40) + self.edge_80_to_40(c80))
                 f20_chunks.append(c20)
-            f40 = torch.cat(f40_chunks, dim=0)
+            p40_flat = torch.cat(p40_chunks, dim=0)
             f20 = torch.cat(f20_chunks, dim=0)
         else:
-            f40, f20 = self.backbone(flat, gradient_checkpointing=gradient_checkpointing)
-        p40 = self.proj_40x40(f40).view(B, V, self.cfg.d_model, f40.shape[-2], f40.shape[-1])
+            f80, f40, f20 = self.backbone(
+                flat, gradient_checkpointing=gradient_checkpointing, return_80x80=True
+            )
+            p40_flat = self.proj_40x40(f40) + self.edge_80_to_40(f80)
+        p40 = p40_flat.view(B, V, self.cfg.d_model, p40_flat.shape[-2], p40_flat.shape[-1])
         p20 = self.proj_20x20(f20).view(B, V, self.cfg.d_model, f20.shape[-2], f20.shape[-1])
 
         global_tokens = self._pool_global_tokens(p20)
@@ -648,24 +711,56 @@ class VisionStem(nn.Module):
                 ).transpose(1, 2)
             return toks + self.global_pos_emb[:, :target_tokens, :]
 
+    def _compute_global_plucker(
+        self,
+        num_tokens: int,
+        num_views: int,
+        camera_params: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Compute per-token 6D Plücker rays matching `_pool_global_tokens` spatial layout."""
+        N = int(num_tokens)
+        V = int(num_views)
+        if V == 1:
+            grid_h, grid_w = (5, 10) if N == 50 else (10, 10)
+            rays = compute_plucker_rays_torch(camera_params, grid_h, grid_w)[:, 0]  # [B, gh*gw, 6]
+        else:
+            side = max(1, int(round((N / V) ** 0.5))) if N == self.cfg.num_global_tokens else 4
+            rays = compute_plucker_rays_torch(camera_params, side, side).flatten(1, 2)  # [B, V*side*side, 6]
+        if rays.shape[1] != N:
+            rays = F.interpolate(
+                rays.transpose(1, 2), size=N, mode="linear", align_corners=False
+            ).transpose(1, 2)
+        return rays.to(dtype=dtype)
+
     def inject_camera_into_global(
         self,
         global_tokens: torch.Tensor,
         num_views: int,
         camera_params: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Condition global visual tokens on per-view camera embeddings (+0 extra params)."""
+        """Condition global visual tokens on camera tokens, 6D Plücker rays, and cross-view attention."""
         B, N, d = global_tokens.shape
         cam_tokens = self.foveation.encode_camera(
             B, num_views, global_tokens.device, camera_params, dtype=global_tokens.dtype
         )  # [B, V, d]
         if num_views == 1:
-            return global_tokens + cam_tokens[:, 0:1, :]
-        if N % num_views == 0:
+            x = global_tokens + cam_tokens[:, 0:1, :]
+        elif N % num_views == 0:
             per_v = N // num_views
             cam_exp = cam_tokens.unsqueeze(2).expand(B, num_views, per_v, d).reshape(B, N, d)
-            return global_tokens + cam_exp
-        return global_tokens + cam_tokens.mean(dim=1, keepdim=True)
+            x = global_tokens + cam_exp
+        else:
+            x = global_tokens + cam_tokens.mean(dim=1, keepdim=True)
+
+        if camera_params is not None:
+            cam_in = camera_params.to(device=global_tokens.device)
+            if cam_in.ndim == 2:
+                cam_in = cam_in.unsqueeze(1).expand(-1, num_views, -1)
+            rays = self._compute_global_plucker(N, num_views, cam_in, dtype=x.dtype)
+            x = x + self.plucker_proj(rays)
+
+        return self.cross_view_attn(x)
 
     def forward_from_pyramid(
         self,

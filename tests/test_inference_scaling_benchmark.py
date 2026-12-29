@@ -119,7 +119,7 @@ def test_checkpoint_integrity_rejects_dummy_and_partial_weights(tmp_path):
     good_ckpt = tmp_path / "good.pt"
     torch.save({"model": sd, "epoch": 6}, good_ckpt)
     loaded, meta = load_checkpoint_model(good_ckpt)
-    assert loaded.parameter_summary()["total_inference"] == 39_209_365
+    assert loaded.parameter_summary()["total_inference"] == 39_500_693
     assert meta["load_report"]["epoch"] == 6
     assert meta["checkpoint_sha256"]
 
@@ -164,7 +164,7 @@ def test_resume_cache_isolation_and_exact_executed_step_denominator(tmp_path):
     """Changing num_loops/seed/config with --resume must never reuse stale cache cells."""
     torch.manual_seed(42)
     model = Creator2Model(Creator2Config()).eval()
-    assert model.parameter_summary()["total_inference"] == 39_209_365
+    assert model.parameter_summary()["total_inference"] == 39_500_693
     bank, vocab, steps = _make_tiny_bank_and_steps(model)
 
     cells_dir = tmp_path / "cells"

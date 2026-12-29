@@ -151,7 +151,7 @@ def test_stage2_cache_loader_and_closed_loop_visual_eval_suite(tmp_path: Path) -
     torch.manual_seed(7)
     cfg = Creator2Config()
     model = Creator2Model(cfg).eval()
-    assert model.parameter_summary()["total_inference"] == 39_209_365
+    assert model.parameter_summary()["total_inference"] == 39_500_693
 
     vocab = DynamicPartVocab(model.mesh2token, device="cpu")
     vocab.register_mesh("brick_2x4", make_brick_mesh(2, 4, name="brick_2x4"))

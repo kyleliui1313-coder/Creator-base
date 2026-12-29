@@ -1,5 +1,13 @@
-"""Stage 2 Vision rendering, camera geometry, RGB normalization, and Render-and-Compare metrics."""
+"""Stage 2 Vision rendering, camera geometry, RGB normalization, 3D Visual Hull, and Render-and-Compare metrics."""
 
+from creator_base.vision.blueprint import (
+    ResidualBlueprintReport,
+    VisualHullBlueprint,
+    carve_visual_hull_from_views,
+    compute_residual_blueprint,
+    estimate_visual_hull_bounds_mm,
+    voxelize_assembly_parts,
+)
 from creator_base.vision.metrics import (
     RenderAndCompareMetrics,
     ViewCompareMetrics,
@@ -22,6 +30,7 @@ from creator_base.vision.renderer import (
     RenderResult,
     build_canonical_cameras,
     camera_from_params_16d,
+    compute_plucker_rays_torch,
     decode_camera_params_16d,
     encode_camera_params_16d,
     ldraw_color_to_rgb,
@@ -31,6 +40,7 @@ from creator_base.vision.renderer import (
     pack_scene_geometry,
     prepare_images_tensor,
     project_points_ndc,
+    project_points_to_ndc_torch,
     rasterize_assembly_view,
     render_assembly_multiview,
     save_rgb_jpeg,
@@ -48,13 +58,19 @@ __all__ = [
     "PackedSceneGeometry",
     "RenderAndCompareMetrics",
     "RenderResult",
+    "ResidualBlueprintReport",
     "ViewCompareMetrics",
+    "VisualHullBlueprint",
     "build_canonical_cameras",
     "camera_from_params_16d",
+    "carve_visual_hull_from_views",
     "compare_multiview_renders",
     "compare_single_view",
+    "compute_plucker_rays_torch",
+    "compute_residual_blueprint",
     "decode_camera_params_16d",
     "encode_camera_params_16d",
+    "estimate_visual_hull_bounds_mm",
     "extract_foreground_mask",
     "ldraw_color_to_rgb",
     "load_rgb_image_tensor",
@@ -65,9 +81,11 @@ __all__ = [
     "parts_to_world_meshes_and_colors",
     "prepare_images_tensor",
     "project_points_ndc",
+    "project_points_to_ndc_torch",
     "rasterize_assembly_view",
     "render_assembly_multiview",
     "render_assembly_states",
     "save_rgb_jpeg",
     "transform_camera_params_se3",
+    "voxelize_assembly_parts",
 ]

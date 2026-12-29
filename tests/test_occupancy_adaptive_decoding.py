@@ -308,11 +308,12 @@ def test_occupancy_deprioritization_and_adaptive_search_unblock_strict_rollout()
         focus_hint_idx=0,
         top_k_candidates=1,
         top_f_focus=2,
-        top_p_pairs=36,
+        top_p_pairs=10,
         force_op="ADD",
         allow_fallback=False,
         prefer_model_pose=True,
         occupied_ports=occ_other_sup,
+        incompatible_pair_penalty=12.0,
         adaptive_search=False,
         enable_compliance_settling=False,
     )
