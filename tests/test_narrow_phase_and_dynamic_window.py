@@ -14,11 +14,12 @@ from creator_base.models.creator2 import Creator2Model
 from creator_base.verifier.physics_verifier import PhysicsVerifier, part_to_obbs
 
 
-def test_fast_witness_v2_matches_exact_grid_on_solid_and_boundary() -> None:
+def test_fast_witness_v2_matches_exact_grid_on_solid_and_boundary(tmp_path) -> None:
     """2-stage fast-witness early exit rejects deep overlaps and preserves 0.05 mm boundaries."""
     pytest.importorskip("trimesh.ray.ray_pyembree")
     import trimesh
 
+    from creator_base import rollout_trace
     from creator_base.connectors import solid
 
     block = SimpleNamespace(mesh=trimesh.creation.box(extents=(8.0, 8.0, 8.0)), centroid_mm=np.zeros(3))
@@ -28,8 +29,20 @@ def test_fast_witness_v2_matches_exact_grid_on_solid_and_boundary() -> None:
     clear = solid.solid_gap(block, block, np.eye(3), np.array([8.02, 0.0, 0.0], dtype=np.float64), 0.05)
     assert clear is not None and clear >= 0.0
 
+    # Stage 2 hollow-shell coverage: two 1.5 mm perimeter walls around a 9 mm air cavity (12x8x12 mm)
+    # so all 7 Stage-1 center/face probes land in air and Stage-2 0.75 mm wall-inset probes certify.
+    left_wall = trimesh.creation.box(extents=(1.5, 8.0, 12.0))
+    left_wall.apply_translation((-5.25, 0.0, 0.0))
+    right_wall = trimesh.creation.box(extents=(1.5, 8.0, 12.0))
+    right_wall.apply_translation((5.25, 0.0, 0.0))
+    hollow = SimpleNamespace(mesh=trimesh.util.concatenate([left_wall, right_wall]), centroid_mm=np.zeros(3))
+    with rollout_trace.trace_step(tmp_path / "hollow_trace.jsonl", 0, 0) as tr:
+        hollow_gap = solid.solid_gap(hollow, hollow, np.eye(3), np.array([0.0, 0.0, 0.0], dtype=np.float64), 0.05)
+    assert hollow_gap is not None and hollow_gap < -0.05
+    assert tr is not None and tr.stats["solid_fast_witness_exits"] == 1
 
-def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+
+def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     """_pair_gap canonicalizes (a,b) and never caches press-fit, None, near-boundary, or near-gate stud."""
     import sys
     import types
@@ -80,6 +93,15 @@ def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.Mo
     b_s = AssemblyPartState(1, "b", 1, np.array([58.0, 0.0, -30.0], dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([16.0, 9.6, 16.0], dtype=np.float32))
     ver._pair_gap(a_s, b_s, part_to_obbs(a_s), part_to_obbs(b_s), exact_depth=False)
     assert calls == [(0, 1)]
+
+    # Exact-depth cache hits are also counted via rel_se3_pair_cache_hits
+    from creator_base import rollout_trace
+
+    with rollout_trace.trace_step(tmp_path / "cache_trace.jsonl", 0, 0) as tr:
+        ver._pair_gap(a, b, ba, bb, exact_depth=True)
+        ver._pair_gap(b, a, bb, ba, exact_depth=True)
+    assert len(calls) == 2
+    assert tr is not None and tr.stats["rel_se3_pair_cache_hits"] == 1
 
     # Guarded non-cacheable cases must always re-invoke inspect_mating_gap
     for payload in [

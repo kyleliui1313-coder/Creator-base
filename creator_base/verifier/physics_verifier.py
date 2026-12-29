@@ -374,6 +374,10 @@ class PhysicsVerifier:
                     if _is_safe_to_cache(info):
                         self._mesh_gaps[exact_key] = info
                         self._mesh_gaps[fast_key] = info
+                else:
+                    from creator_base.rollout_trace import count as _trace_count
+
+                    _trace_count("rel_se3_pair_cache_hits")
             else:
                 info = self._mesh_gaps.get(fast_key) or self._mesh_gaps.get(exact_key)
                 if info is None:
