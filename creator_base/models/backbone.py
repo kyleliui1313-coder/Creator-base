@@ -119,6 +119,15 @@ class RecurrentUnifiedBackbone(nn.Module):
         nn.init.zeros_(self.world_pose_proj.weight)
         nn.init.zeros_(self.world_pose_proj.bias)
 
+        # Zero-initialized 3D->2D lifted high-res visual residual (~201K params, <40M budget).
+        # Exactly 0.0 at init & in blind-box/wild-camera mode so Stage 1B checkpoints load with
+        # zero step-0 drift, while directly injecting pixel-aligned 40x40 features into local_tokens.
+        self.vis_lift_norm = RMSNorm(c.d_model)
+        with torch.random.fork_rng(devices=[]):
+            self.vis_lift_proj = nn.Linear(c.d_model, c.d_model)
+            nn.init.zeros_(self.vis_lift_proj.weight)
+            nn.init.zeros_(self.vis_lift_proj.bias)
+
         # Global macro-block aggregator (64 super-tokens, ~0.8M)
         self.macro_aggregator = GlobalMacroBlockAggregator(
             d_model=c.d_model,
@@ -177,6 +186,8 @@ class RecurrentUnifiedBackbone(nn.Module):
         local_mask: torch.Tensor,
         local_pos_mm: torch.Tensor | None = None,
         local_quat_xyzw: torch.Tensor | None = None,
+        local_vis_feat: torch.Tensor | None = None,
+        local_vis_mask: torch.Tensor | None = None,
         mode_id: torch.Tensor | None = None,
         style_latent: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -202,6 +213,11 @@ class RecurrentUnifiedBackbone(nn.Module):
                 [local_pos_mm / float(PHYSICAL_SCALE_MM), rot6d], dim=-1
             ).to(dtype=local_toks.dtype)
             local_toks = local_toks + self.world_pose_proj(pose_feat)
+        if local_vis_feat is not None and local_e_part.shape[1] > 0:
+            lifted = self.vis_lift_proj(self.vis_lift_norm(local_vis_feat.to(dtype=local_toks.dtype)))
+            if local_vis_mask is not None:
+                lifted = lifted * local_vis_mask.to(device=lifted.device, dtype=lifted.dtype).unsqueeze(-1)
+            local_toks = local_toks + lifted
 
         seq = torch.cat([vis, mode_toks, macro_toks, local_toks], dim=1)
 
@@ -273,6 +289,8 @@ class RecurrentUnifiedBackbone(nn.Module):
         local_quat_xyzw: torch.Tensor,
         local_mask: torch.Tensor,
         local_contact_types: torch.Tensor | None = None,
+        local_vis_feat: torch.Tensor | None = None,
+        local_vis_mask: torch.Tensor | None = None,
         mode_id: torch.Tensor | None = None,
         style_latent: torch.Tensor | None = None,
         num_loops: int | None = None,
@@ -297,6 +315,8 @@ class RecurrentUnifiedBackbone(nn.Module):
             local_mask=local_mask,
             local_pos_mm=local_pos_mm,
             local_quat_xyzw=local_quat_xyzw,
+            local_vis_feat=local_vis_feat,
+            local_vis_mask=local_vis_mask,
             mode_id=mode_id,
             style_latent=style_latent,
         )

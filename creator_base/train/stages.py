@@ -147,6 +147,8 @@ class StageTrainConfig:
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     label_smoothing: float = 0.0
+    proj_weight: float = 0.3
+    vis_aux_weight: float = 0.5
     image_aug: bool = False
     image_aug_brightness: float = 0.20
     image_aug_contrast: float = 0.20
@@ -526,11 +528,15 @@ class Stage2VisionSFTTrainer:
             self.model.stage0_aux.eval()
 
         if adapter_warmup:
-            # Phase 1: align vision adapters, foveation, world_pose_proj, mode_tokens_bank, and proj_2d3d_aux first
+            # Phase 1: align vision adapters, foveation, world_pose_proj, vis_lift, mode_tokens_bank, and aux heads
             self.model.vision_stem.backbone.freeze_shallow(num_stages=4)
             for p in self.model.backbone.parameters():
                 p.requires_grad = False
             for p in self.model.backbone.world_pose_proj.parameters():
+                p.requires_grad = True
+            for p in self.model.backbone.vis_lift_norm.parameters():
+                p.requires_grad = True
+            for p in self.model.backbone.vis_lift_proj.parameters():
                 p.requires_grad = True
             self.model.backbone.mode_tokens_bank.requires_grad = True
             for p in self.model.heads.parameters():
@@ -591,7 +597,14 @@ class Stage2VisionSFTTrainer:
         if not isinstance(sd, dict) or "stage2_cfg" in raw:
             raise ValueError("Expected a Stage 1 model checkpoint")
         expected = self.model.state_dict()
-        optional = ("stage0_aux.", "proj_2d3d_aux.", "backbone.world_pose_proj.")
+        optional = (
+            "stage0_aux.",
+            "proj_2d3d_aux.",
+            "vision_aux.",
+            "backbone.world_pose_proj.",
+            "backbone.vis_lift_norm.",
+            "backbone.vis_lift_proj.",
+        )
         skip = ("vision_stem.backbone.",) if preserve_vision_backbone else ()
         filtered = {k: v for k, v in sd.items() if not k.startswith(skip)}
         missing = [k for k in expected if not k.startswith(optional + skip) and k not in filtered]
@@ -762,6 +775,10 @@ class Stage2VisionSFTTrainer:
                 p.requires_grad = False
             for p in self.model.backbone.world_pose_proj.parameters():
                 p.requires_grad = True
+            for p in self.model.backbone.vis_lift_norm.parameters():
+                p.requires_grad = True
+            for p in self.model.backbone.vis_lift_proj.parameters():
+                p.requires_grad = True
             self.model.backbone.mode_tokens_bank.requires_grad = True
             for p in self.model.heads.parameters():
                 p.requires_grad = False
@@ -847,7 +864,16 @@ class Stage2VisionSFTTrainer:
         sd = raw["model"] if isinstance(raw, dict) and "model" in raw else raw
         if restore_training_state and not (raw.get("optimizer") and raw.get("selection")):
             raise ValueError("Stage 2 resume requires optimizer and original no-image baseline")
-        res = self.model.load_state_dict(sd, strict=True)
+        opt_new_prefixes = ("backbone.vis_lift_norm.", "backbone.vis_lift_proj.", "vision_aux.")
+        expected = self.model.state_dict()
+        missing_non_opt = [
+            k for k in expected if k not in sd and not k.startswith(opt_new_prefixes)
+        ]
+        unexpected_keys = [k for k in sd if k not in expected]
+        if missing_non_opt or unexpected_keys:
+            res = self.model.load_state_dict(sd, strict=True)
+        else:
+            res = self.model.load_state_dict(sd, strict=False)
         phase = str(raw.get("phase", "")) if isinstance(raw, dict) else ""
 
         if restore_training_state and isinstance(raw, dict):
@@ -894,6 +920,11 @@ class Stage2VisionSFTTrainer:
                 use_scaler = bool(self.cfg.fp16 and not self.cfg.bf16 and self.device.type == "cuda")
                 self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
             else:
+                if res.missing_keys:
+                    raise ValueError(
+                        f"Checkpoint is missing new Stage 2 architecture keys ({res.missing_keys[:4]}...); "
+                        "pass --reset-optimizer-on-resume to initialize fresh optimizer states for them"
+                    )
                 self._align_optimizer_layout_for_state(
                     raw["optimizer"],
                     phase=phase,
@@ -1073,13 +1104,23 @@ class Stage2VisionSFTTrainer:
                 vision_drop_mask=None if all_dropped else drop_mask,
             )
 
-            # Never supervise 2D-3D projection on samples whose image was dropped for blind-box mode!
+            # Never supervise 2D-3D projection or pure-vision aux on samples whose image was dropped!
             apply_proj = not all_dropped
             t_proj_uv = _to_device(batch.get("target_proj_uv"), self.device) if apply_proj else None
             t_proj_vis = _to_device(batch.get("target_proj_vis"), self.device) if apply_proj else None
             if t_proj_vis is not None and drop_mask is not None and bool(drop_mask.any()):
                 t_proj_vis = t_proj_vis.clone()
                 t_proj_vis[drop_mask] = -1.0
+
+            vis_aux_valid = (
+                (~drop_mask)
+                if (apply_proj and drop_mask is not None)
+                else (
+                    torch.ones(B, dtype=torch.bool, device=self.device)
+                    if apply_proj
+                    else torch.zeros(B, dtype=torch.bool, device=self.device)
+                )
+            )
 
             bd = assembly_decision_loss(
                 actions=step_out.actions,
@@ -1104,7 +1145,21 @@ class Stage2VisionSFTTrainer:
                 local_mask=local_mask,
                 parent_anchor_mask=_to_device(batch.get("parent_anchor_mask"), self.device),
                 child_anchor_mask=_to_device(batch.get("child_anchor_mask"), self.device),
+                proj_weight=self.cfg.proj_weight,
                 label_smoothing=self.cfg.label_smoothing,
+                vision_aux=step_out.vision_aux if apply_proj else None,
+                target_vis_bow=_to_device(batch.get("target_vis_bow"), self.device) if apply_proj else None,
+                target_vis_color_hist=_to_device(batch.get("target_vis_color_hist"), self.device)
+                if apply_proj
+                else None,
+                target_vis_bbox_mm=_to_device(batch.get("target_vis_bbox_mm"), self.device)
+                if apply_proj
+                else None,
+                vis_aux_valid_mask=vis_aux_valid if apply_proj else None,
+                vis_aux_label_valid_mask=_to_device(batch.get("target_vis_labels_valid"), self.device)
+                if apply_proj
+                else None,
+                vis_aux_weight=self.cfg.vis_aux_weight,
             )
             scaled_loss = bd.total / float(accum)
 

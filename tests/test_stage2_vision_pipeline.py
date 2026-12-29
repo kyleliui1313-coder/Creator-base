@@ -590,6 +590,17 @@ def test_stage2_end_to_end_prep_train_visual_lift_and_engine_assemble(tmp_path: 
     assert "val_noimg_local_to_vis_attn" in history[1] and 0.0 <= history[1]["val_noimg_local_to_vis_attn"] <= 1.0
     assert "val_lift_color_acc" in history[1] and np.isfinite(history[1]["val_lift_color_acc"])
     assert "val_lift_local_to_vis_attn" in history[1] and np.isfinite(history[1]["val_lift_local_to_vis_attn"])
+    assert "val_vis_dom_color_acc" in history[1] and 0.0 <= history[1]["val_vis_dom_color_acc"] <= 1.0
+    assert "val_vis_color_l1" in history[1] and np.isfinite(history[1]["val_vis_color_l1"])
+    assert "val_vis_bbox_mae_mm" in history[1] and np.isfinite(history[1]["val_vis_bbox_mae_mm"])
+    assert "val_vis_bow_recall20" in history[1] and 0.0 <= history[1]["val_vis_bow_recall20"] <= 1.0
+    # Verify real frontier anchor_uv and pure-vision set targets are emitted by dataset
+    sample_val = ds_val[0]
+    assert "anchor_uv" in sample_val and sample_val["anchor_uv"].shape == (4, 2)
+    assert bool((sample_val["anchor_uv"].abs() <= 1.0 + 1e-5).any())
+    assert abs(float(sample_val["target_vis_color_hist"].sum()) - 1.0) < 1e-5
+    assert float(sample_val["target_vis_bow"].sum()) >= 1.0
+    assert sample_val["target_vis_bbox_mm"].shape == (3,)
     # Ensure eval-only attention probes are cleanly disabled after evaluate_stage2_loader
     assert all(blk.attn._record_attn_vis_len == 0 for blk in model.backbone.coda)
     assert (run_dir / "best_stage2.pt").is_file()
@@ -1104,3 +1115,421 @@ def test_stage2_legacy_v1_resume_overrides_hparams_and_reanchors_warmup(tmp_path
     assert len(oneshot_trainer.optimizer.muon.state) > 0
     for g in oneshot_trainer.optimizer.muon.param_groups:
         assert abs(g["base_lr"] - 8e-4) < 1e-12
+
+
+def test_project_points_to_ndc_torch_parity_and_3d2d_feature_lifting() -> None:
+    """Verify exact PyTorch 3D->2D projection, SE(3) invariance, 40x40 lifting, and zero-init residual."""
+    from creator_base.vision.renderer import project_points_to_ndc_torch
+
+    front = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(-25.0, 10.0, 0.0), name="left_part")
+    back = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(25.0, 10.0, 0.0), name="right_part")
+    centers = np.array([[-25.0, 10.0, 0.0], [25.0, 10.0, 0.0]], dtype=np.float32)
+    renders = render_assembly_multiview(
+        [front, back], [(200, 30, 30), (30, 60, 200)], centers, num_views=4, width=640, height=640
+    )
+    cam_np = np.stack([r.camera_params for r in renders], axis=0)  # [4, 16]
+
+    pts_t = torch.from_numpy(centers).unsqueeze(0)        # [1, 2, 3]
+    cam_t = torch.from_numpy(cam_np).unsqueeze(0)         # [1, 4, 16]
+    uv_t, in_view_t, depth_t = project_points_to_ndc_torch(pts_t, cam_t, image_size=640)
+    assert uv_t.shape == (1, 4, 2, 2)
+    assert bool(in_view_t.all())
+    assert bool((depth_t > 10.0).all())
+
+    # Numerical parity against NumPy decode_camera_params_16d
+    for v in range(4):
+        R_c, t_c, fx, fy, cx, cy = decode_camera_params_16d(cam_np[v], width=640, height=640)
+        p_c = (R_c @ centers.T).T + t_c[None, :]
+        u_np = 2.0 * (fx * (p_c[:, 0] / p_c[:, 2]) + cx) / 639.0 - 1.0
+        v_np = 2.0 * (fy * (p_c[:, 1] / p_c[:, 2]) + cy) / 639.0 - 1.0
+        ref = np.stack([u_np, v_np], axis=-1)
+        assert np.allclose(uv_t[0, v].numpy(), ref, atol=1e-4)
+
+    # Exact SE(3) invariance of projected NDC coordinates
+    rad = np.deg2rad(90.0)
+    Rw = np.array([[np.cos(rad), 0.0, np.sin(rad)], [0.0, 1.0, 0.0], [-np.sin(rad), 0.0, np.cos(rad)]], dtype=np.float32)
+    tw = np.array([15.0, 0.0, -12.0], dtype=np.float32)
+    pts_aug = torch.from_numpy((Rw @ centers.T).T + tw[None, :]).unsqueeze(0)
+    cam_aug = torch.from_numpy(transform_camera_params_se3(cam_np, Rw, tw)).unsqueeze(0)
+    uv_aug, in_aug, _ = project_points_to_ndc_torch(pts_aug, cam_aug, image_size=640)
+    assert torch.allclose(uv_t, uv_aug, atol=1e-4)
+    assert torch.equal(in_view_t, in_aug)
+
+    # Wild (all-zero) camera masks out lifting cleanly -> exact zeros
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    d = cfg.backbone.d_model
+    # Build a 3D-consistent 40x40 feature map from the actual 4-view RGB renders (red left brick, blue right brick)
+    rgb_4v = torch.stack(
+        [torch.from_numpy(r.rgb).permute(2, 0, 1).float() / 255.0 for r in renders], dim=0
+    )  # [4, 3, 640, 640]
+    rgb_40 = torch.nn.functional.interpolate(rgb_4v, size=(40, 40), mode="bilinear", align_corners=False)
+    f40 = torch.zeros(1, 4, d, 40, 40)
+    f40[0, :, :3] = rgb_40
+    lmask = torch.tensor([[True, True]])
+    lifted, vmask = model.vision_stem.lift_local_features_from_pyramid(f40, pts_t, cam_t, lmask, image_size=640)
+    assert bool(vmask.all())
+    # Left brick (-25, 10, 0) is RED (R > B); right brick (+25, 10, 0) is BLUE (B > R) across all 4 orbit views!
+    assert float(lifted[0, 0, 0]) > float(lifted[0, 0, 2]) + 0.15
+    assert float(lifted[0, 1, 2]) > float(lifted[0, 1, 0]) + 0.15
+    assert not torch.allclose(lifted[0, 0, :3], lifted[0, 1, :3], atol=0.1)
+
+    lifted_wild, vmask_wild = model.vision_stem.lift_local_features_from_pyramid(
+        f40, pts_t, torch.zeros_like(cam_t), lmask, image_size=640
+    )
+    assert not bool(vmask_wild.any())
+    assert float(lifted_wild.abs().max()) == 0.0
+
+    # Zero-initialized vis_lift_proj guarantees bit-exact Stage 1B init parity & non-zero backward gradients
+    vis_tok = torch.randn(1, 136, d)
+    macro_e = torch.randn(1, 4, d)
+    macro_m = torch.randn(1, 4, cfg.backbone.macro_meta_dim)
+    macro_mask = torch.ones(1, 4, dtype=torch.bool)
+    local_e = torch.randn(1, 2, d)
+    local_m = torch.randn(1, 2, cfg.backbone.part_meta_dim)
+    seq_base, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, lmask
+    )
+    seq_lift, _ = model.backbone.assemble_input_sequence(
+        vis_tok, macro_e, macro_m, macro_mask, local_e, local_m, lmask,
+        local_vis_feat=lifted, local_vis_mask=vmask,
+    )
+    assert torch.allclose(seq_base, seq_lift, atol=1e-7)
+    (seq_lift ** 2).mean().backward()
+    assert model.backbone.vis_lift_proj.weight.grad is not None
+    assert float(model.backbone.vis_lift_proj.weight.grad.abs().sum()) > 0.0
+
+
+def test_pure_vision_aux_heads_zero_inference_cost_and_gradient_flow(tmp_path: Path) -> None:
+    """Verify PureVisionAuxHeads adds 0 inference params, takes zero 3D prefix, and drives VisionStem grads."""
+    from creator_base.train.losses import assembly_decision_loss
+
+    cfg = Creator2Config.from_yaml("configs/creator2_40m.yaml")
+    m_infer = Creator2Model(cfg, include_aux_heads=False)
+    m_train = Creator2Model(cfg, include_aux_heads=True)
+    # Exact 0 inference parameters from vision_aux; total inference stays strictly <= 40M
+    assert m_infer.parameter_summary()["total_inference"] == m_train.parameter_summary()["total_inference"]
+    assert m_infer.parameter_summary()["total_inference"] <= 40.0e6
+    assert m_train.vision_aux is not None and m_infer.vision_aux is None
+
+    # Forward + pure-vision aux loss delivers clean gradients into vision_stem & vision_aux
+    B, V_vocab = 2, 16
+    e_vocab = torch.randn(V_vocab, cfg.backbone.d_model)
+    vis_tokens = torch.randn(B, 136, cfg.backbone.d_model, requires_grad=True)
+    vaux_out = m_train.vision_aux(vis_tokens, e_vocab=e_vocab)
+    assert vaux_out.bow_logits is not None and vaux_out.bow_logits.shape == (B, V_vocab)
+    assert vaux_out.color_hist_logits.shape == (B, 8)
+    assert vaux_out.bbox_extents_scaled.shape == (B, 3)
+    assert bool((vaux_out.bbox_extents_scaled > 0.0).all())
+
+    # Feed dummy actions + vision_aux into assembly_decision_loss with 1 dropped sample
+    dummy_act = m_train.heads(
+        summary_token=torch.randn(B, cfg.backbone.d_model),
+        macro_tokens=torch.randn(B, 4, cfg.backbone.d_model),
+        local_tokens=torch.randn(B, 3, cfg.backbone.d_model),
+        macro_mask=torch.ones(B, 4, dtype=torch.bool),
+        local_mask=torch.ones(B, 3, dtype=torch.bool),
+        e_vocab=e_vocab,
+    )
+    t_bow = torch.zeros(B, V_vocab)
+    t_bow[:, :3] = 1.0
+    t_col = torch.full((B, 8), 1.0 / 8.0)
+    t_bb = torch.tensor([[80.0, 40.0, 32.0], [120.0, 60.0, 48.0]])
+    bd = assembly_decision_loss(
+        actions=dummy_act,
+        target_focus_idx=torch.zeros(B, dtype=torch.long),
+        target_op=torch.zeros(B, dtype=torch.long),
+        vision_aux=vaux_out,
+        target_vis_bow=t_bow,
+        target_vis_color_hist=t_col,
+        target_vis_bbox_mm=t_bb,
+        vis_aux_valid_mask=torch.tensor([True, False]),
+        vis_aux_weight=0.5,
+    )
+    for k in ("vis_bow_bce", "vis_color_kl", "vis_bbox_l1", "vis_aux"):
+        assert k in bd.terms and np.isfinite(bd.terms[k])
+    bd.total.backward()
+    assert vis_tokens.grad is not None
+    # Sample 0 (valid) got non-zero vision grad; sample 1 (vision-dropped) got exact zero!
+    assert float(vis_tokens.grad[0].abs().sum()) > 0.0
+    assert float(vis_tokens.grad[1].abs().sum()) == 0.0
+
+    # Upgrading from an older pre-PR30 Stage 2 checkpoint (missing vis_lift & vision_aux) works with reset_optimizer=True
+    s2 = Stage2VisionSFTTrainer(m_train, StageTrainConfig(device="cpu", freeze_mesh2token=True), adapter_warmup=True)
+    old_ckpt = tmp_path / "pre_pr30_stage2.pt"
+    sel = {"baseline": {"focus_acc": 0.3, "vocab_top1": 0.2, "pair_top1": 0.2}, "best_visual": 0.2, "max_noimg_drop": 0.02}
+    s2.save_checkpoint(old_ckpt, epoch=1, phase="warmup", global_step=100, best_score=0.2, selection=sel)
+    raw = torch.load(old_ckpt, map_location="cpu", weights_only=False)
+    raw["model"] = {
+        k: v for k, v in raw["model"].items()
+        if not k.startswith(("backbone.vis_lift_norm.", "backbone.vis_lift_proj.", "vision_aux."))
+    }
+    torch.save(raw, old_ckpt)
+
+    m_new = Creator2Model(cfg, include_aux_heads=True)
+    s2_new = Stage2VisionSFTTrainer(m_new, StageTrainConfig(device="cpu", freeze_mesh2token=True), adapter_warmup=True)
+    rep = s2_new.load_checkpoint(old_ckpt, restore_training_state=True, reset_optimizer=True)
+    assert rep["loaded_model"] is True and rep["reset_optimizer"] is True
+    assert any(k.startswith("backbone.vis_lift_proj.") for k in rep["missing"])
+    assert any(k.startswith("vision_aux.") for k in rep["missing"])
+
+
+def test_pure_vision_aux_heads_strict_3d_context_independence() -> None:
+    """Holding images & camera fixed while shifting 3D local parts (+30 mm) must change vision_aux by 0.0."""
+    torch.manual_seed(99)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True).eval()
+    d = cfg.backbone.d_model
+    B, M, L, V_vocab = 2, 4, 6, 16
+
+    front = make_box_mesh(size_mm=(20.0, 20.0, 20.0), center_mm=(0.0, 10.0, 0.0), name="box")
+    renders = render_assembly_multiview(
+        [front], [(200, 30, 30)], np.array([[0.0, 10.0, 0.0]], dtype=np.float32), num_views=4, width=160, height=160
+    )
+    cam4 = torch.from_numpy(np.stack([r.camera_params for r in renders], axis=0)).unsqueeze(0).expand(B, 4, 16).clone()
+    imgs = torch.randn(B, 4, 3, 160, 160)
+    e_vocab = torch.randn(V_vocab, d)
+
+    macro_e = torch.randn(B, M, d)
+    macro_m = torch.randn(B, M, cfg.backbone.macro_meta_dim)
+    macro_mask = torch.ones(B, M, dtype=torch.bool)
+    local_e_a = torch.randn(B, L, d)
+    local_m = torch.randn(B, L, cfg.backbone.part_meta_dim)
+    local_pos_a = torch.randn(B, L, 3) * 15.0
+    local_quat = torch.tensor([0.0, 0.0, 0.0, 1.0]).view(1, 1, 4).expand(B, L, 4).clone()
+    local_mask = torch.ones(B, L, dtype=torch.bool)
+
+    # Perturbed 3D assembly state: +30 mm translation AND completely different local part embeddings!
+    local_pos_b = local_pos_a + 30.0
+    local_e_b = torch.randn(B, L, d)
+
+    with torch.no_grad():
+        out_a = model.forward_step(
+            macro_e_part=macro_e, macro_meta=macro_m, macro_mask=macro_mask,
+            local_e_part=local_e_a, local_meta=local_m, local_pos_mm=local_pos_a,
+            local_quat_xyzw=local_quat, local_mask=local_mask, e_vocab=e_vocab,
+            images=imgs, camera_params=cam4, num_loops=1,
+        )
+        out_b = model.forward_step(
+            macro_e_part=macro_e, macro_meta=macro_m, macro_mask=macro_mask,
+            local_e_part=local_e_b, local_meta=local_m, local_pos_mm=local_pos_b,
+            local_quat_xyzw=local_quat, local_mask=local_mask, e_vocab=e_vocab,
+            images=imgs, camera_params=cam4, num_loops=1,
+        )
+    assert out_a.vision_aux is not None and out_b.vision_aux is not None
+    assert torch.allclose(out_a.vision_aux.bow_logits, out_b.vision_aux.bow_logits, atol=1e-6)
+    assert torch.allclose(out_a.vision_aux.color_hist_logits, out_b.vision_aux.color_hist_logits, atol=1e-6)
+    assert torch.allclose(out_a.vision_aux.bbox_extents_scaled, out_b.vision_aux.bbox_extents_scaled, atol=1e-6)
+
+
+def test_stage2_vision_aux_labels_complete_across_omr_and_skipped_steps(tmp_path: Path) -> None:
+    """Verify BoW & color labels capture ALL parts from full OMR and from skipped-step legacy history."""
+    from torch.utils.data import DataLoader
+    from creator_base.train.stage1 import Stage1SequenceDataset
+    from creator_base.train.stage2 import evaluate_stage2_loader
+
+    s1_dir, omr_dir, ldraw_dir, _ = _make_tiny_stage1_and_omr_workspace(tmp_path)
+    vis_dir = tmp_path / "vis_cache"
+    prepare_stage2_vision_cache(
+        stage1_data_dir=s1_dir, omr_dir=omr_dir, out_dir=vis_dir, ldraw_dir=ldraw_dir,
+        num_views=4, image_size=64, jpeg_quality=85,
+    )
+    shared_bank = Stage1PartBank.load(s1_dir / "part_bank.pt")
+    vmeta = torch.load(vis_dir / "views_meta.pt", map_location="cpu", weights_only=False)
+    # 1) Full OMR part_vocab_idx and part_color_role are persisted in views_meta.pt
+    for sid, vm in vmeta.items():
+        assert "part_vocab_idx" in vm and len(vm["part_vocab_idx"]) == vm["num_parts"]
+        assert "part_color_role" in vm and len(vm["part_color_role"]) == vm["num_parts"]
+
+    # 2) Strip them to test legacy views_meta.pt + resume backfill (0 re-render)
+    for vm in vmeta.values():
+        vm.pop("part_vocab_idx", None)
+        vm.pop("part_color_role", None)
+    torch.save(vmeta, vis_dir / "views_meta.pt")
+    bf_meta = prepare_stage2_vision_cache(
+        stage1_data_dir=s1_dir, omr_dir=omr_dir, out_dir=vis_dir, ldraw_dir=ldraw_dir,
+        num_views=4, image_size=64, jpeg_quality=85, resume=True,
+    )
+    assert bf_meta["rendered_new"] == 0 and bf_meta["reused"] == 4
+    vmeta_bf = torch.load(vis_dir / "views_meta.pt", map_location="cpu", weights_only=False)
+    for vm in vmeta_bf.values():
+        assert "part_vocab_idx" in vm and "part_color_role" in vm
+
+    # 3) Legacy fallback (without part_vocab_idx in views_meta): inject a skipped-step part that ONLY
+    #    appears in a later step's prior_vocab_idx/prior_color_role (never in step 0 or child_vocab_idx!)
+    base_ds = Stage1SequenceDataset(s1_dir, split="train", part_bank=shared_bank, max_local_parts=8)
+    vmeta_legacy = {sid: {k: v for k, v in vm.items() if k not in ("part_vocab_idx", "part_color_role")}
+                    for sid, vm in vmeta_bf.items()}
+    # Expand part_bank with 1 extra synthetic vocab index (idx=2) that appears only in step 1's prior history
+    extra_e = torch.cat([shared_bank.e_vocab, torch.zeros(1, shared_bank.e_vocab.shape[1])], dim=0)
+    shared_bank.e_vocab = extra_e
+    sid0 = str(base_ds.steps[0]["set_id"])
+    later_recs = [r for r in base_ds.steps if str(r["set_id"]) == sid0]
+    assert len(later_recs) >= 2
+    # Inject vocab_idx=2, color_role=5 at unique step_index=999 into the second step's prior history ONLY
+    r1 = later_recs[1]
+    r1["prior_vocab_idx"] = np.append(r1["prior_vocab_idx"], 2)
+    r1["prior_color_role"] = np.append(r1["prior_color_role"], 5)
+    r1["prior_step"] = np.append(r1["prior_step"], 999)
+
+    ds_legacy = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, base_dataset=base_ds, max_local_parts=8,
+    )
+    assert ds_legacy.has_complete_vision_labels is False
+    assert sid0 in ds_legacy.missing_vision_label_sets
+    bow_idx, col_hist, _ = ds_legacy._set_vision_targets[sid0]
+    assert 2 in set(bow_idx.tolist())  # Fallback target table still captures skipped-step history
+    assert float(col_hist[5]) > 0.0
+    assert abs(float(col_hist.sum()) - 1.0) < 1e-6
+
+    # 4) Legacy caches must NEVER silently supervise BoW/color aux losses:
+    #    - target_vis_labels_valid is False
+    #    - train_step and evaluate_stage2_loader strictly mask out vis_bow_bce & vis_color_kl
+    #    - fit_stage2 fails fast with ValueError when vis_aux_weight > 0 (and allows vis_aux_weight == 0)
+    leg_item = ds_legacy[0]
+    assert bool(leg_item["target_vis_labels_valid"].item()) is False
+
+    # Restore original part_bank e_vocab length for model compatibility
+    shared_bank.e_vocab = shared_bank.e_vocab[:-1]
+    ds_legacy_train = Stage2VisionDataset(
+        s1_dir, vis_dir, split="train", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, max_local_parts=8,
+    )
+    ds_legacy_val = Stage2VisionDataset(
+        s1_dir, vis_dir, split="val", num_views=4, image_size=64,
+        part_bank=shared_bank, views_meta=vmeta_legacy, max_local_parts=8,
+    )
+    collate_fn = lambda items: collate_stage2_batch(items, e_vocab=shared_bank.e_vocab)
+    leg_train_loader = DataLoader(ds_legacy_train, batch_size=2, shuffle=False, collate_fn=collate_fn)
+    leg_val_loader = DataLoader(ds_legacy_val, batch_size=2, shuffle=False, collate_fn=collate_fn)
+
+    cfg = Creator2Config()
+    model = Creator2Model(cfg, include_aux_heads=True)
+    trainer_on = Stage2VisionSFTTrainer(
+        model, StageTrainConfig(device="cpu", vis_aux_weight=0.5, vision_drop_prob=0.0), adapter_warmup=True
+    )
+    batch = next(iter(leg_train_loader))
+    bd = trainer_on.train_step(batch, num_loops=1, vision_drop_prob_override=0.0)
+    assert "vis_bow_bce" not in bd.terms and "vis_color_kl" not in bd.terms
+    assert "vis_bbox_l1" in bd.terms  # part_pos_mm is complete OMR even in legacy views_meta.pt
+    eval_m = evaluate_stage2_loader(trainer_on, leg_val_loader, num_loops=1, prefix="val")
+    assert "val_vis_bow_bce" not in eval_m and "val_vis_color_kl" not in eval_m
+    assert "val_vis_bow_f1" not in eval_m and "val_vis_dom_color_acc" not in eval_m
+
+    with pytest.raises(ValueError, match="prep-stage2"):
+        fit_stage2(
+            trainer_on, leg_train_loader, val_loader=leg_val_loader,
+            warmup_epochs=1, joint_epochs=0, num_loops=1, max_train_batches=1, val_max_batches=1,
+        )
+
+    # With vis_aux_weight=0.0, legacy cache is explicitly allowed
+    trainer_off = Stage2VisionSFTTrainer(
+        model, StageTrainConfig(device="cpu", vis_aux_weight=0.0, vision_drop_prob=0.0), adapter_warmup=True
+    )
+    hist = fit_stage2(
+        trainer_off, leg_train_loader, val_loader=leg_val_loader,
+        warmup_epochs=1, joint_epochs=0, num_loops=1, max_train_batches=1, val_max_batches=1,
+    )
+    assert len(hist) == 1
+
+
+def test_frontier_anchor_uv_uses_chronological_placement_order_across_paths() -> None:
+    """Same-STEP ties, submodel step resets, and truncated windows must all anchor on the true last placed part."""
+    from creator_base.context.multiscale_window import AssemblyPartState, build_multiscale_context
+    from creator_base.inference.ort_backend import _compute_frontier_anchor_uv_np
+    from creator_base.vision.renderer import make_lookat_camera, project_points_to_ndc_torch
+
+    torch.manual_seed(123)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    d = cfg.backbone.d_model
+    e_vocab = torch.randn(8, d)
+
+    # Construct 10 chronologically placed parts where:
+    # - parts 0..4 share step_placed=5 (earlier parts in a multi-part STEP)
+    # - parts 5..8 share step_placed=9 (higher step counter from an earlier submodel!)
+    # - part 9 (the ACTUAL last placed part) has step_placed=1 (submodel reset!) and distinct position.
+    step_vals = [5, 5, 5, 5, 5, 9, 9, 9, 9, 1]
+    parts = [
+        AssemblyPartState(
+            instance_id=i,
+            part_id=f"p{i}",
+            vocab_index=i % 8,
+            pos_mm=np.array([(i - 4.5) * 10.0, 5.0 + i * 2.0, (i % 3 - 1) * 8.0], dtype=np.float32),
+            quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            bbox_size_mm=np.array([8.0, 9.6, 8.0], dtype=np.float32),
+            color_role=i % 8,
+            step_placed=step_vals[i],
+            grounded=(i == 0),
+        )
+        for i in range(10)
+    ]
+
+    # 1) Non-truncated window (N=10 <= 12) AND truncated window (N=10 > 6):
+    #    both must preserve strict ascending placement order with part 9 at the LAST valid slot!
+    ctx_full = build_multiscale_context(parts, e_vocab, max_local_parts=12, num_global_blocks=4, current_step=10)
+    assert list(ctx_full.local_indices) == list(range(10))
+    assert int(np.flatnonzero(ctx_full.local_mask[0].numpy())[-1]) == 9
+
+    ctx_trunc = build_multiscale_context(parts, e_vocab, max_local_parts=6, num_global_blocks=4, current_step=10)
+    assert np.all(np.diff(ctx_trunc.local_indices) > 0)
+    assert int(ctx_trunc.local_indices[-1]) == 9
+    assert np.allclose(ctx_trunc.local_pos_mm[0, 5].numpy(), parts[9].pos_mm, atol=1e-5)
+
+    # 2) Verify PyTorch forward_step(anchor_uv=None) and ORT _compute_frontier_anchor_uv_np BOTH anchor on part 9
+    cam = make_lookat_camera(
+        eye_mm=np.array([0.0, 80.0, 220.0], dtype=np.float32),
+        target_mm=np.array([0.0, 15.0, 0.0], dtype=np.float32),
+        fov_deg=40.0,
+        width=640,
+        height=640,
+    )
+    cam_t = torch.from_numpy(cam.params_16d()).view(1, 1, 16)
+    img = torch.randn(1, 3, 640, 640)
+
+    expected_uv_last, _, _ = project_points_to_ndc_torch(
+        torch.from_numpy(parts[9].pos_mm).view(1, 1, 3), cam_t, image_size=640
+    )
+    expected_uv_last = expected_uv_last[:, 0, 0, :]  # [1, 2]
+    wrong_uv_step9_first, _, _ = project_points_to_ndc_torch(
+        torch.from_numpy(parts[5].pos_mm).view(1, 1, 3), cam_t, image_size=640
+    )
+    wrong_uv_step9_first = wrong_uv_step9_first[:, 0, 0, :]  # [1, 2]
+
+    for ctx in (ctx_full, ctx_trunc):
+        ort_uv = _compute_frontier_anchor_uv_np(
+            local_pos_mm=ctx.local_pos_mm.numpy(),
+            local_mask=ctx.local_mask.numpy(),
+            camera_params=cam_t.numpy(),
+            local_meta=ctx.local_meta.numpy(),
+            image_size=640,
+        )
+        assert np.allclose(ort_uv, expected_uv_last.numpy(), atol=1e-5)
+        assert not np.allclose(ort_uv, wrong_uv_step9_first.numpy(), atol=1e-2)
+
+        with torch.no_grad():
+            pyr = model.vision_stem.encode_pyramid(img)
+            out_auto = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=None, num_loops=1,
+            )
+            out_last = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=expected_uv_last, num_loops=1,
+            )
+            out_wrong = model.forward_step(
+                macro_e_part=ctx.macro_e_part, macro_meta=ctx.macro_meta, macro_mask=ctx.macro_mask,
+                local_e_part=ctx.local_e_part, local_meta=ctx.local_meta,
+                local_pos_mm=ctx.local_pos_mm, local_quat_xyzw=ctx.local_quat_xyzw,
+                local_mask=ctx.local_mask, local_contact_types=ctx.local_contact_types,
+                e_vocab=e_vocab, cached_pyramid=pyr, camera_params=cam_t, anchor_uv=wrong_uv_step9_first, num_loops=1,
+            )
+        assert torch.allclose(out_auto.actions.vocab_logits, out_last.actions.vocab_logits, atol=1e-5)
+        assert float((out_auto.actions.vocab_logits - out_wrong.actions.vocab_logits).abs().max()) > 1e-4

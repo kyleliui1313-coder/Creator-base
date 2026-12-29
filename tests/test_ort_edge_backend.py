@@ -36,7 +36,7 @@ def test_ort_fp32_int8_end_to_end_parity_and_latency_breakdown(tmp_path):
     torch.manual_seed(42)
     cfg = Creator2Config()
     model = Creator2Model(cfg).eval()
-    assert model.parameter_summary()["total_inference"] == 39_007_765
+    assert model.parameter_summary()["total_inference"] == 39_209_365
 
     fp32_be = ORTCreator2Backend.from_model(
         model, tmp_path / "ort_bundle", precision="fp32", provider="cpu", local_parts_export_len=8
@@ -248,3 +248,94 @@ def test_ort_reuse_existing_invalidates_on_weight_change(tmp_path):
         )
     assert np.allclose(out_b_ort.actions.focus_logits.numpy(), out_b_pt.actions.focus_logits.numpy(), atol=1e-4)
     assert np.allclose(out_b_ort.actions.vocab_logits.numpy(), out_b_pt.actions.vocab_logits.numpy(), atol=1e-3)
+
+
+def test_ort_3d2d_lifting_and_auto_anchor_parity_all_four_conditions(tmp_path):
+    """Verify PyTorch <-> ORT FP32 parity (<1e-4) across valid camera, auto/manual anchor, and trained vis_lift."""
+    pytest.importorskip("onnxruntime")
+    from creator_base.vision.renderer import make_lookat_camera
+
+    torch.manual_seed(77)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+
+    # Build a real valid pinhole camera viewing placed 3D parts inside [-1, 1] NDC
+    cam_view = make_lookat_camera(
+        eye_mm=np.array([0.0, 60.0, 180.0], dtype=np.float32),
+        target_mm=np.array([0.0, 10.0, 0.0], dtype=np.float32),
+        fov_deg=40.0,
+        width=640,
+        height=640,
+    )
+    cam_16 = torch.from_numpy(cam_view.params_16d()).unsqueeze(0)  # [1, 16]
+    inp = make_benchmark_step_inputs(cfg, local_parts_len=8, vocab_size=32, seed=55)
+    # Place parts near the scene center so projection lands cleanly inside frame
+    local_pos = torch.from_numpy(inp["local_pos_mm"]) * 0.25
+    local_pos[..., 1] = local_pos[..., 1].abs() + 5.0
+    img = torch.from_numpy(inp["image_640"])
+    manual_anc = torch.tensor([[0.15, -0.10]], dtype=torch.float32)
+
+    def _run_pair(ort_be: ORTCreator2Backend, anc: torch.Tensor | None):
+        with torch.no_grad():
+            pyr = model.vision_stem.encode_pyramid(img)
+            out_pt = model.forward_step(
+                macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+                macro_meta=torch.from_numpy(inp["macro_meta"]),
+                macro_mask=torch.from_numpy(inp["macro_mask"]),
+                local_e_part=torch.from_numpy(inp["local_e_part"]),
+                local_meta=torch.from_numpy(inp["local_meta"]),
+                local_pos_mm=local_pos,
+                local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+                local_mask=torch.from_numpy(inp["local_mask"]),
+                local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+                e_vocab=torch.from_numpy(inp["e_vocab"]),
+                cached_pyramid=pyr,
+                camera_params=cam_16.unsqueeze(1),
+                anchor_uv=anc,
+                mode_id=torch.from_numpy(inp["mode_id"]),
+                num_loops=2,
+            )
+            out_ort = ort_be.forward_step(
+                macro_e_part=torch.from_numpy(inp["macro_e_part"]),
+                macro_meta=torch.from_numpy(inp["macro_meta"]),
+                macro_mask=torch.from_numpy(inp["macro_mask"]),
+                local_e_part=torch.from_numpy(inp["local_e_part"]),
+                local_meta=torch.from_numpy(inp["local_meta"]),
+                local_pos_mm=local_pos,
+                local_quat_xyzw=torch.from_numpy(inp["local_quat_xyzw"]),
+                local_mask=torch.from_numpy(inp["local_mask"]),
+                local_contact_types=torch.from_numpy(inp["local_contact_types"]),
+                e_vocab=torch.from_numpy(inp["e_vocab"]),
+                cached_pyramid=pyr,
+                camera_params=cam_16.unsqueeze(1),
+                anchor_uv=anc,
+                mode_id=torch.from_numpy(inp["mode_id"]),
+                num_loops=2,
+            )
+        return out_pt, out_ort
+
+    # Conditions 1 & 2: zero-init vis_lift_proj with manual anchor and auto frontier anchor
+    ort_zero = ORTCreator2Backend.from_model(
+        model, tmp_path / "ort_zero", precision="fp32", provider="cpu", local_parts_export_len=8
+    )
+    pt_z_man, ort_z_man = _run_pair(ort_zero, manual_anc)
+    pt_z_auto, ort_z_auto = _run_pair(ort_zero, None)
+    assert float(np.max(np.abs(ort_z_man.actions.vocab_logits.numpy() - pt_z_man.actions.vocab_logits.numpy()))) < 1e-4
+    assert float(np.max(np.abs(ort_z_auto.actions.vocab_logits.numpy() - pt_z_auto.actions.vocab_logits.numpy()))) < 1e-4
+
+    # Conditions 3 & 4: simulate trained non-zero vis_lift_proj weights (manual & auto anchor)
+    with torch.no_grad():
+        torch.manual_seed(321)
+        model.backbone.vis_lift_proj.weight.normal_(0.0, 0.05)
+        model.backbone.vis_lift_proj.bias.normal_(0.0, 0.01)
+    ort_trained = ORTCreator2Backend.from_model(
+        model, tmp_path / "ort_trained", precision="fp32", provider="cpu", local_parts_export_len=8
+    )
+    pt_t_man, ort_t_man = _run_pair(ort_trained, manual_anc)
+    pt_t_auto, ort_t_auto = _run_pair(ort_trained, None)
+    # Confirm non-zero vis_lift_proj actually changes vocab_logits significantly
+    assert float(np.max(np.abs(pt_t_auto.actions.vocab_logits.numpy() - pt_z_auto.actions.vocab_logits.numpy()))) > 1e-2
+    # And ORT matches PyTorch strictly to < 1e-4 across BOTH manual and auto anchor!
+    assert float(np.max(np.abs(ort_t_man.actions.vocab_logits.numpy() - pt_t_man.actions.vocab_logits.numpy()))) < 1e-4
+    assert float(np.max(np.abs(ort_t_auto.actions.vocab_logits.numpy() - pt_t_auto.actions.vocab_logits.numpy()))) < 1e-4
+    assert float(np.max(np.abs(ort_t_auto.actions.focus_logits.numpy() - pt_t_auto.actions.focus_logits.numpy()))) < 1e-4

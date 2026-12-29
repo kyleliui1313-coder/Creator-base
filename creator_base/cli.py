@@ -40,6 +40,7 @@ from creator_base.train.stage2 import (
     evaluate_stage2_visual_lift,
     fit_stage2,
     prepare_stage2_vision_cache,
+    validate_stage2_vision_aux_labels,
 )
 from creator_base.train.stages import (
     Stage0Mesh2TokenTrainer,
@@ -571,6 +572,8 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         adamw_lr=args.adamw_lr,
         weight_decay=args.weight_decay,
         label_smoothing=args.label_smoothing,
+        proj_weight=args.proj_weight,
+        vis_aux_weight=args.vis_aux_weight,
         image_aug=args.image_aug,
         freeze_mesh2token=args.freeze_mesh2token,
         vision_drop_prob=args.vision_drop_prob,
@@ -729,6 +732,10 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
 
     if val_loader is None or not len(train_loader_v4):
         raise ValueError("Stage 2 requires nonempty training and validation caches")
+    validate_stage2_vision_aux_labels(
+        [train_ds_v4, val_ds],
+        vis_aux_weight=args.vis_aux_weight,
+    )
     history = fit_stage2(
         trainer,
         train_loader_v4,
@@ -744,6 +751,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         joint_warmup_steps=args.joint_warmup_steps,
         single_view_prob=args.single_view_prob,
         use_thread_prefetch=bool(args.thread_prefetch and args.num_workers == 0),
+        max_train_batches=args.max_train_batches,
         val_max_batches=args.val_max_batches,
         start_epoch=start_epoch,
         start_global_step=start_global_step,
@@ -1187,6 +1195,18 @@ def main() -> None:
     p_ts2.add_argument("--weight-decay", type=float, default=0.05)
     p_ts2.add_argument("--label-smoothing", type=float, default=0.05)
     p_ts2.add_argument(
+        "--proj-weight",
+        type=float,
+        default=0.1,
+        help="Weight on 2D-3D projection auxiliary head (default: 0.1)",
+    )
+    p_ts2.add_argument(
+        "--vis-aux-weight",
+        type=float,
+        default=0.5,
+        help="Weight on non-cheatable pure-vision BoW/color/3D-bbox aux heads (default: 0.5)",
+    )
+    p_ts2.add_argument(
         "--image-aug",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1245,6 +1265,12 @@ def main() -> None:
     )
     p_ts2.add_argument("--context-cache-mib", type=int, default=0,
                        help="CPU context cache budget in MiB, 80/20 train/val. Requires --num-workers 0.")
+    p_ts2.add_argument(
+        "--max-train-batches",
+        type=int,
+        default=None,
+        help="Optional cap on training batches per epoch (for rapid A/B visual lift verification)",
+    )
     p_ts2.add_argument("--val-max-batches", type=int, default=None)
 
     p_ev2 = sub.add_parser(

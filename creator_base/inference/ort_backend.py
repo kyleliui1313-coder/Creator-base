@@ -27,8 +27,8 @@ import torch
 # Sentinel |u| > 1.5 selects pose-free full-coverage foveation inside vision_foveation.onnx
 # (matching PyTorch VisionStem.forward_from_pyramid(..., anchor_uv=None)).
 UNANCHORED_UV_SENTINEL: float = 2.0
-_EXPORT_MANIFEST_VERSION = 1
-_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.")
+_EXPORT_MANIFEST_VERSION = 2
+_AUX_HEAD_PREFIXES = ("stage0_aux.", "proj_2d3d_aux.", "vision_aux.")
 
 from creator_base.config import Creator2Config
 from creator_base.context.multiscale_window import AssemblyPartState
@@ -43,6 +43,155 @@ from creator_base.models.backbone import BackboneOutput
 from creator_base.models.creator2 import Creator2Model, Creator2StepOutput
 from creator_base.models.vision_stem import CachedVisionPyramid
 from creator_base.verifier.physics_verifier import PhysicsVerifier
+from creator_base.vision.renderer import CAMERA_TRANS_SCALE_MM
+
+
+def _project_points_to_ndc_np(
+    points_mm: np.ndarray,
+    camera_params: np.ndarray,
+    image_size: int = 640,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy exact match to `project_points_to_ndc_torch` for ONNX Runtime edge inference."""
+    cam = np.asarray(camera_params, dtype=np.float32)
+    if cam.ndim == 2:
+        cam = cam[:, None, :]  # [B, 1, 16]
+    pts = np.asarray(points_mm, dtype=np.float32)  # [B, L, 3]
+    B, V, _ = cam.shape
+
+    is_known_cam = np.abs(cam).sum(axis=-1, keepdims=True) > 1e-6  # [B, V, 1]
+    R_cam = cam[..., :9].reshape(B, V, 3, 3)
+    t_cam = cam[..., 9:12] * float(CAMERA_TRANS_SCALE_MM)
+    fx_n = cam[..., 12:13]
+    fy_n = cam[..., 13:14]
+    cx_n = cam[..., 14:15]
+    cy_n = cam[..., 15:16]
+
+    p_cam = np.einsum("bvij,blj->bvli", R_cam, pts) + t_cam[:, :, None, :]
+    z_raw = p_cam[..., 2]
+    z_safe = np.maximum(z_raw, 1e-3)
+
+    scale_ndc = 2.0 * float(image_size) / max(float(image_size - 1), 1.0)
+    u_raw = (fx_n * (p_cam[..., 0] / z_safe) + cx_n) * scale_ndc - 1.0
+    v_raw = (fy_n * (p_cam[..., 1] / z_safe) + cy_n) * scale_ndc - 1.0
+
+    in_view = (
+        is_known_cam
+        & (z_raw > 1.0)
+        & (np.abs(u_raw) <= 1.05)
+        & (np.abs(v_raw) <= 1.05)
+    )
+    uv = np.stack([np.clip(u_raw, -1.0, 1.0), np.clip(v_raw, -1.0, 1.0)], axis=-1).astype(np.float32)
+    return uv, in_view, z_safe.astype(np.float32)
+
+
+def _compute_frontier_anchor_uv_np(
+    local_pos_mm: np.ndarray,
+    local_mask: np.ndarray,
+    camera_params: np.ndarray,
+    local_meta: np.ndarray | None = None,
+    image_size: int = 640,
+) -> np.ndarray:
+    """Pure-NumPy exact match to `Creator2Model.forward_step` auto frontier `anchor_uv` derivation."""
+    B, L, _ = local_pos_mm.shape
+    mask_b = np.asarray(local_mask, dtype=bool)
+    if L == 0 or not bool(mask_b.any()):
+        return np.full((B, 2), -2.0, dtype=np.float32)
+
+    # Local slots are strictly ordered chronologically by placement order (see
+    # build_multiscale_context), so the last valid slot in local_mask is always the true frontier.
+    _ = local_meta
+    idx_grid = np.broadcast_to(np.arange(L, dtype=np.int64)[None, :], (B, L))
+    frontier_idx = np.maximum(np.where(mask_b, idx_grid, -1).max(axis=1), 0)
+
+    b_idx = np.arange(B, dtype=np.int64)
+    frontier_pos = local_pos_mm[b_idx, frontier_idx][:, None, :]  # [B, 1, 3]
+    f_uv, f_in, _ = _project_points_to_ndc_np(frontier_pos, camera_params, image_size=image_size)
+    has_part = mask_b.any(axis=1)[:, None, None]
+    f_valid = f_in & has_part
+    sentinel = np.full_like(f_uv, -2.0)
+    anc = np.where(f_valid[..., None], f_uv, sentinel)[:, :, 0, :]  # [B, V, 2]
+    return anc[:, 0, :] if anc.shape[1] == 1 else anc
+
+
+def _bilinear_sample_border_np(feat: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """Exact NumPy match to `F.grid_sample(feat, uv[:, :, None, :], mode='bilinear', padding_mode='border', align_corners=True)`.
+
+    Args:
+        feat: [B, C, H, W] float32
+        uv:   [B, L, 2] float32 NDC in [-1, 1]
+    Returns:
+        out:  [B, L, C] float32
+    """
+    B, C, H, W = feat.shape
+    L = uv.shape[1]
+    ix = np.clip((uv[..., 0] + 1.0) * 0.5 * float(W - 1), 0.0, float(W - 1))  # [B, L]
+    iy = np.clip((uv[..., 1] + 1.0) * 0.5 * float(H - 1), 0.0, float(H - 1))  # [B, L]
+    x0 = np.floor(ix).astype(np.int64)
+    y0 = np.floor(iy).astype(np.int64)
+    x1 = np.minimum(x0 + 1, W - 1)
+    y1 = np.minimum(y0 + 1, H - 1)
+    wx = (ix - x0).astype(np.float32)[:, :, None]  # [B, L, 1]
+    wy = (iy - y0).astype(np.float32)[:, :, None]  # [B, L, 1]
+
+    # Gather [B, L, C] from feat [B, C, H, W] -> transpose to [B, H, W, C] for clean fancy indexing
+    f_hwc = np.transpose(feat, (0, 2, 3, 1))
+    b_idx = np.arange(B, dtype=np.int64)[:, None]
+    v00 = f_hwc[b_idx, y0, x0]
+    v01 = f_hwc[b_idx, y0, x1]
+    v10 = f_hwc[b_idx, y1, x0]
+    v11 = f_hwc[b_idx, y1, x1]
+    out = (
+        (1.0 - wx) * (1.0 - wy) * v00
+        + wx * (1.0 - wy) * v01
+        + (1.0 - wx) * wy * v10
+        + wx * wy * v11
+    )
+    return out.astype(np.float32)
+
+
+def _lift_local_features_np(
+    feat_40x40: np.ndarray,
+    local_pos_mm: np.ndarray,
+    camera_params: np.ndarray,
+    local_mask: np.ndarray | None = None,
+    image_size: int = 640,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy exact match to `VisionStem.lift_local_features_from_pyramid`."""
+    f40 = np.asarray(feat_40x40, dtype=np.float32)
+    if f40.ndim == 4:
+        f40 = f40[:, None, :, :, :]  # [B, 1, d, H, W]
+    B, V, d, _, _ = f40.shape
+    L = int(local_pos_mm.shape[1])
+    if L == 0:
+        return np.zeros((B, 0, d), dtype=np.float32), np.zeros((B, 0), dtype=bool)
+
+    uv, in_view, depth_mm = _project_points_to_ndc_np(local_pos_mm, camera_params, image_size=image_size)
+    if uv.shape[1] != V:
+        if uv.shape[1] == 1:
+            uv = np.broadcast_to(uv, (B, V, L, 2))
+            in_view = np.broadcast_to(in_view, (B, V, L))
+            depth_mm = np.broadcast_to(depth_mm, (B, V, L))
+        else:
+            v_min = min(int(uv.shape[1]), V)
+            uv = uv[:, :v_min]
+            in_view = in_view[:, :v_min]
+            depth_mm = depth_mm[:, :v_min]
+            f40 = f40[:, :v_min]
+            V = v_min
+
+    per_view = [_bilinear_sample_border_np(f40[:, v], uv[:, v]) for v in range(V)]
+    stacked = np.stack(per_view, axis=1)  # [B, V, L, d]
+    w_raw = in_view.astype(np.float32) / np.maximum(depth_mm, 10.0)
+    w_sum = w_raw.sum(axis=1, keepdims=True)
+    has_any = w_sum[:, 0, :] > 0.0
+    w_norm = w_raw / np.maximum(w_sum, 1e-8)
+
+    lifted = (stacked * w_norm[..., None]).sum(axis=1).astype(np.float32)
+    valid = has_any
+    if local_mask is not None:
+        valid = valid & np.asarray(local_mask, dtype=bool)
+    lifted = lifted * valid.astype(np.float32)[..., None]
+    return lifted, valid
 
 
 def resolve_ort_providers(provider: str = "cpu") -> list[str]:
@@ -251,6 +400,7 @@ class ORTCreator2Backend:
         self.sess_vision = ort.InferenceSession(str(bundle.vision_encoder), sess_options=opts, providers=self.providers)
         self.sess_fovea = ort.InferenceSession(str(bundle.vision_foveation), sess_options=opts, providers=self.providers)
         self.sess_prelude = ort.InferenceSession(str(bundle.assembly_prelude), sess_options=opts, providers=self.providers)
+        self._prelude_input_names = {inp.name for inp in self.sess_prelude.get_inputs()}
         self.sess_core = ort.InferenceSession(str(bundle.assembly_core), sess_options=opts, providers=self.providers)
         self.sess_coda = ort.InferenceSession(str(bundle.assembly_coda_heads), sess_options=opts, providers=self.providers)
         self.sess_contact = ort.InferenceSession(str(bundle.contact_head), sess_options=opts, providers=self.providers)
@@ -526,8 +676,12 @@ class ORTCreator2Backend:
         else:
             mode_np = np.asarray(mode_id, dtype=np.int64)
 
-        # 1. Vision foveation or [NO_IMAGE] tokens
+        # 1. Vision foveation + 3D->2D high-res feature lifting (or [NO_IMAGE] tokens)
         t0 = perf_counter()
+        local_pos_np = np.asarray(local_pos_mm, dtype=np.float32)
+        local_meta_np = np.asarray(local_meta, dtype=np.float32)
+        lifted_vis_np = np.zeros((B, L, self.meta.d_model), dtype=np.float32)
+        lifted_mask_np = np.zeros((B, L), dtype=bool)
         if vision_tokens is not None:
             vis_np = np.asarray(vision_tokens, dtype=np.float32)
         elif feat_40x40 is not None and global_tokens is not None:
@@ -542,34 +696,51 @@ class ORTCreator2Backend:
                 if camera_params is not None
                 else np.zeros((B, self.cfg.vision.camera_param_dim), dtype=np.float32)
             )
-            uv_np = (
-                np.asarray(anchor_uv, dtype=np.float32)
-                if anchor_uv is not None
-                else np.full((B, 2), UNANCHORED_UV_SENTINEL, dtype=np.float32)
-            )
+            if anchor_uv is not None:
+                uv_np = np.asarray(anchor_uv, dtype=np.float32)
+            elif camera_params is not None and L > 0 and bool(local_mask_np.any()):
+                uv_np = _compute_frontier_anchor_uv_np(
+                    local_pos_np,
+                    local_mask_np,
+                    cam_np,
+                    local_meta=local_meta_np,
+                    image_size=self.cfg.vision.image_size,
+                )
+            else:
+                uv_np = np.full((B, 2), UNANCHORED_UV_SENTINEL, dtype=np.float32)
             vis_np, _ = self.foveate_vision(feat_40x40, global_tokens, fq_np, cam_np, uv_np)
+            if camera_params is not None and L > 0:
+                lifted_vis_np, lifted_mask_np = _lift_local_features_np(
+                    feat_40x40,
+                    local_pos_np,
+                    cam_np,
+                    local_mask=local_mask_np,
+                    image_size=self.cfg.vision.image_size,
+                )
         else:
             vis_np = np.repeat(self.meta.no_image_tokens, B, axis=0)
         foveation_ms = (perf_counter() - t0) * 1000.0
 
-        # 2. Assembly Prelude (2L + 3D pairwise bias)
+        # 2. Assembly Prelude (2L + 3D pairwise bias + optional 3D->2D lifted visual residual)
         t1 = perf_counter()
-        h_anchor, full_mask, base_local_bias = self.sess_prelude.run(
-            None,
-            {
-                "vision_tokens": vis_np,
-                "macro_e_part": np.asarray(macro_e_part, dtype=np.float32),
-                "macro_meta": np.asarray(macro_meta, dtype=np.float32),
-                "macro_mask": macro_mask_np,
-                "local_e_part": local_e_np,
-                "local_meta": np.asarray(local_meta, dtype=np.float32),
-                "local_pos_mm": np.asarray(local_pos_mm, dtype=np.float32),
-                "local_quat_xyzw": np.asarray(local_quat_xyzw, dtype=np.float32),
-                "local_mask": local_mask_np,
-                "local_contact_types": local_ct_np,
-                "mode_id": mode_np,
-            },
-        )
+        prelude_feed: dict[str, Any] = {
+            "vision_tokens": vis_np,
+            "macro_e_part": np.asarray(macro_e_part, dtype=np.float32),
+            "macro_meta": np.asarray(macro_meta, dtype=np.float32),
+            "macro_mask": macro_mask_np,
+            "local_e_part": local_e_np,
+            "local_meta": local_meta_np,
+            "local_pos_mm": local_pos_np,
+            "local_quat_xyzw": np.asarray(local_quat_xyzw, dtype=np.float32),
+            "local_mask": local_mask_np,
+            "local_contact_types": local_ct_np,
+            "mode_id": mode_np,
+        }
+        if "local_vis_feat" in self._prelude_input_names:
+            prelude_feed["local_vis_feat"] = lifted_vis_np
+        if "local_vis_mask" in self._prelude_input_names:
+            prelude_feed["local_vis_mask"] = lifted_mask_np
+        h_anchor, full_mask, base_local_bias = self.sess_prelude.run(None, prelude_feed)
         prelude_ms = (perf_counter() - t1) * 1000.0
 
         # 3. Recurrent Core (4 weight-shared layers x R loops)

@@ -71,3 +71,14 @@ memorizing fixed rendered views:
   attention mass across backbone layers) to track whether the visual pathway opens.
 - **Ampere/Ada Precision**: `--bf16` enables native BF16 autocast without `GradScaler`
   (ideal for L4/A100), alongside automatic TF32 matmul acceleration on CUDA.
+- **Explicit 3D→2D Feature Lifting & True Frontier `anchor_uv`**: `Stage2VisionDataset`
+  and `Creator2Model.forward_step` project placed 3D parts onto the `40×40` high-res
+  pyramid via exact pinhole camera geometry, supplying true active-frontier `anchor_uv`
+  to `PoseFreeDeformableFoveation` and injecting depth-weighted multi-view visual
+  features into `local_tokens` through a zero-initialized residual (`vis_lift_proj`,
+  exact 0 in blind-box / wild-camera mode and at Stage 1B init).
+- **Non-Cheatable Pure-Vision Auxiliary Heads (0 Inference Params)**: `PureVisionAuxHeads`
+  predicts set-level Part Bag-of-Words (`vis_bow_f1`, `vis_bow_recall20`), 8-class color
+  distribution (`vis_dom_color_acc`, `vis_color_l1`), and yaw-invariant 3D bbox extents
+  (`vis_bbox_mae_mm`) strictly from `vision_tokens` with zero 3D prefix input
+  (`--vis-aux-weight 0.5`). Use `--max-train-batches` for rapid A/B visual-lift audits.
