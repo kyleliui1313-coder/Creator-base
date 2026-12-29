@@ -1351,7 +1351,7 @@ class Stage3RLVRGRPOTrainer:
         group_batch: dict[str, Any],
         rewards: torch.Tensor,
         old_log_probs: torch.Tensor,
-        num_loops: int = 3,
+        num_loops: int | None = None,
         *,
         advantages: torch.Tensor | None = None,
     ) -> LossBreakdown:
@@ -1359,6 +1359,7 @@ class Stage3RLVRGRPOTrainer:
         self.model.train()
         self.optimizer.zero_grad()
 
+        eff_num_loops = int(num_loops if num_loops is not None else group_batch.get("num_loops", 2))
         chosen_op = _to_device(group_batch["chosen_op"], self.device)
         chosen_focus = _to_device(group_batch["chosen_focus"], self.device)
         chosen_vocab = _to_device(group_batch.get("chosen_vocab"), self.device)
@@ -1390,7 +1391,7 @@ class Stage3RLVRGRPOTrainer:
             child_anchors=_to_device(group_batch.get("child_anchors"), self.device),
             parent_anchor_idx=_to_device(group_batch.get("parent_anchor_idx"), self.device),
             child_anchor_idx=_to_device(group_batch.get("child_anchor_idx"), self.device),
-            num_loops=num_loops,
+            num_loops=eff_num_loops,
         )
         logp_kwargs = dict(
             chosen_focus=chosen_focus,
@@ -1473,85 +1474,132 @@ def run_kl_anchored_per_channel_qat(
 
     dev = torch.device(device)
     model = model.to(dev)
+    was_training = model.training
+    orig_req_grad = {id(p): bool(p.requires_grad) for p in model.parameters()}
     teacher = copy.deepcopy(model).eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    if freeze_mesh2token:
-        for p in model.mesh2token.parameters():
-            p.requires_grad_(False)
-    if freeze_vision_stem:
-        for p in model.vision_stem.parameters():
-            p.requires_grad_(False)
-
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    opt = torch.optim.AdamW(trainable, lr=float(lr), weight_decay=0.0)
-
-    def _kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
-        return F.kl_div(
-            F.log_softmax(student_logits, dim=-1),
-            F.softmax(teacher_logits, dim=-1),
-            reduction="batchmean",
-        )
-
     t0 = perf_counter()
     kl_vals: list[float] = []
-    for step_idx, batch in enumerate(batches):
-        num_loops = int(loop_schedule[step_idx % max(1, len(loop_schedule))])
-        kw = dict(
-            macro_e_part=_to_device(batch["macro_e_part"], dev),
-            macro_meta=_to_device(batch["macro_meta"], dev),
-            macro_mask=_to_device(batch["macro_mask"], dev),
-            local_e_part=_to_device(batch["local_e_part"], dev),
-            local_meta=_to_device(batch["local_meta"], dev),
-            local_pos_mm=_to_device(batch["local_pos_mm"], dev),
-            local_quat_xyzw=_to_device(batch["local_quat_xyzw"], dev),
-            local_mask=_to_device(batch["local_mask"], dev),
-            local_contact_types=_to_device(batch.get("local_contact_types"), dev),
-            e_vocab=_to_device(batch["e_vocab"], dev),
-            focus_index=_to_device(batch["target_focus_idx"], dev),
-            parent_anchors=_to_device(batch.get("parent_anchors"), dev),
-            child_anchors=_to_device(batch.get("child_anchors"), dev),
-            parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), dev),
-            child_anchor_idx=_to_device(batch.get("child_anchor_idx"), dev),
-            num_loops=num_loops,
-        )
-        with torch.no_grad():
-            t_out = teacher.forward_step(**kw)
-
-        opt.zero_grad(set_to_none=True)
-        model.train()
+    try:
         if freeze_mesh2token:
-            model.mesh2token.eval()
+            for p in model.mesh2token.parameters():
+                p.requires_grad_(False)
         if freeze_vision_stem:
-            model.vision_stem.eval()
-        saved = Stage3RLVRGRPOTrainer._fake_quantize_weights(model)
-        try:
-            s_out = model.forward_step(**kw)
-            ta, sa = t_out.actions, s_out.actions
-            loss = (
-                _kl(sa.focus_logits, ta.focus_logits)
-                + _kl(sa.op_logits, ta.op_logits)
-                + _kl(sa.vocab_logits, ta.vocab_logits)
-                + _kl(sa.color_logits, ta.color_logits)
-                + F.mse_loss(sa.critic_scores, ta.critic_scores)
-            )
-            if sa.contact is not None and ta.contact is not None:
-                loss = (
-                    loss
-                    + _kl(sa.contact.pair_logits.flatten(1), ta.contact.pair_logits.flatten(1))
-                    + _kl(sa.contact.angle_mode_logits, ta.contact.angle_mode_logits)
-                    + 5.0 * F.mse_loss(sa.contact.delta_mm, ta.contact.delta_mm)
-                )
-            loss.backward()
-        finally:
-            with torch.no_grad():
-                for w, fp_d in saved:
-                    w.data.copy_(fp_d)
+            for p in model.vision_stem.parameters():
+                p.requires_grad_(False)
 
-        torch.nn.utils.clip_grad_norm_(trainable, float(max_grad_norm))
-        opt.step()
-        kl_vals.append(float(loss.detach().item()))
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if not trainable or not batches:
+            return {"steps": 0.0, "kl_start": 0.0, "kl_end": 0.0, "seconds": 0.0}
+        opt = torch.optim.AdamW(trainable, lr=float(lr), weight_decay=0.0)
+
+        def _kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
+            return F.kl_div(
+                F.log_softmax(student_logits, dim=-1),
+                F.softmax(teacher_logits, dim=-1),
+                reduction="batchmean",
+            )
+
+        for step_idx, batch in enumerate(batches):
+            num_loops = int(loop_schedule[step_idx % max(1, len(loop_schedule))])
+            kw = dict(
+                macro_e_part=_to_device(batch["macro_e_part"], dev),
+                macro_meta=_to_device(batch["macro_meta"], dev),
+                macro_mask=_to_device(batch["macro_mask"], dev),
+                local_e_part=_to_device(batch["local_e_part"], dev),
+                local_meta=_to_device(batch["local_meta"], dev),
+                local_pos_mm=_to_device(batch["local_pos_mm"], dev),
+                local_quat_xyzw=_to_device(batch["local_quat_xyzw"], dev),
+                local_mask=_to_device(batch["local_mask"], dev),
+                local_contact_types=_to_device(batch.get("local_contact_types"), dev),
+                e_vocab=_to_device(batch["e_vocab"], dev),
+                images=_to_device(batch.get("images"), dev),
+                current_images=_to_device(batch.get("current_images"), dev),
+                camera_params=_to_device(batch.get("camera_params"), dev),
+                current_camera_params=_to_device(batch.get("current_camera_params"), dev),
+                anchor_uv=_to_device(batch.get("anchor_uv"), dev),
+                current_anchor_uv=_to_device(batch.get("current_anchor_uv"), dev),
+                mode_id=_to_device(batch.get("mode_id"), dev),
+                style_latent=_to_device(batch.get("style_latent"), dev),
+                focus_index=_to_device(batch["target_focus_idx"], dev),
+                parent_anchors=_to_device(batch.get("parent_anchors"), dev),
+                child_anchors=_to_device(batch.get("child_anchors"), dev),
+                parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), dev),
+                child_anchor_idx=_to_device(batch.get("child_anchor_idx"), dev),
+                num_loops=num_loops,
+            )
+            pa_mask = _to_device(batch.get("parent_anchor_mask"), dev)
+            ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
+            with torch.no_grad():
+                t_out = teacher.forward_step(**kw)
+
+            opt.zero_grad(set_to_none=True)
+            model.train()
+            if freeze_mesh2token:
+                model.mesh2token.eval()
+            if freeze_vision_stem:
+                model.vision_stem.eval()
+            saved = Stage3RLVRGRPOTrainer._fake_quantize_weights(model)
+            try:
+                s_out = model.forward_step(**kw)
+                ta, sa = t_out.actions, s_out.actions
+                loss = (
+                    _kl(sa.focus_logits, ta.focus_logits)
+                    + _kl(sa.op_logits, ta.op_logits)
+                    + _kl(sa.color_logits, ta.color_logits)
+                    + F.mse_loss(sa.critic_scores, ta.critic_scores)
+                )
+                if sa.vocab_logits is not None and ta.vocab_logits is not None:
+                    loss = loss + _kl(sa.vocab_logits, ta.vocab_logits)
+                if sa.contact is not None and ta.contact is not None:
+                    s_pl, t_pl = sa.contact.pair_logits, ta.contact.pair_logits
+                    if pa_mask is not None or ca_mask is not None:
+                        pm = (
+                            pa_mask.to(device=s_pl.device, dtype=torch.bool)
+                            if pa_mask is not None
+                            else torch.ones(s_pl.shape[:2], dtype=torch.bool, device=s_pl.device)
+                        )
+                        cm = (
+                            ca_mask.to(device=s_pl.device, dtype=torch.bool)
+                            if ca_mask is not None
+                            else torch.ones((s_pl.shape[0], s_pl.shape[2]), dtype=torch.bool, device=s_pl.device)
+                        )
+                        valid_pair = pm.unsqueeze(2) & cm.unsqueeze(1)
+                        s_pl = s_pl.masked_fill(~valid_pair, -1e4)
+                        t_pl = t_pl.masked_fill(~valid_pair, -1e4)
+                    loss = (
+                        loss
+                        + _kl(s_pl.flatten(1), t_pl.flatten(1))
+                        + 5.0 * F.mse_loss(sa.contact.delta_mm, ta.contact.delta_mm)
+                        + F.mse_loss(sa.contact.cos_sin, ta.contact.cos_sin)
+                        + F.binary_cross_entropy_with_logits(
+                            sa.contact.p_valid_logit,
+                            torch.sigmoid(ta.contact.p_valid_logit.detach()),
+                        )
+                    )
+                    if sa.contact.angle_mode_logits is not None and ta.contact.angle_mode_logits is not None:
+                        loss = loss + _kl(sa.contact.angle_mode_logits, ta.contact.angle_mode_logits)
+                    if sa.contact.zero_delta_logit is not None and ta.contact.zero_delta_logit is not None:
+                        loss = loss + F.binary_cross_entropy_with_logits(
+                            sa.contact.zero_delta_logit,
+                            torch.sigmoid(ta.contact.zero_delta_logit.detach()),
+                        )
+                loss.backward()
+            finally:
+                with torch.no_grad():
+                    for w, fp_d in saved:
+                        w.data.copy_(fp_d)
+
+            torch.nn.utils.clip_grad_norm_(trainable, float(max_grad_norm))
+            opt.step()
+            kl_vals.append(float(loss.detach().item()))
+    finally:
+        for p in model.parameters():
+            if id(p) in orig_req_grad:
+                p.requires_grad_(orig_req_grad[id(p)])
+        model.train(was_training)
 
     return {
         "steps": float(len(kl_vals)),

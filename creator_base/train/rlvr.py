@@ -220,6 +220,7 @@ def _collate_rlvr_records(
         "critic_mask": critic_mask,
         "op_forced": bool(op_forced),
         "vocab_temperature": float(vocab_temperature),
+        "num_loops": int(records[0].used_num_loops),
     }
     if focus_allowed is not None:
         batch["focus_allowed_mask"] = focus_allowed
@@ -293,10 +294,10 @@ def collect_grpo_rollout_group(
                 current_step=step_id,
                 device=engine.device,
             )
-            # Capture exact repeat-penalty logit bias BEFORE placement (matching engine.step_build)
+            # Capture exact repeat-penalty logit bias BEFORE placement (matching engine._select_vocab_candidates)
             v_bias = torch.zeros(V, dtype=torch.float32)
-            if float(vocab_repeat_penalty) > 0.0 and len(parts) > 1:
-                recent = parts[-max(1, int(vocab_repeat_window)) :]
+            if float(vocab_repeat_penalty) > 0.0 and len(parts) > 0 and int(vocab_repeat_window) > 0:
+                recent = parts[-int(vocab_repeat_window) :]
                 for rp in recent:
                     if 0 <= int(rp.vocab_index) < V:
                         v_bias[int(rp.vocab_index)] -= float(vocab_repeat_penalty)
@@ -457,10 +458,19 @@ def collect_grpo_rollout_group(
         else:
             ep_records_list.append([])
 
+    # Require at least 2 episodes with recorded transitions so a lone surviving episode cannot
+    # produce an all-positive, contrast-free advantage batch when all other episodes fail at step 1.
+    active_episodes = sum(1 for recs in ep_records_list if recs)
+    if active_episodes < 2:
+        return None
+
     # Compute UNBIASED episode-level group advantages across the G rollouts (not transition-count biased!)
     ep_arr = np.asarray(ep_scores, dtype=np.float64)
-    ep_std = max(float(ep_arr.std()), 1e-5)
-    ep_advs = ((ep_arr - float(ep_arr.mean())) / ep_std).tolist()
+    raw_std = float(ep_arr.std())
+    if raw_std < 1e-6:
+        ep_advs = [0.0 for _ in ep_scores]
+    else:
+        ep_advs = ((ep_arr - float(ep_arr.mean())) / raw_std).tolist()
 
     all_records: list[RLVRStepRecord] = []
     all_rewards: list[float] = []

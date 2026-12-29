@@ -156,12 +156,14 @@ def test_grpo_behavior_logp_alignment_anchor_mask_episode_adv_and_critic_mask() 
         blind_box_critic_mask=True,
     )
     grpo = Stage3RLVRGRPOTrainer(model, cfg=StageTrainConfig(device="cpu", muon_lr=1e-4, adamw_lr=1e-4))
+    assert grp.batch["num_loops"] == 1
+    # Calling grpo_update_step WITHOUT explicit num_loops must inherit grp.batch["num_loops"] (=1)
+    # so step-0 ratio == 1.0 is preserved automatically!
     bd = grpo.grpo_update_step(
         grp.batch,
         rewards=grp.rewards,
         old_log_probs=grp.old_log_probs,
         advantages=grp.advantages,
-        num_loops=1,
     )
     # Exact step-0 ratio == 1.0 under heterogeneous anchors + tempered/penalized/forced behavior policy!
     assert abs(float(bd.terms["grpo_policy"])) < 1e-4
@@ -176,18 +178,118 @@ def test_grpo_behavior_logp_alignment_anchor_mask_episode_adv_and_critic_mask() 
 
 
 def test_clean_kl_anchored_per_channel_ste_qat() -> None:
-    """GPT #1 regression: dedicated KL-anchored STE QAT uses fresh optimizer and updates Linear cleanly."""
+    """GPT #1 regression: dedicated KL-anchored STE QAT uses fresh optimizer, restores requires_grad/mode,
+    masks padded anchor pairs, and anchors p_valid/cos_sin heads."""
     torch.manual_seed(23)
     cfg = Creator2Config()
-    model = Creator2Model(cfg)
-    batches = [_make_dummy_batch(cfg, B=2, L=4) for _ in range(3)]
+    model = Creator2Model(cfg).eval()
+    batches = []
+    for _ in range(3):
+        b = _make_dummy_batch(cfg, B=2, L=4)
+        b["parent_anchor_mask"] = torch.tensor([[True, True, False, False], [True, True, True, True]])
+        b["child_anchor_mask"] = torch.tensor([[True, True, False, False], [True, True, True, True]])
+        batches.append(b)
     w_m2t_before = model.mesh2token.point_mlp[0].weight.detach().clone()
     w_core_before = model.backbone.core[0].attn.q_proj.weight.detach().clone()
+    w_pvalid_before = model.heads.contact_manifold.valid_head.weight.detach().clone()
 
     rep = run_kl_anchored_per_channel_qat(
         model, batches, device="cpu", lr=1e-4, loop_schedule=(2, 1, 2), freeze_mesh2token=True, freeze_vision_stem=True
     )
     assert rep["steps"] == 3.0 and rep["kl_start"] >= 0.0 and rep["kl_end"] >= 0.0
-    # Frozen Mesh2Token untouched; Backbone Linear weights cleanly updated via exact STE
+    # Frozen Mesh2Token untouched; Backbone & p_valid Linear weights cleanly updated via exact STE
     assert torch.equal(model.mesh2token.point_mlp[0].weight.detach(), w_m2t_before)
     assert not torch.equal(model.backbone.core[0].attn.q_proj.weight.detach(), w_core_before)
+    assert not torch.equal(model.heads.contact_manifold.valid_head.weight.detach(), w_pvalid_before)
+    # Caller's requires_grad flags and eval() mode must be restored on exit
+    assert not model.training
+    assert all(p.requires_grad for p in model.mesh2token.parameters())
+    assert all(p.requires_grad for p in model.vision_stem.parameters())
+
+
+def test_collect_grpo_rejects_single_surviving_episode_and_applies_step1_repeat_penalty() -> None:
+    """collect_grpo_rollout_group skips contrast-free single-episode groups and matches step-1 repeat penalty."""
+    import numpy as np
+    from creator_base.context.multiscale_window import AssemblyPartState
+    from creator_base.train.rlvr import collect_grpo_rollout_group
+    from creator_base.verifier.physics_verifier import AssemblyMetrics
+
+    torch.manual_seed(31)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    d = cfg.backbone.d_model
+
+    class _FakeVocab:
+        e_vocab = torch.randn(8, d)
+
+    class _FakeVerifier:
+        _cg_adj = None
+        _cg_sigs = None
+
+        def sync_contact_graph(self, parts):
+            return {i: [] for i in range(len(parts))}
+
+        def evaluate_assembly(self, parts):
+            return AssemblyMetrics(True, 0.0, 1, True, 0.9, 0.8, len(parts))
+
+    ep_counter = {"n": 0}
+    step_in_ep = {"s": 0}
+
+    class _StubEngine:
+        def __init__(self, succeed_episodes: int) -> None:
+            self.model = model
+            self.vocab = _FakeVocab()
+            self.verifier = _FakeVerifier()
+            self.device = torch.device("cpu")
+            self.last_step_diagnostics: dict = {}
+            self._succeed_episodes = succeed_episodes
+
+        def _pack_anchors(self, _vidx: int):
+            return {
+                "pos_mm": torch.zeros(1, 4, 3),
+                "normal": torch.tensor([0.0, 1.0, 0.0]).view(1, 1, 3).expand(1, 4, 3).clone(),
+                "type_logits": torch.zeros(1, 4, 6),
+                "feat": torch.zeros(1, 4, 64),
+            }
+
+        def step_build(self, *, parts, step_id, **kwargs):
+            if step_id == 1:
+                ep_counter["n"] += 1
+                step_in_ep["s"] = 0
+            if ep_counter["n"] > self._succeed_episodes:
+                return None, (0.5, 0.5, 0.0)
+            step_in_ep["s"] += 1
+            parts.append(
+                AssemblyPartState(
+                    step_id, "3001.dat", 2,
+                    np.array([step_id * 8.0, 4.0, 0.0], dtype=np.float32),
+                    np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                    np.array([8.0, 9.6, 8.0], dtype=np.float32),
+                )
+            )
+            self.last_step_diagnostics = {
+                "accepted_parent_port_idx": 0,
+                "accepted_child_port_idx": 0,
+                "accepted_parent_instance_id": 0,
+                "accepted_angle_rank": 0,
+                "model_candidates_tried": 1,
+            }
+            return type("IR", (), {"n_support": 1})(), (0.9, 0.8, 0.0)
+
+    seed = AssemblyPartState(0, "3001.dat", 1, np.zeros(3, dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([8.0, 9.6, 8.0], dtype=np.float32))
+
+    # Only 1 of 3 episodes produces transitions -> must return None (no single-episode all-positive batch!)
+    ep_counter["n"] = 0
+    grp_one = collect_grpo_rollout_group(_StubEngine(succeed_episodes=1), seed, group_size=3, num_steps=3, num_loops=1)
+    assert grp_one is None
+
+    # 2 episodes produce transitions -> returns valid group with step-1 seed repeat penalty applied & num_loops stored
+    ep_counter["n"] = 0
+    grp_two = collect_grpo_rollout_group(
+        _StubEngine(succeed_episodes=2), seed, group_size=2, num_steps=1, num_loops=1, vocab_repeat_penalty=0.5
+    )
+    assert grp_two is not None
+    assert grp_two.batch["num_loops"] == 1
+    assert float(grp_two.batch["vocab_logit_bias"][0, 1]) == -0.5
+    assert float(grp_two.advantages.abs().max()) == 0.0  # identical episode scores -> exact zero advantages
+
