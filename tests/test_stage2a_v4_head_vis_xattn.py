@@ -625,4 +625,144 @@ def test_remaining_bow_novel_part_wrong_image_lift_and_stratified_sampling(tmp_p
         "color_acc_vs_random_wrong",
     ):
         assert lift["visual_lift"][key] is not None
+    assert lift["control_coverage"]["placed_idx_aligned_steps"] == 4
+    assert lift["control_coverage"]["placed_idx_unaligned_steps"] == 0
+
+
+def test_placed_idx_resolution_handles_mpd_step_reset_and_past_96_window(tmp_path: Path) -> None:
+    """Reproduces the 10015-1 counterexample: placed_idx=188 with MPD reset child_step=0,
+    part_vocab_idx[0] == part_vocab_idx[188], prior_vocab_idx truncated to 96 parts, and
+    early-prefix parts falling outside the 96-part window."""
+    from creator_base.train.stage1 import Stage1PartBank
+    from creator_base.vision.renderer import save_rgb_jpeg
+
+    cfg = Creator2Config()
+    cfg.vision.image_size = 64
+    d = cfg.backbone.d_model
+    n_a = cfg.heads.num_anchors
+    vocab_size = 21
+
+    part_ids = [f"part_{i:02d}" for i in range(vocab_size)]
+    entries = [
+        {
+            "part_id": pid,
+            "bbox_size_mm": np.array([16.0, 9.6, 16.0], dtype=np.float32),
+            "centroid_mm": np.zeros(3, dtype=np.float32),
+            "obb_center_offset_mm": np.zeros(3, dtype=np.float32),
+            "port_pos_mm": torch.zeros(n_a, 3),
+            "port_normal": torch.tensor([0.0, 1.0, 0.0]).view(1, 3).expand(n_a, 3).clone(),
+            "port_type_logits": torch.zeros(n_a, cfg.heads.anchor_num_types),
+            "port_feat": torch.zeros(n_a, cfg.heads.anchor_feat_dim),
+            "port_mask": torch.ones(n_a, dtype=torch.bool),
+            "port_kind": np.zeros(n_a, dtype=np.int64),
+            "n_active_ports": n_a,
+        }
+        for pid in part_ids
+    ]
+    bank = Stage1PartBank(part_ids=part_ids, e_vocab=torch.randn(vocab_size, d), entries=entries)
+    s1_dir = tmp_path / "s1_mpd"
+    s1_dir.mkdir(parents=True, exist_ok=True)
+    bank.save(s1_dir / "part_bank.pt")
+
+    vis_dir = tmp_path / "vis_mpd"
+    vis_dir.mkdir(parents=True, exist_ok=True)
+
+    # Construct 191-part sequence covering all 21 vocab IDs:
+    # - idx 0 has vocab 2 (same vocab as idx 188 so naive child_step=0 collides!)
+    # - idx 5 has vocab 19 (placed BEFORE the 96-part window [93:189] -> NOT novel at idx 189!)
+    # - indices 1..187 contain vocab 0..19 (never vocab 20)
+    # - indices 188, 189, 190 are [2, 19, 20] -> exactly 3 unique remaining types at idx 188!
+    seq = [2] + [i % 19 for i in range(1, 188)] + [2, 19, 20]
+    seq[5] = 19
+    assert len(seq) == 191
+    assert len(set(seq)) == 21
+    assert 19 not in seq[93:189]  # part 19 fell outside the 96-part prior window!
+    assert 20 not in seq[:190]    # part 20 truly appears for the first time at idx 190!
+
+    positions = np.array([[float(k * 8.0), 4.8, 0.0] for k in range(len(seq))], dtype=np.float32)
+    colors = np.array([k % 8 for k in range(len(seq))], dtype=np.uint8)
+    rel = "images/10015-1/view_0.jpg"
+    save_rgb_jpeg(np.full((64, 64, 3), 120, dtype=np.uint8), vis_dir / rel, quality=90)
+    views_meta = {
+        "10015-1": {
+            "split": "val",
+            "image_relpaths": [rel],
+            "camera_params": np.zeros((1, 16), dtype=np.float32),
+            "part_pos_mm": positions,
+            "part_vocab_idx": np.array(seq, dtype=np.int32),
+            "part_color_role": colors,
+            "part_uv": np.zeros((1, len(seq), 2), dtype=np.float16),
+            "part_vis": np.ones((1, len(seq)), dtype=np.uint8),
+            "dominant_color_role": 0,
+            "dominant_ldraw_color_id": 4,
+            "num_parts": len(seq),
+        }
+    }
+
+    def _make_rec(k: int, ldraw_step_counter: int) -> dict:
+        w_start = max(0, k - 96)
+        m = k - w_start
+        return {
+            "set_id": "10015-1",
+            "prior_vocab_idx": np.array(seq[w_start:k], dtype=np.int64),
+            "prior_pos_mm": positions[w_start:k].copy(),
+            "prior_quat_xyzw": np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (m, 1)),
+            "prior_color_role": colors[w_start:k].astype(np.int64),
+            "prior_step": np.zeros(m, dtype=np.int64),  # MPD submodel step reset
+            "focus_idx_in_prior": m - 1,
+            "child_vocab_idx": int(seq[k]),
+            "child_pos_mm": positions[k].copy(),
+            "child_quat_xyzw": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+            "child_color_role": int(colors[k]),
+            "child_step": int(ldraw_step_counter),
+            "parent_port_idx": 0,
+            "child_port_idx": 0,
+            "world_normal_dot": -1.0,
+            "target_cos_sin": np.array([1.0, 0.0], dtype=np.float32),
+            "target_delta_mm": np.zeros(3, dtype=np.float32),
+            "mtp_ops": np.array([0, 0], dtype=np.int64),
+            "mtp_colors": np.array([0, 0], dtype=np.int64),
+            "mtp_vocab": np.array([int(seq[k]), int(seq[k])], dtype=np.int64),
+        }
+
+    # Include skipped indices (jump 1 -> 188) and MPD reset child_step=0 at k=188, 189, 190
+    val_steps = [
+        _make_rec(1, ldraw_step_counter=0),
+        _make_rec(188, ldraw_step_counter=0),
+        _make_rec(189, ldraw_step_counter=0),
+        _make_rec(190, ldraw_step_counter=1),
+    ]
+    torch.save(val_steps, s1_dir / "steps_val.pt")
+    torch.save(views_meta, vis_dir / "views_meta.pt")
+
+    ds = Stage2VisionDataset(
+        s1_dir, vis_dir, split="val", num_views=1, image_size=64,
+        part_bank=bank, views_meta=views_meta, max_local_parts=8, hard_neg_prob=0.0,
+    )
+    assert ds.placed_idx_aligned_count == 4
+    assert ds.placed_idx_unaligned_count == 0
+    assert ds._valid_placed_idx == [1, 188, 189, 190]
+
+    # k=188: child_step=0 collided with seq[0]==2 in old code -> must now have 3 remaining types, NOT 21!
+    it188 = ds[1]
+    assert int(it188["target_rem_bow"].sum().item()) == 3
+    assert set(torch.nonzero(it188["target_rem_bow"] > 0.5).flatten().tolist()) == {2, 19, 20}
+    assert bool(it188["target_rem_bow_valid"].item())
+    assert not bool(it188["target_is_novel"].item())
+    assert int(it188["step_index"].item()) == 188
+
+    # k=189: vocab 19 appeared at idx 5 (before 96-part window) -> must NOT be falsely marked novel!
+    it189 = ds[2]
+    assert int(it189["target_rem_bow"].sum().item()) == 2
+    assert set(torch.nonzero(it189["target_rem_bow"] > 0.5).flatten().tolist()) == {19, 20}
+    assert not bool(it189["target_is_novel"].item())
+    assert int(it189["step_index"].item()) == 189
+
+    # k=190: vocab 20 genuinely appears for the first time -> MUST be marked novel!
+    it190 = ds[3]
+    assert int(it190["target_rem_bow"].sum().item()) == 1
+    assert set(torch.nonzero(it190["target_rem_bow"] > 0.5).flatten().tolist()) == {20}
+    assert bool(it190["target_is_novel"].item())
+    assert int(it190["step_index"].item()) == 190
+
 

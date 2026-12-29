@@ -611,6 +611,122 @@ class Stage2VisionDataset(Dataset):
             sid for sid in self._split_set_ids if not self._set_has_complete_vision_labels[sid]
         ]
         self.has_complete_vision_labels: bool = len(self.missing_vision_label_sets) == 0
+        self._valid_placed_idx: list[int | None] = self._resolve_placed_indices()
+        self.placed_idx_aligned_count: int = sum(1 for k in self._valid_placed_idx if k is not None)
+        self.placed_idx_unaligned_count: int = len(self._valid_placed_idx) - self.placed_idx_aligned_count
+
+    def _resolve_placed_indices(self) -> list[int | None]:
+        """Recover the exact 0-based index into `views_meta[sid]['part_vocab_idx']` for every valid step.
+
+        Note: `rec['child_step']` is the LDraw `0 STEP` instruction counter (which groups multiple
+        parts per step and resets to 0 inside MPD submodels), NOT the 0-based assembly sequence
+        index. Matching `child_vocab_idx` + contiguous `prior_vocab_idx` + exact 3D `part_pos_mm`
+        with a monotonic per-set cursor recovers the exact `placed` index (even past the 96-part
+        `prior_vocab_idx` truncation window) without regenerating Stage 1/2 caches.
+        """
+        resolved: list[int | None] = [None] * len(self.valid_indices)
+        by_set: dict[str, list[int]] = {}
+        for ds_idx, base_idx in enumerate(self.valid_indices):
+            sid = str(self.base.steps[base_idx]["set_id"])
+            by_set.setdefault(sid, []).append(ds_idx)
+
+        for sid, ds_indices in by_set.items():
+            pv_arr = self._set_part_vocab_seq.get(sid)
+            if pv_arr is None or pv_arr.size == 0:
+                continue
+            n_set = int(pv_arr.shape[0])
+            vm = self.views_meta[sid]
+            raw_pos = vm.get("part_pos_mm")
+            pos_arr = (
+                np.asarray(raw_pos, dtype=np.float32)
+                if raw_pos is not None and len(raw_pos) == n_set
+                else None
+            )
+            raw_col = vm.get("part_color_role")
+            col_arr = (
+                np.asarray(raw_col, dtype=np.int64)
+                if raw_col is not None and len(raw_col) == n_set
+                else None
+            )
+            pos_by_vocab: dict[int, list[int]] = {}
+            for k, v in enumerate(pv_arr.tolist()):
+                pos_by_vocab.setdefault(int(v), []).append(k)
+
+            def _match_in_cands(
+                cands: list[int],
+                prior_v: np.ndarray,
+                child_pos: np.ndarray | None,
+                prior_pos: np.ndarray | None,
+                child_col: int | None,
+                prior_col: np.ndarray | None,
+            ) -> int | None:
+                m = int(prior_v.shape[0])
+                if not cands:
+                    return None
+
+                def _window_ok(k: int, pos_tol: float | None, check_col: bool) -> bool:
+                    if k < m:
+                        return False
+                    if check_col and col_arr is not None and child_col is not None:
+                        if int(col_arr[k]) != child_col:
+                            return False
+                    if pos_tol is not None and pos_arr is not None and child_pos is not None:
+                        if float(np.linalg.norm(pos_arr[k] - child_pos)) > pos_tol:
+                            return False
+                    if m > 0:
+                        if not np.array_equal(pv_arr[k - m : k], prior_v):
+                            return False
+                        if check_col and col_arr is not None and prior_col is not None and len(prior_col) == m:
+                            if not np.array_equal(col_arr[k - m : k], prior_col):
+                                return False
+                        if pos_tol is not None and pos_arr is not None and prior_pos is not None and len(prior_pos) == m:
+                            diffs = pos_arr[k - m : k] - prior_pos
+                            if float(np.max(np.linalg.norm(diffs, axis=-1))) > pos_tol:
+                                return False
+                    return True
+
+                for k in cands:
+                    if _window_ok(k, pos_tol=0.05, check_col=True):
+                        return k
+                for k in cands:
+                    if _window_ok(k, pos_tol=1.0, check_col=False):
+                        return k
+                for k in cands:
+                    if _window_ok(k, pos_tol=None, check_col=True):
+                        return k
+                for k in cands:
+                    if _window_ok(k, pos_tol=None, check_col=False):
+                        return k
+                return None
+
+            min_k = 0
+            for ds_idx in ds_indices:
+                rec = self.base.steps[self.valid_indices[ds_idx]]
+                child_v = int(rec.get("child_vocab_idx", -1))
+                all_cands = pos_by_vocab.get(child_v)
+                if not all_cands:
+                    continue
+                prior_v = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
+                m = int(prior_v.shape[0])
+                c_pos_raw = rec.get("child_pos_mm")
+                child_pos = np.asarray(c_pos_raw, dtype=np.float32) if c_pos_raw is not None else None
+                p_pos_raw = rec.get("prior_pos_mm")
+                prior_pos = np.asarray(p_pos_raw, dtype=np.float32) if p_pos_raw is not None else None
+                c_col_raw = rec.get("child_color_role")
+                child_col = int(c_col_raw) if c_col_raw is not None else None
+                p_col_raw = rec.get("prior_color_role")
+                prior_col = np.asarray(p_col_raw, dtype=np.int64) if p_col_raw is not None else None
+
+                mono_cands = [k for k in all_cands if k >= max(min_k, m)]
+                best_k = _match_in_cands(mono_cands, prior_v, child_pos, prior_pos, child_col, prior_col)
+                if best_k is None and min_k > m:
+                    full_cands = [k for k in all_cands if k >= m]
+                    best_k = _match_in_cands(full_cands, prior_v, child_pos, prior_pos, child_col, prior_col)
+                if best_k is not None:
+                    resolved[ds_idx] = best_k
+                    if best_k >= min_k:
+                        min_k = best_k + 1
+        return resolved
 
     def __len__(self) -> int:
         return len(self.valid_indices)
@@ -627,14 +743,13 @@ class Stage2VisionDataset(Dataset):
         return pool[(idx * 2654435761) % len(pool)] if pool else None
 
     def _step_bow_and_novelty(
-        self, true_sid: str, rec: dict[str, Any]
-    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
-        """Compute full-set BoW, remaining-to-place BoW, and first-appearance novelty flag.
+        self, idx: int, true_sid: str, rec: dict[str, Any]
+    ) -> tuple[np.ndarray, np.ndarray, bool, bool, bool, int]:
+        """Compute full-set BoW, remaining-to-place BoW, novelty flag, label validity, and true step index.
 
-        Remaining BoW subtracts already-placed part counts from the target set multiset so
-        a blind "repeat last placed part" policy cannot score artificially high once a part
-        type's remaining quota is exhausted. `is_novel` is True iff `child_vocab_idx` has
-        never appeared in the assembly before `child_step`.
+        Uses the exact 0-based assembly sequence index (`self._valid_placed_idx[idx]`) into
+        `views_meta[sid]['part_vocab_idx']` rather than LDraw `0 STEP` (`child_step`), which
+        resets to 0 inside MPD submodels and groups multiple parts per step.
         """
         v_size = self._vocab_size
         bow_idx, _, _ = self._set_vision_targets[true_sid]
@@ -644,34 +759,39 @@ class Stage2VisionDataset(Dataset):
 
         has_complete = bool(self._set_has_complete_vision_labels[true_sid])
         child_v = int(rec.get("child_vocab_idx", -1))
-        child_step = int(rec.get("child_step", -1))
         pv_arr = self._set_part_vocab_seq.get(true_sid)
+        placed_idx = self._valid_placed_idx[idx] if 0 <= idx < len(self._valid_placed_idx) else None
 
-        if pv_arr is not None:
-            if 0 <= child_step < len(pv_arr) and int(pv_arr[child_step]) == child_v:
-                placed_prefix = pv_arr[:child_step]
-                rem_suffix = pv_arr[child_step:]
-                rem_bow_vec = np.zeros(v_size, dtype=np.float32)
-                rem_valid = rem_suffix[(rem_suffix >= 0) & (rem_suffix < v_size)]
-                if rem_valid.size > 0:
-                    rem_bow_vec[rem_valid] = 1.0
-                is_novel = bool(0 <= child_v < v_size and not np.any(placed_prefix == child_v))
-            else:
-                valid_all = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
-                total_cnt = np.bincount(valid_all, minlength=v_size)
-                prior_arr = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
-                prior_valid = prior_arr[(prior_arr >= 0) & (prior_arr < v_size)]
-                prior_cnt = np.bincount(prior_valid, minlength=v_size)
-                rem_bow_vec = (total_cnt > prior_cnt).astype(np.float32)
-                if 0 <= child_v < v_size:
-                    rem_bow_vec[child_v] = 1.0
-                is_novel = bool(0 <= child_v < v_size and prior_cnt[child_v] == 0)
+        if pv_arr is not None and placed_idx is not None and 0 <= placed_idx < len(pv_arr):
+            placed_prefix = pv_arr[:placed_idx]
+            rem_suffix = pv_arr[placed_idx:]
+            rem_bow_vec = np.zeros(v_size, dtype=np.float32)
+            rem_valid = rem_suffix[(rem_suffix >= 0) & (rem_suffix < v_size)]
+            if rem_valid.size > 0:
+                rem_bow_vec[rem_valid] = 1.0
+            is_novel = bool(0 <= child_v < v_size and not np.any(placed_prefix == child_v))
+            rem_bow_valid = has_complete
+            step_index_val = int(placed_idx)
+        elif pv_arr is not None:
+            valid_all = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
+            total_cnt = np.bincount(valid_all, minlength=v_size)
+            prior_arr = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
+            prior_valid = prior_arr[(prior_arr >= 0) & (prior_arr < v_size)]
+            prior_cnt = np.bincount(prior_valid, minlength=v_size)
+            rem_bow_vec = (total_cnt > prior_cnt).astype(np.float32)
+            if 0 <= child_v < v_size:
+                rem_bow_vec[child_v] = 1.0
+            is_novel = bool(0 <= child_v < v_size and prior_cnt[child_v] == 0)
+            rem_bow_valid = False
+            step_index_val = max(int(len(prior_arr)), int(rec.get("child_step", 0)))
         else:
             prior_arr = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
             prior_valid = prior_arr[(prior_arr >= 0) & (prior_arr < v_size)]
             rem_bow_vec = bow_vec.copy()
             is_novel = bool(0 <= child_v < v_size and not np.any(prior_valid == child_v))
-        return bow_vec, rem_bow_vec, is_novel, has_complete
+            rem_bow_valid = False
+            step_index_val = max(int(len(prior_arr)), int(rec.get("child_step", 0)))
+        return bow_vec, rem_bow_vec, is_novel, has_complete, rem_bow_valid, step_index_val
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         base_idx = self.valid_indices[idx]
@@ -711,7 +831,9 @@ class Stage2VisionDataset(Dataset):
             while len(chosen_v) < self.num_views:
                 chosen_v.append(chosen_v[-1])
 
-        bow_vec, rem_bow_vec, is_novel, has_complete = self._step_bow_and_novelty(true_sid, rec)
+        bow_vec, rem_bow_vec, is_novel, has_complete, rem_bow_valid, step_index_val = (
+            self._step_bow_and_novelty(idx, true_sid, rec)
+        )
 
         if self.skip_images:
             cam_np = np.asarray(
@@ -723,9 +845,10 @@ class Stage2VisionDataset(Dataset):
             item["camera_params"] = torch.from_numpy(cam_np)
             item["target_vis_bow"] = torch.from_numpy(bow_vec)
             item["target_rem_bow"] = torch.from_numpy(rem_bow_vec)
+            item["target_rem_bow_valid"] = torch.tensor(rem_bow_valid, dtype=torch.bool)
             item["target_is_novel"] = torch.tensor(is_novel, dtype=torch.bool)
             item["target_vis_labels_valid"] = torch.tensor(has_complete, dtype=torch.bool)
-            item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
+            item["step_index"] = torch.tensor(step_index_val, dtype=torch.long)
             item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
             return item
 
@@ -815,11 +938,12 @@ class Stage2VisionDataset(Dataset):
         item["target_proj_vis"] = torch.from_numpy(p_vis[0] if self.num_views == 1 else p_vis)
         item["target_vis_bow"] = torch.from_numpy(bow_vec)
         item["target_rem_bow"] = torch.from_numpy(rem_bow_vec)
+        item["target_rem_bow_valid"] = torch.tensor(rem_bow_valid, dtype=torch.bool)
         item["target_is_novel"] = torch.tensor(is_novel, dtype=torch.bool)
         item["target_vis_color_hist"] = torch.from_numpy(col_hist.copy())
         item["target_vis_bbox_mm"] = torch.from_numpy(bbox_mm.copy())
         item["target_vis_labels_valid"] = torch.tensor(has_complete, dtype=torch.bool)
-        item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
+        item["step_index"] = torch.tensor(step_index_val, dtype=torch.long)
         # Mode ID: 1 = single-view reference image, 2 = 4-view canonical inspection
         item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
         return item
@@ -839,6 +963,7 @@ def collate_stage2_batch(
         "target_proj_vis",
         "target_vis_bow",
         "target_rem_bow",
+        "target_rem_bow_valid",
         "target_is_novel",
         "target_vis_color_hist",
         "target_vis_bbox_mm",
@@ -865,10 +990,12 @@ def select_stratified_stage2_indices(
     sets evenly before drawing an additional step from any set.
     """
     by_set: dict[str, list[tuple[int, int]]] = {}
+    placed_map = getattr(dataset, "_valid_placed_idx", None)
     for idx, base_idx in enumerate(dataset.valid_indices):
         rec = dataset.base.steps[base_idx]
         sid = str(rec.get("set_id", ""))
-        step_i = int(rec.get("child_step", 0))
+        p_idx = placed_map[idx] if (placed_map is not None and idx < len(placed_map)) else None
+        step_i = int(p_idx) if p_idx is not None else int(rec.get("child_step", 0))
         by_set.setdefault(sid, []).append((step_i, idx))
 
     if not by_set:
@@ -1123,6 +1250,7 @@ def evaluate_stage2_loader(
             t_pvis = None if force_no_image else _to_device(batch.get("target_proj_vis"), dev)
             t_vbow_eval = _to_device(batch.get("target_vis_bow"), dev)
             t_rem_bow_eval = _to_device(batch.get("target_rem_bow"), dev)
+            t_rem_valid_eval = _to_device(batch.get("target_rem_bow_valid"), dev)
             t_is_novel_eval = _to_device(batch.get("target_is_novel"), dev)
             t_vvalid_eval = _to_device(batch.get("target_vis_labels_valid"), dev)
             t_vbow = None if force_no_image else t_vbow_eval
@@ -1189,8 +1317,9 @@ def evaluate_stage2_loader(
                         and t_rem_bow_eval.shape[-1] == act.vocab_logits.shape[-1]
                     ):
                         rem_mask = is_pos
-                        if t_vvalid_eval is not None:
-                            rem_mask = rem_mask & t_vvalid_eval.to(device=dev, dtype=torch.bool)
+                        rem_valid_t = t_rem_valid_eval if t_rem_valid_eval is not None else t_vvalid_eval
+                        if rem_valid_t is not None:
+                            rem_mask = rem_mask & rem_valid_t.to(device=dev, dtype=torch.bool)
                         if bool(rem_mask.any()):
                             rb_sub = t_rem_bow_eval[rem_mask].float() > 0.5
                             p1_sub = pred_v1[rem_mask].unsqueeze(-1)
@@ -1424,6 +1553,8 @@ def evaluate_stage2_visual_lift(
             "total_sets": len(ds._split_set_ids),
             "stratified": bool(stratified),
             "seed": int(seed),
+            "placed_idx_aligned_steps": sum(1 for i in indices if ds._valid_placed_idx[i] is not None),
+            "placed_idx_unaligned_steps": sum(1 for i in indices if ds._valid_placed_idx[i] is None),
             "random_wrong_steps": len(random_indices),
             "same_palette_steps": len(palette_indices),
             "same_palette_fraction": len(palette_indices) / max(len(indices), 1),
