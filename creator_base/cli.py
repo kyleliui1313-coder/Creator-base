@@ -577,6 +577,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         image_aug=args.image_aug,
         freeze_mesh2token=args.freeze_mesh2token,
         vision_drop_prob=args.vision_drop_prob,
+        color_meta_drop_prob=args.color_meta_drop_prob,
     )
     use_warmup = int(args.warmup_epochs) > 0
     trainer = Stage2VisionSFTTrainer(
@@ -584,6 +585,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         s2_cfg,
         freeze_shallow_vision=True,
         adapter_warmup=use_warmup,
+        freeze_backbone=args.freeze_backbone,
         vision_backbone_lr=args.vision_backbone_lr,
         vision_chunk_size=args.vision_chunk_size,
         joint_muon_lr=args.joint_muon_lr,
@@ -1240,6 +1242,18 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Keep Stage 0B Mesh2Token frozen during Stage 2 (default: True)",
+    )
+    p_ts2.add_argument(
+        "--freeze-backbone",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Keep 20.9M Stage 1B Backbone & non-vocab heads frozen in Phase 2 while unfreezing deep ConvNeXt + VocabColorHead.vis_xattn (default: False)",
+    )
+    p_ts2.add_argument(
+        "--color-meta-drop-prob",
+        type=float,
+        default=0.0,
+        help="Probability of zeroing local_meta[:,0:8] color one-hots on image-present training samples (default: 0.0)",
     )
     p_ts2.add_argument("--device", type=str, default="cuda")
     p_ts2.add_argument("--fp16", action="store_true")

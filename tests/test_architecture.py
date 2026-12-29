@@ -31,7 +31,7 @@ def test_parameter_budget_within_40m() -> None:
     assert 3.8e6 <= summary["mesh2token"] <= 4.6e6
     assert 9.0e6 <= summary["vision_stem"] <= 11.0e6
     assert 19.5e6 <= summary["backbone"] <= 22.5e6
-    assert 3.2e6 <= summary["heads"] <= 4.2e6
+    assert 3.2e6 <= summary["heads"] <= 4.5e6
     assert summary["mtp_subhead"] < 0.8e6
     assert summary["total_inference"] <= 40.0e6
 

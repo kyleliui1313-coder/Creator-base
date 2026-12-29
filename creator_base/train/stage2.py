@@ -883,6 +883,10 @@ def evaluate_stage2_loader(
     early_focus = 0.0
     early_vocab1 = 0.0
     early_pair1 = 0.0
+    early_color = 0.0
+    bow_hit1 = 0.0
+    bow_hit5 = 0.0
+    bow_hit_total = 0.0
 
     proj_uv_abs_sum = 0.0
     proj_uv_count = 0.0
@@ -994,10 +998,12 @@ def evaluate_stage2_loader(
             ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
             t_puv = None if force_no_image else _to_device(batch.get("target_proj_uv"), dev)
             t_pvis = None if force_no_image else _to_device(batch.get("target_proj_vis"), dev)
-            t_vbow = None if force_no_image else _to_device(batch.get("target_vis_bow"), dev)
+            t_vbow_eval = _to_device(batch.get("target_vis_bow"), dev)
+            t_vvalid_eval = _to_device(batch.get("target_vis_labels_valid"), dev)
+            t_vbow = None if force_no_image else t_vbow_eval
             t_vcol = None if force_no_image else _to_device(batch.get("target_vis_color_hist"), dev)
             t_vbb = None if force_no_image else _to_device(batch.get("target_vis_bbox_mm"), dev)
-            t_vvalid = None if force_no_image else _to_device(batch.get("target_vis_labels_valid"), dev)
+            t_vvalid = None if force_no_image else t_vvalid_eval
 
             bd = assembly_decision_loss(
                 actions=step_out.actions,
@@ -1045,14 +1051,31 @@ def evaluate_stage2_loader(
 
                 v_ok = None
                 if act.vocab_logits is not None and t_vocab is not None:
-                    v_ok = act.vocab_logits.argmax(dim=-1) == t_vocab
+                    pred_v1 = act.vocab_logits.argmax(dim=-1)
+                    v_ok = pred_v1 == t_vocab
                     vocab_top1 += float(v_ok[is_pos].sum().item())
                     k5 = min(5, act.vocab_logits.shape[-1])
-                    top5 = act.vocab_logits[is_pos].topk(k5, dim=-1).indices
-                    vocab_top5 += float((top5 == t_vocab[is_pos].unsqueeze(-1)).any(dim=-1).sum().item())
+                    top5_all = act.vocab_logits.topk(k5, dim=-1).indices
+                    vocab_top5 += float((top5_all[is_pos] == t_vocab[is_pos].unsqueeze(-1)).any(dim=-1).sum().item())
+                    if (
+                        t_vbow_eval is not None
+                        and t_vbow_eval.shape[-1] == act.vocab_logits.shape[-1]
+                    ):
+                        bow_mask = is_pos
+                        if t_vvalid_eval is not None:
+                            bow_mask = bow_mask & t_vvalid_eval.to(device=dev, dtype=torch.bool)
+                        if bool(bow_mask.any()):
+                            tb_sub = t_vbow_eval[bow_mask].float() > 0.5
+                            p1_sub = pred_v1[bow_mask].unsqueeze(-1)
+                            p5_sub = top5_all[bow_mask]
+                            bow_hit1 += float(tb_sub.gather(1, p1_sub).squeeze(-1).sum().item())
+                            bow_hit5 += float(tb_sub.gather(1, p5_sub).any(dim=-1).sum().item())
+                            bow_hit_total += float(bow_mask.sum().item())
 
+                c_ok = None
                 if t_color is not None:
-                    color_hits += float((act.color_logits.argmax(dim=-1)[is_pos] == t_color[is_pos]).sum().item())
+                    c_ok = act.color_logits.argmax(dim=-1) == t_color
+                    color_hits += float(c_ok[is_pos].sum().item())
 
                 p_ok = None
                 if act.contact is not None and t_pair is not None:
@@ -1071,6 +1094,8 @@ def evaluate_stage2_loader(
                         early_vocab1 += float(v_ok[is_early].sum().item())
                     if p_ok is not None:
                         early_pair1 += float(p_ok[is_early].sum().item())
+                    if c_ok is not None:
+                        early_color += float(c_ok[is_early].sum().item())
 
             if (
                 not force_no_image
@@ -1149,6 +1174,10 @@ def evaluate_stage2_loader(
         out[f"{prefix}_early_focus_acc"] = early_focus / early_total
         out[f"{prefix}_early_vocab_top1"] = early_vocab1 / early_total
         out[f"{prefix}_early_pair_top1"] = early_pair1 / early_total
+        out[f"{prefix}_early_color_acc"] = early_color / early_total
+    if bow_hit_total > 0.0:
+        out[f"{prefix}_pred_in_target_bow_top1"] = bow_hit1 / bow_hit_total
+        out[f"{prefix}_pred_in_target_bow_top5"] = bow_hit5 / bow_hit_total
     if proj_uv_count > 0.0:
         out[f"{prefix}_proj_uv_mae"] = proj_uv_abs_sum / proj_uv_count
     if proj_vis_count > 0.0:
@@ -1587,6 +1616,9 @@ def fit_stage2(
         wait_s = 0.0
         wait_start = time.perf_counter()
         last_factor = 1.0
+        accum = max(1, int(trainer.cfg.grad_accum_steps))
+        phase1_total_opt = max(1, (phase1_eff_total + accum - 1) // accum)
+        phase2_total_opt = max(1, (phase2_total_steps + accum - 1) // accum)
         for batch in _iter_interleaved_loaders(
             train_loader_v4,
             train_loader_v1,
@@ -1599,17 +1631,21 @@ def fit_stage2(
             wait_s += time.perf_counter() - wait_start
             global_step += 1
             if in_warmup_phase:
+                p_micro = max(1, global_step - phase1_start_step)
+                p_opt = ((p_micro - 1) // accum) + 1
                 factor = _phase_lr_factor(
-                    phase_step=max(1, global_step - phase1_start_step),
-                    phase_total_steps=phase1_eff_total,
+                    phase_step=p_opt,
+                    phase_total_steps=phase1_total_opt,
                     warmup_steps=warmup_lr_steps,
                     min_lr_ratio=min_lr_ratio,
                 )
             else:
                 p2_start = 0 if phase2_start_step is None else phase2_start_step
+                p_micro = max(1, global_step - p2_start)
+                p_opt = ((p_micro - 1) // accum) + 1
                 factor = _phase_lr_factor(
-                    phase_step=max(1, global_step - p2_start),
-                    phase_total_steps=phase2_total_steps,
+                    phase_step=p_opt,
+                    phase_total_steps=phase2_total_opt,
                     warmup_steps=joint_warmup_steps,
                     min_lr_ratio=min_lr_ratio,
                 )
@@ -1652,9 +1688,12 @@ def fit_stage2(
             val_summary[f"val_lift_{key}"] = val_summary[f"val_{key}"] - val_summary[f"val_noimg_{key}"]
         for diag_key in (
             "color_acc",
+            "early_color_acc",
             "vocab_top5",
             "early_focus_acc",
             "early_vocab_top1",
+            "pred_in_target_bow_top1",
+            "pred_in_target_bow_top5",
             "local_to_vis_attn",
         ):
             if f"val_{diag_key}" in val_summary and f"val_noimg_{diag_key}" in val_summary:

@@ -88,7 +88,7 @@ def test_vision_stem_param_budget_zero_init_and_cross_view_flow() -> None:
     summary = model.parameter_summary()
     assert summary["mesh2token"] == 4_483_924
     assert summary["vision_stem"] == 9_953_353
-    assert summary["total_inference"] == 39_500_693
+    assert summary["total_inference"] == 39_616_309
     assert summary["total_inference"] <= 40_000_000
 
     vs = model.vision_stem.eval()
@@ -373,13 +373,13 @@ def test_legacy_stage2_ckpt_loads_in_visual_and_ort_benchmark_loaders(tmp_path: 
     torch.save({"model": legacy_sd, "epoch": 2}, ckpt)
 
     loaded_vis, meta = load_checkpoint_model(ckpt, device="cpu", require_vision=True)
-    assert meta["parameter_summary"]["total_inference"] == 39_500_693
+    assert meta["parameter_summary"]["total_inference"] == 39_616_309
     assert torch.all(loaded_vis.vision_stem.plucker_proj.weight == 0.0)
     assert torch.all(loaded_vis.vision_stem.cross_view_attn.out_proj.weight == 0.0)
     assert torch.all(loaded_vis.vision_stem.edge_80_to_40[2].weight == 0.0)
 
     loaded_ort = load_ort_bench_model(ckpt)
-    assert loaded_ort.parameter_summary()["total_inference"] == 39_500_693
+    assert loaded_ort.parameter_summary()["total_inference"] == 39_616_309
 
 
 def test_visual_hull_penalizes_far_out_of_bounds_parts_consistently() -> None:

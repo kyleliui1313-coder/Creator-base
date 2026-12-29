@@ -156,6 +156,7 @@ class StageTrainConfig:
     image_aug_erasing_prob: float = 0.50
     freeze_mesh2token: bool = True   # Lock Stage 0A/0B geometry IoU & port semantics in Stage 1
     vision_drop_prob: float = 0.35   # 30%-40% random vision drop for blind-box mode
+    color_meta_drop_prob: float = 0.0  # Drop local_meta[:,0:8] color one-hots on image-present steps only
     qat_final_fraction: float = 0.05 # final 5% steps of Stage 3 run QAT
 
 
@@ -496,6 +497,7 @@ class Stage2VisionSFTTrainer:
         cfg: StageTrainConfig | None = None,
         freeze_shallow_vision: bool = True,
         adapter_warmup: bool = False,
+        freeze_backbone: bool = False,
         vision_backbone_lr: float | None = None,
         vision_chunk_size: int | None = 4,
         joint_muon_lr: float | None = None,
@@ -508,6 +510,7 @@ class Stage2VisionSFTTrainer:
         self.vision_chunk_size = vision_chunk_size
         self._adapter_warmup = bool(adapter_warmup)
         self._freeze_shallow_vision = bool(freeze_shallow_vision)
+        self._freeze_backbone = bool(freeze_backbone)
         self._joint_muon_lr = float(joint_muon_lr) if joint_muon_lr is not None else None
         self._joint_adamw_lr = float(joint_adamw_lr) if joint_adamw_lr is not None else None
         self._joint_vision_backbone_lr = (
@@ -528,7 +531,7 @@ class Stage2VisionSFTTrainer:
             self.model.stage0_aux.eval()
 
         if adapter_warmup:
-            # Phase 1: align vision adapters, foveation, world_pose_proj, vis_lift, mode_tokens_bank, and aux heads
+            # Phase 1: align vision adapters, foveation, world_pose_proj, vis_lift, vis_xattn, mode_tokens, aux heads
             self.model.vision_stem.backbone.freeze_shallow(num_stages=4)
             for p in self.model.backbone.parameters():
                 p.requires_grad = False
@@ -541,8 +544,13 @@ class Stage2VisionSFTTrainer:
             self.model.backbone.mode_tokens_bank.requires_grad = True
             for p in self.model.heads.parameters():
                 p.requires_grad = False
-        elif freeze_shallow_vision:
-            self.model.vision_stem.backbone.freeze_shallow(num_stages=2)
+            for p in self.model.heads.vocab_color.vis_xattn.parameters():
+                p.requires_grad = True
+        else:
+            if freeze_shallow_vision:
+                self.model.vision_stem.backbone.freeze_shallow(num_stages=2)
+            if self._freeze_backbone:
+                self._apply_frozen_backbone_mask()
 
         vis_lr = (
             float(vision_backbone_lr)
@@ -577,6 +585,22 @@ class Stage2VisionSFTTrainer:
         self._accum_step = 0
         self.optimizer.zero_grad()
 
+    def _apply_frozen_backbone_mask(self) -> None:
+        """Freeze the 20.9M Stage 1B Backbone & non-vocab heads while keeping visual bridges & VocabColorHead trainable."""
+        for p in self.model.backbone.parameters():
+            p.requires_grad = False
+        for p in self.model.backbone.world_pose_proj.parameters():
+            p.requires_grad = True
+        for p in self.model.backbone.vis_lift_norm.parameters():
+            p.requires_grad = True
+        for p in self.model.backbone.vis_lift_proj.parameters():
+            p.requires_grad = True
+        self.model.backbone.mode_tokens_bank.requires_grad = True
+        for p in self.model.heads.parameters():
+            p.requires_grad = False
+        for p in self.model.heads.vocab_color.parameters():
+            p.requires_grad = True
+
     def load_stage1_checkpoint(
         self,
         ckpt_path: str | Path,
@@ -607,6 +631,7 @@ class Stage2VisionSFTTrainer:
             "vision_stem.edge_80_to_40.",
             "vision_stem.plucker_proj.",
             "vision_stem.cross_view_attn.",
+            "heads.vocab_color.vis_xattn.",
         )
         skip = ("vision_stem.backbone.",) if preserve_vision_backbone else ()
         filtered = {k: v for k, v in sd.items() if not k.startswith(skip)}
@@ -654,12 +679,15 @@ class Stage2VisionSFTTrainer:
         joint_adamw_lr: float | None = None,
         joint_vision_backbone_lr: float | None = None,
     ) -> int:
-        """Transition Phase 1 -> Phase 2: unfreeze backbone, heads, and deep ConvNeXt stages."""
+        """Transition Phase 1 -> Phase 2: unfreeze deep ConvNeXt stages and (unless frozen) Backbone/Heads."""
         self._adapter_warmup = False
-        for p in self.model.backbone.parameters():
-            p.requires_grad = True
-        for p in self.model.heads.parameters():
-            p.requires_grad = True
+        if self._freeze_backbone:
+            self._apply_frozen_backbone_mask()
+        else:
+            for p in self.model.backbone.parameters():
+                p.requires_grad = True
+            for p in self.model.heads.parameters():
+                p.requires_grad = True
         keep_frozen = max(0, 4 - int(unfreeze_deep_vision_stages))
         self.model.vision_stem.backbone.unfreeze_all()
         if keep_frozen > 0:
@@ -732,7 +760,9 @@ class Stage2VisionSFTTrainer:
                     "fp16": self.cfg.fp16,
                     "bf16": self.cfg.bf16,
                     "freeze_mesh2token": self.cfg.freeze_mesh2token,
+                    "freeze_backbone": bool(self._freeze_backbone),
                     "vision_drop_prob": self.cfg.vision_drop_prob,
+                    "color_meta_drop_prob": self.cfg.color_meta_drop_prob,
                 },
                 "metrics": metrics or {},
             },
@@ -785,6 +815,8 @@ class Stage2VisionSFTTrainer:
             self.model.backbone.mode_tokens_bank.requires_grad = True
             for p in self.model.heads.parameters():
                 p.requires_grad = False
+            for p in self.model.heads.vocab_color.vis_xattn.parameters():
+                p.requires_grad = True
         elif phase == "joint":
             self._adapter_warmup = False
             self._freeze_shallow_vision = True
@@ -792,10 +824,14 @@ class Stage2VisionSFTTrainer:
             self.model.vision_stem.backbone.unfreeze_all()
             if keep_frozen > 0:
                 self.model.vision_stem.backbone.freeze_shallow(num_stages=keep_frozen)
+            if self._freeze_backbone:
+                self._apply_frozen_backbone_mask()
         elif phase == "joint_full_vis":
             self._adapter_warmup = False
             self._freeze_shallow_vision = False
             self.model.vision_stem.backbone.unfreeze_all()
+            if self._freeze_backbone:
+                self._apply_frozen_backbone_mask()
 
     def _align_optimizer_layout_for_state(
         self,
@@ -874,6 +910,7 @@ class Stage2VisionSFTTrainer:
             "vision_stem.edge_80_to_40.",
             "vision_stem.plucker_proj.",
             "vision_stem.cross_view_attn.",
+            "heads.vocab_color.vis_xattn.",
         )
         expected = self.model.state_dict()
         missing_non_opt = [
@@ -1077,6 +1114,18 @@ class Stage2VisionSFTTrainer:
                     erasing_prob=self.cfg.image_aug_erasing_prob,
                 )
 
+        local_meta_in = _to_device(batch["local_meta"], self.device)
+        if float(self.cfg.color_meta_drop_prob) > 0.0 and not all_dropped and local_meta_in.shape[-1] >= 8:
+            has_img = (
+                (~drop_mask)
+                if drop_mask is not None
+                else torch.ones(B, dtype=torch.bool, device=self.device)
+            )
+            drop_col = has_img & (torch.rand(B, device=self.device) < float(self.cfg.color_meta_drop_prob))
+            if bool(drop_col.any()):
+                local_meta_in = local_meta_in.clone()
+                local_meta_in[drop_col, :, :8] = 0.0
+
         with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
             e_vocab = _resolve_live_vocab(self.model, batch, self.device)
             step_out = self.model.forward_step(
@@ -1084,7 +1133,7 @@ class Stage2VisionSFTTrainer:
                 macro_meta=_to_device(batch["macro_meta"], self.device),
                 macro_mask=_to_device(batch["macro_mask"], self.device),
                 local_e_part=_to_device(batch["local_e_part"], self.device),
-                local_meta=_to_device(batch["local_meta"], self.device),
+                local_meta=local_meta_in,
                 local_pos_mm=_to_device(batch["local_pos_mm"], self.device),
                 local_quat_xyzw=_to_device(batch["local_quat_xyzw"], self.device),
                 local_mask=local_mask,

@@ -58,6 +58,7 @@ _OPTIONAL_LEGACY_SUFFIXES = (
     "vision_stem.edge_80_to_40.",
     "vision_stem.plucker_proj.",
     "vision_stem.cross_view_attn.",
+    "heads.vocab_color.vis_xattn.",
     "heads.contact_manifold.angle_mode_head.",
     "heads.contact_manifold.zero_delta_head.",
 )
@@ -368,6 +369,7 @@ def load_checkpoint_model(
                     "vision_stem.edge_80_to_40.",
                     "vision_stem.plucker_proj.",
                     "vision_stem.cross_view_attn.",
+                    "heads.vocab_color.vis_xattn.",
                 )
             ):
                 filtered[k] = model_sd[k].clone()

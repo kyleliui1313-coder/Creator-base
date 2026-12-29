@@ -109,6 +109,49 @@ class FocusOpHead(nn.Module):
         return focus_logits, op_logits, focus_feat
 
 
+class HeadVisualCrossAttention(nn.Module):
+    """Lightweight zero-init QK-Norm visual cross-attention for direct head-to-vision grounding.
+
+    Lets `VocabColorHead` query all 136 Transformer-processed visual tokens (`h_out[:, :n_vis]`)
+    directly without unfreezing the 20.9M Stage 1B Backbone. Zero-initialized `out_proj`
+    preserves exact step-0 parity for legacy checkpoints; FP32 attention logits prevent
+    FP16/BF16 AMP overflow; pure matmul+softmax ensures native ONNX opset 17 export.
+    """
+
+    def __init__(self, d_model: int = 448, d_inner: int = 64, n_heads: int = 4) -> None:
+        super().__init__()
+        if d_inner % n_heads != 0:
+            raise ValueError(f"d_inner ({d_inner}) must be divisible by n_heads ({n_heads})")
+        self.d_model = int(d_model)
+        self.d_inner = int(d_inner)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_inner // self.n_heads
+        self.scale = 1.0 / math.sqrt(self.head_dim)
+
+        self.q_norm = RMSNorm(self.d_model)
+        self.kv_norm = RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.d_inner, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.d_inner, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.d_inner, bias=False)
+        self.qk_q_norm = RMSNorm(self.head_dim)
+        self.qk_k_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, query_vec: torch.Tensor, vision_tokens: torch.Tensor) -> torch.Tensor:
+        B, N_vis, _ = vision_tokens.shape
+        q = self.q_proj(self.q_norm(query_vec)).view(B, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_norm(vision_tokens.to(dtype=query_vec.dtype))
+        k = self.k_proj(kv).view(B, N_vis, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv).view(B, N_vis, self.n_heads, self.head_dim).transpose(1, 2)
+        q = self.qk_q_norm(q)
+        k = self.qk_k_norm(k)
+        scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * self.scale
+        attn = F.softmax(scores, dim=-1).to(dtype=v.dtype)
+        ctx = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, self.d_inner)
+        return self.out_proj(ctx)
+
+
 class VocabColorHead(nn.Module):
     """Open dynamic vocabulary retrieval (dot-product against E_vocab) + 8 semantic color roles."""
 
@@ -124,14 +167,19 @@ class VocabColorHead(nn.Module):
         self.vocab_proj = nn.Linear(d, cfg.d_vocab)
         self.color_head = nn.Linear(d, cfg.num_color_roles)
         self.log_temp = nn.Parameter(torch.tensor(math.log(1.0 / cfg.vocab_temperature)))
+        with torch.random.fork_rng(devices=[]):
+            self.vis_xattn = HeadVisualCrossAttention(d_model=d, d_inner=64, n_heads=4)
 
     def forward(
         self,
         summary_token: torch.Tensor,
         focus_feat: torch.Tensor,
         e_vocab: torch.Tensor | None = None,
+        vision_tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
         h = self.trunk(torch.cat([summary_token, focus_feat], dim=-1))
+        if vision_tokens is not None and vision_tokens.shape[1] > 0:
+            h = h + self.vis_xattn(h, vision_tokens)
         vocab_query = self.vocab_proj(h)  # [B, 448]
         color_logits = self.color_head(h) # [B, 8]
 
@@ -614,6 +662,7 @@ class ActionAndCriticHeads(nn.Module):
         child_anchor_idx: torch.Tensor | None = None,
         candidate_cos_sin: torch.Tensor | None = None,
         candidate_delta_mm: torch.Tensor | None = None,
+        vision_tokens: torch.Tensor | None = None,
     ) -> ActionHeadsOutput:
         focus_logits, op_logits, focus_feat = self.focus_op(
             summary_token,
@@ -624,7 +673,7 @@ class ActionAndCriticHeads(nn.Module):
             focus_index=focus_index,
         )
         vocab_query, vocab_logits, color_logits = self.vocab_color(
-            summary_token, focus_feat, e_vocab=e_vocab
+            summary_token, focus_feat, e_vocab=e_vocab, vision_tokens=vision_tokens
         )
         critic_scores = self.critic(summary_token, focus_feat)
         mtp_out = self.mtp(summary_token, focus_feat, e_vocab=e_vocab)
