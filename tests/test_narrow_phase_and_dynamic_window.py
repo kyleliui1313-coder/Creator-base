@@ -31,7 +31,24 @@ def test_fast_witness_v2_matches_exact_grid_on_solid_and_boundary() -> None:
 
 def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     """_pair_gap canonicalizes (a,b) and never caches press-fit, None, near-boundary, or near-gate stud."""
-    import creator_base.connectors.contact as contact_mod
+    import sys
+    import types
+
+    calls: list[tuple[int, int]] = []
+    next_result: dict = {"mesh_clearance_mm": 0.25, "regime": "rigid", "method": "mesh", "selected_dist_mm": None}
+
+    def _fake_inspect(v, p0, p1, tol, exact_depth=False, fast_verdict_only=True):
+        calls.append((p0.vocab_index, p1.vocab_index))
+        return dict(next_result)
+
+    try:
+        import creator_base.connectors.contact as contact_mod
+        monkeypatch.setattr(contact_mod, "inspect_mating_gap", _fake_inspect)
+    except ModuleNotFoundError:
+        # CI runners without optional pyembree/embreex still execute the full _pair_gap cache safety test.
+        stub = types.ModuleType("creator_base.connectors.contact")
+        stub.inspect_mating_gap = _fake_inspect  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "creator_base.connectors.contact", stub)
 
     class _FakeVocab:
         connector = object()
@@ -46,14 +63,6 @@ def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.Mo
     entries = [vocab.get_by_index(0), vocab.get_by_index(1)]
     vocab.get_by_index = lambda i: entries[i]  # type: ignore[method-assign]
 
-    calls: list[tuple[int, int]] = []
-    next_result: dict = {"mesh_clearance_mm": 0.25, "regime": "rigid", "method": "mesh", "selected_dist_mm": None}
-
-    def _fake_inspect(v, p0, p1, tol, exact_depth=False, fast_verdict_only=True):
-        calls.append((p0.vocab_index, p1.vocab_index))
-        return dict(next_result)
-
-    monkeypatch.setattr(contact_mod, "inspect_mating_gap", _fake_inspect)
     ver = PhysicsVerifier()
     ver.bind_connector_vocab(vocab)  # type: ignore[arg-type]
 
