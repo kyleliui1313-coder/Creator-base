@@ -240,6 +240,24 @@ class _BeamBranch:
     cum_score: float
 
 
+def _canonical_part_pose_key(part: AssemblyPartState) -> tuple:
+    """Order- and double-cover-canonical 3D pose key (part_id, rounded pos, sign-canonical quat)."""
+    q = np.asarray(part.quat_xyzw, dtype=np.float64)
+    norm = float(np.linalg.norm(q))
+    if norm > 1e-8:
+        q = q / norm
+    for c in q:
+        if abs(c) > 1e-4:
+            if c < 0.0:
+                q = -q
+            break
+    return (
+        part.part_id,
+        tuple(np.rint(np.asarray(part.pos_mm, dtype=np.float64) * 2.0).astype(int).tolist()),
+        tuple(np.rint(q * 100.0).astype(int).tolist()),
+    )
+
+
 def run_verifier_beam_search(
     engine: Creator2AssemblyEngine,
     seed_part: AssemblyPartState,
@@ -317,13 +335,9 @@ def run_verifier_beam_search(
                 total_cands_all += cands
                 if ir is None:
                     continue
-                last_p = parts_c[-1]
-                sig = (
-                    len(parts_c),
-                    last_p.part_id,
-                    tuple(np.rint(last_p.pos_mm * 2.0).astype(int).tolist()),
-                    len({p.part_id for p in parts_c[1:]}),
-                )
+                # Deduplicate on the full placed assembly geometry (part_id, pos, sign-canonical quat)
+                # so distinct orientations or distinct parent histories are never collapsed.
+                sig = tuple(sorted(_canonical_part_pose_key(p) for p in parts_c[1:]))
                 if sig in seen_signatures:
                     continue
                 seen_signatures.add(sig)
@@ -447,7 +461,9 @@ def run_adaptive_recurrence_rollout(
         schedule = [(int(fast_loops), fast_b), (int(deep_loops), deep_b)] if use_fast else [(int(deep_loops), total_budget)]
 
         ir = None
-        for r_loops, cand_b in schedule:
+        for pass_idx, (r_loops, cand_b) in enumerate(schedule):
+            if use_fast and pass_idx > 0:
+                r2_escalations += 1
             ir, _ = engine.step_build(
                 parts=parts,
                 step_id=step_id,
@@ -471,10 +487,8 @@ def run_adaptive_recurrence_rollout(
             )
             total_cands += int(engine.last_step_diagnostics.get("model_candidates_tried", 0))
             if ir is not None:
-                if use_fast and r_loops == int(fast_loops):
+                if use_fast and pass_idx == 0:
                     r1_accepts += 1
-                else:
-                    r2_escalations += 1
                 break
         if ir is not None:
             steps_ok += 1

@@ -416,15 +416,14 @@ class Stage1MicrostructureTrainer:
         self.model.vision_stem.eval()
         if self.cfg.freeze_mesh2token:
             self.model.mesh2token.eval()
-        accum = max(1, int(self.cfg.grad_accum_steps))
-        local_mask = _to_device(batch["local_mask"], self.device)
-
         eff_loops = int(num_loops)
         if self.cfg.stochastic_recurrence:
             max_r = int(self.model.cfg.backbone.max_recurrence)
             probs = torch.tensor(self.cfg.recurrence_probs[:max_r], dtype=torch.float32)
             probs = probs / probs.sum().clamp_min(1e-6)
             eff_loops = int(torch.multinomial(probs, num_samples=1).item()) + 1
+        accum = max(1, int(self.cfg.grad_accum_steps))
+        local_mask = _to_device(batch["local_mask"], self.device)
 
         with _make_autocast(self.device, self.cfg.fp16):
             e_vocab = _resolve_live_vocab(self.model, batch, self.device)

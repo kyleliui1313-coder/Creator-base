@@ -11,6 +11,7 @@ from creator_base.inference.search import (
     VerifiedTrajectoryResult,
     compute_trajectory_score,
     run_adaptive_recurrence_rollout,
+    run_verifier_beam_search,
 )
 from creator_base.models.creator2 import Creator2Model
 from creator_base.train.stages import Stage1MicrostructureTrainer, StageTrainConfig
@@ -90,11 +91,56 @@ def test_adaptive_and_kickstart_enforce_strict_matched_candidate_budget() -> Non
         per_step_budget[sid] = per_step_budget.get(sid, 0) + b
     assert all(tot <= 64 for tot in per_step_budget.values())
 
-    # Kickstart K=2: steps 3..6 run pure R=2 (64) with zero R=1 calls!
+    # Kickstart K=2: steps 3..6 run pure R=2 (64) with zero R=1 calls and only step 1 escalated!
     seen_calls.clear()
     res_k = run_adaptive_recurrence_rollout(_FakeEngine(), seed, num_steps=6, fast_cand_budget=4, max_model_candidates=64, kickstart_steps=2)
-    assert res_k.strict_success and res_k.r1_accepts == 1
+    assert res_k.strict_success and res_k.r1_accepts == 1 and res_k.r2_escalations == 1
     assert all(nl == 2 and b == 64 for sid, nl, b in seen_calls if sid > 2)
+
+
+def test_beam_search_dedup_preserves_distinct_orientations_and_histories() -> None:
+    """Beam search deduplication must distinguish 90-deg rotated poses & distinct parent histories,
+    while collapsing identical assemblies (including q vs -q double-cover)."""
+    q0 = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    q90 = np.array([0.0, np.sin(np.pi / 4.0), 0.0, np.cos(np.pi / 4.0)], dtype=np.float32)
+    seen_step2_orientations: list[tuple[float, float]] = []
+
+    class _FakeVerifier:
+        _cg_adj = None
+        _cg_sigs = None
+
+        def evaluate_assembly(self, parts):
+            return AssemblyMetrics(True, 0.0, 1, True, 1.0, 0.8, len(parts))
+
+    class _OrientationEngine:
+        device = torch.device("cpu")
+        verifier = _FakeVerifier()
+        last_step_diagnostics: dict = {"model_candidates_tried": 1}
+
+        def step_build(self, *, parts, step_id, vocab_temperature, **kwargs):
+            if step_id == 1:
+                # Greedy branch places at (8, 4, 0) with q0; stochastic branch places at SAME pos with q90
+                q = q0.copy() if vocab_temperature == 0.0 else q90.copy()
+                parts.append(
+                    AssemblyPartState(1, "3001.dat", 0, np.array([8.0, 4.0, 0.0], dtype=np.float32), q, np.array([32.0, 9.6, 16.0], dtype=np.float32))
+                )
+                return type("IR", (), {"n_support": 2})(), (1.0, 1.0, 1.0)
+            # Step 2: both surviving step-1 branches place the EXACT same final part at (16, 4, 0)
+            # (even using -q0 on one branch), yet histories differ because part 1 had q0 vs q90.
+            seen_step2_orientations.append((float(parts[1].quat_xyzw[1]), float(vocab_temperature)))
+            q_step2 = (-q0).copy() if vocab_temperature == 0.0 else q0.copy()
+            parts.append(
+                AssemblyPartState(2, "3001.dat", 0, np.array([16.0, 4.0, 0.0], dtype=np.float32), q_step2, np.array([32.0, 9.6, 16.0], dtype=np.float32))
+            )
+            return type("IR", (), {"n_support": 2})(), (1.0, 1.0, 1.0)
+
+    seed = AssemblyPartState(0, "3001.dat", 0, np.zeros(3, dtype=np.float32), q0.copy(), np.array([32.0, 9.6, 16.0], dtype=np.float32))
+    res = run_verifier_beam_search(_OrientationEngine(), seed, beam_width=2, branch_factor=2, num_steps=2, vocab_temperature=0.35)
+    assert res.strict_success
+    # Both q0 (y=0.0) and q90 (y~0.707) step-1 branches must have survived into step 2!
+    step1_ys = {round(y, 2) for y, _ in seen_step2_orientations}
+    assert step1_ys == {0.0, 0.71}
+
 
 
 def test_yaw_aug_macro_bbox_swap_and_stochastic_recurrence() -> None:
