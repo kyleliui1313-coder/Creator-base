@@ -303,6 +303,8 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         muon_lr=args.muon_lr,
         adamw_lr=args.adamw_lr,
         freeze_mesh2token=args.freeze_mesh2token,
+        stochastic_recurrence=args.stochastic_recurrence,
+        deep_supervision_weight=args.deep_supervision_weight,
     )
     trainer = Stage1MicrostructureTrainer(model, s1_cfg)
     if args.init_stage0b:
@@ -319,6 +321,7 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         part_bank=shared_bank,
         max_local_parts=args.max_local_parts,
         hard_neg_prob=args.hard_neg_prob,
+        yaw_aug=args.yaw_aug,
     )
     val_ds = Stage1SequenceDataset(
         args.data_dir,
@@ -995,6 +998,9 @@ def main() -> None:
     p_ts1.add_argument("--muon-lr", type=float, default=1e-2)
     p_ts1.add_argument("--adamw-lr", type=float, default=3e-4)
     p_ts1.add_argument("--num-loops", type=int, default=2)
+    p_ts1.add_argument("--stochastic-recurrence", action="store_true", help="Sample R in {1..4} per training step")
+    p_ts1.add_argument("--deep-supervision-weight", type=float, default=0.0, help="Auxiliary R=1 loss weight when R>1")
+    p_ts1.add_argument("--yaw-aug", action="store_true", help="Random 90-deg Y-axis rotation augmentation (4x data)")
     p_ts1.add_argument("--max-local-parts", type=int, default=32)
     p_ts1.add_argument("--hard-neg-prob", type=float, default=0.25)
     p_ts1.add_argument(

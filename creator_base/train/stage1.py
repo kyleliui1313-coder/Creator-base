@@ -1437,6 +1437,7 @@ class Stage1SequenceDataset(Dataset):
         num_global_blocks: int = 64,
         hard_neg_prob: float = 0.25,
         max_delta_mm: float = 2.0,
+        yaw_aug: bool = False,
         seed: int = 42,
     ) -> None:
         root = Path(data_dir)
@@ -1449,6 +1450,7 @@ class Stage1SequenceDataset(Dataset):
         self.num_global_blocks = int(num_global_blocks)
         self.hard_neg_prob = float(hard_neg_prob)
         self.max_delta_mm = float(max_delta_mm)
+        self.yaw_aug = bool(yaw_aug and split == "train")
         self.seed = int(seed)
         self._verifier = PhysicsVerifier()
 
@@ -1818,6 +1820,43 @@ class Stage1SequenceDataset(Dataset):
             if self.split == "train"
             else np.random.default_rng(self.seed + idx * 31)
         )
+        if self.yaw_aug:
+            # Exact global 90-deg Y-axis yaw augmentation (4x geometric multiplier; ground plane y>=0
+            # and all parent-local contact-manifold targets remain 100% physically invariant).
+            k_yaw = int(rng.integers(0, 4))
+            if k_yaw != 0:
+                theta = float(k_yaw) * (0.5 * np.pi)
+                c_y, s_y = float(np.cos(theta)), float(np.sin(theta))
+                r_y = torch.tensor([[c_y, 0.0, s_y], [0.0, 1.0, 0.0], [-s_y, 0.0, c_y]], dtype=torch.float32)
+                lm = context["local_mask"].bool()
+                if bool(lm.any()):
+                    pos = context["local_pos_mm"].clone()
+                    pos[lm] = pos[lm] @ r_y.T
+                    context["local_pos_mm"] = pos
+                    # Left-multiply quaternion by q_y = [0, sin(theta/2), 0, cos(theta/2)]
+                    qy = np.array([0.0, np.sin(0.5 * theta), 0.0, np.cos(0.5 * theta)], dtype=np.float32)
+                    q_loc = context["local_quat_xyzw"].numpy().copy()
+                    for qi in np.flatnonzero(lm.numpy()):
+                        x1, y1, z1, w1 = qy
+                        x2, y2, z2, w2 = q_loc[qi]
+                        q_loc[qi] = np.array([
+                            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+                            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                        ], dtype=np.float32)
+                    context["local_quat_xyzw"] = torch.from_numpy(q_loc)
+                mm = context["macro_mask"].bool()
+                if bool(mm.any()):
+                    m_meta = context["macro_meta"].clone()
+                    m_meta[mm, 0:3] = m_meta[mm, 0:3] @ r_y.T
+                    if k_yaw in (1, 3):
+                        # Swap axis-aligned X and Z macro-block bbox extents under 90/270 deg Y-rotation
+                        dx_col = m_meta[mm, 3].clone()
+                        m_meta[mm, 3] = m_meta[mm, 5]
+                        m_meta[mm, 5] = dx_col
+                    m_meta[mm, 6:9] = m_meta[mm, 6:9] @ r_y.T
+                    context["macro_meta"] = m_meta
         is_neg = self.hard_neg_prob > 0.0 and float(rng.random()) < self.hard_neg_prob
 
         parent_vidx = int(rec["prior_vocab_idx"][focus_j])
