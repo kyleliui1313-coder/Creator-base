@@ -17,6 +17,7 @@ import math
 import queue
 import threading
 import time
+import zlib
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -569,6 +570,7 @@ class Stage2VisionDataset(Dataset):
                             cdict[int(st_i)] = cri
 
         self._set_vision_targets: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self._set_part_vocab_seq: dict[str, np.ndarray] = {}
         self._set_has_complete_vision_labels: dict[str, bool] = {}
         for sid in self._split_set_ids:
             vm_s = self.views_meta[sid]
@@ -576,6 +578,7 @@ class Stage2VisionDataset(Dataset):
             self._set_has_complete_vision_labels[sid] = has_complete
             if has_complete:
                 pv_arr = np.asarray(vm_s["part_vocab_idx"], dtype=np.int64)
+                self._set_part_vocab_seq[sid] = pv_arr
                 valid_pv = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
                 bow_idx = np.unique(valid_pv)
                 pr_arr = np.asarray(vm_s["part_color_role"], dtype=np.int64)
@@ -613,10 +616,62 @@ class Stage2VisionDataset(Dataset):
         return len(self.valid_indices)
 
     def _pick_distractor_set(self, true_sid: str, idx: int, same_palette: bool) -> str | None:
+        true_n_views = len(self.views_meta[true_sid]["image_relpaths"])
         color = self.views_meta[true_sid].get("dominant_ldraw_color_id")
         candidates = self._palette_to_sets.get(color, []) if same_palette else self._split_set_ids
-        pool = [s for s in candidates if s != true_sid]
+        pool = [
+            s
+            for s in candidates
+            if s != true_sid and len(self.views_meta[s]["image_relpaths"]) == true_n_views
+        ]
         return pool[(idx * 2654435761) % len(pool)] if pool else None
+
+    def _step_bow_and_novelty(
+        self, true_sid: str, rec: dict[str, Any]
+    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+        """Compute full-set BoW, remaining-to-place BoW, and first-appearance novelty flag.
+
+        Remaining BoW subtracts already-placed part counts from the target set multiset so
+        a blind "repeat last placed part" policy cannot score artificially high once a part
+        type's remaining quota is exhausted. `is_novel` is True iff `child_vocab_idx` has
+        never appeared in the assembly before `child_step`.
+        """
+        v_size = self._vocab_size
+        bow_idx, _, _ = self._set_vision_targets[true_sid]
+        bow_vec = np.zeros(v_size, dtype=np.float32)
+        if bow_idx.size > 0:
+            bow_vec[bow_idx] = 1.0
+
+        has_complete = bool(self._set_has_complete_vision_labels[true_sid])
+        child_v = int(rec.get("child_vocab_idx", -1))
+        child_step = int(rec.get("child_step", -1))
+        pv_arr = self._set_part_vocab_seq.get(true_sid)
+
+        if pv_arr is not None:
+            if 0 <= child_step < len(pv_arr) and int(pv_arr[child_step]) == child_v:
+                placed_prefix = pv_arr[:child_step]
+                rem_suffix = pv_arr[child_step:]
+                rem_bow_vec = np.zeros(v_size, dtype=np.float32)
+                rem_valid = rem_suffix[(rem_suffix >= 0) & (rem_suffix < v_size)]
+                if rem_valid.size > 0:
+                    rem_bow_vec[rem_valid] = 1.0
+                is_novel = bool(0 <= child_v < v_size and not np.any(placed_prefix == child_v))
+            else:
+                valid_all = pv_arr[(pv_arr >= 0) & (pv_arr < v_size)]
+                total_cnt = np.bincount(valid_all, minlength=v_size)
+                prior_arr = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
+                prior_valid = prior_arr[(prior_arr >= 0) & (prior_arr < v_size)]
+                prior_cnt = np.bincount(prior_valid, minlength=v_size)
+                rem_bow_vec = (total_cnt > prior_cnt).astype(np.float32)
+                if 0 <= child_v < v_size:
+                    rem_bow_vec[child_v] = 1.0
+                is_novel = bool(0 <= child_v < v_size and prior_cnt[child_v] == 0)
+        else:
+            prior_arr = np.asarray(rec.get("prior_vocab_idx", ()), dtype=np.int64)
+            prior_valid = prior_arr[(prior_arr >= 0) & (prior_arr < v_size)]
+            rem_bow_vec = bow_vec.copy()
+            is_novel = bool(0 <= child_v < v_size and not np.any(prior_valid == child_v))
+        return bow_vec, rem_bow_vec, is_novel, has_complete
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         base_idx = self.valid_indices[idx]
@@ -656,6 +711,8 @@ class Stage2VisionDataset(Dataset):
             while len(chosen_v) < self.num_views:
                 chosen_v.append(chosen_v[-1])
 
+        bow_vec, rem_bow_vec, is_novel, has_complete = self._step_bow_and_novelty(true_sid, rec)
+
         if self.skip_images:
             cam_np = np.asarray(
                 true_vm["camera_params"][chosen_v[0]]
@@ -664,6 +721,10 @@ class Stage2VisionDataset(Dataset):
                 dtype=np.float32,
             )
             item["camera_params"] = torch.from_numpy(cam_np)
+            item["target_vis_bow"] = torch.from_numpy(bow_vec)
+            item["target_rem_bow"] = torch.from_numpy(rem_bow_vec)
+            item["target_is_novel"] = torch.tensor(is_novel, dtype=torch.bool)
+            item["target_vis_labels_valid"] = torch.tensor(has_complete, dtype=torch.bool)
             item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
             item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
             return item
@@ -745,10 +806,7 @@ class Stage2VisionDataset(Dataset):
                     if p_vis[v_i, frontier_l] >= -0.5:
                         anc_uv[v_i] = np.clip(p_uv[v_i, frontier_l], -1.0, 1.0)
 
-        bow_idx, col_hist, bbox_mm = self._set_vision_targets[true_sid]
-        bow_vec = np.zeros(self._vocab_size, dtype=np.float32)
-        if bow_idx.size > 0:
-            bow_vec[bow_idx] = 1.0
+        _, col_hist, bbox_mm = self._set_vision_targets[true_sid]
 
         item["images"] = images_t
         item["camera_params"] = torch.from_numpy(cam_np)
@@ -756,11 +814,11 @@ class Stage2VisionDataset(Dataset):
         item["target_proj_uv"] = torch.from_numpy(p_uv[0] if self.num_views == 1 else p_uv)
         item["target_proj_vis"] = torch.from_numpy(p_vis[0] if self.num_views == 1 else p_vis)
         item["target_vis_bow"] = torch.from_numpy(bow_vec)
+        item["target_rem_bow"] = torch.from_numpy(rem_bow_vec)
+        item["target_is_novel"] = torch.tensor(is_novel, dtype=torch.bool)
         item["target_vis_color_hist"] = torch.from_numpy(col_hist.copy())
         item["target_vis_bbox_mm"] = torch.from_numpy(bbox_mm.copy())
-        item["target_vis_labels_valid"] = torch.tensor(
-            bool(self._set_has_complete_vision_labels[true_sid]), dtype=torch.bool
-        )
+        item["target_vis_labels_valid"] = torch.tensor(has_complete, dtype=torch.bool)
         item["step_index"] = torch.tensor(int(rec.get("child_step", 0)), dtype=torch.long)
         # Mode ID: 1 = single-view reference image, 2 = 4-view canonical inspection
         item["mode_id"] = torch.tensor(2 if self.num_views > 1 else 1, dtype=torch.long)
@@ -780,6 +838,8 @@ def collate_stage2_batch(
         "target_proj_uv",
         "target_proj_vis",
         "target_vis_bow",
+        "target_rem_bow",
+        "target_is_novel",
         "target_vis_color_hist",
         "target_vis_bbox_mm",
         "target_vis_labels_valid",
@@ -789,6 +849,57 @@ def collate_stage2_batch(
         if key in items[0]:
             batch[key] = torch.stack([it[key] for it in items], dim=0)
     return batch
+
+
+def select_stratified_stage2_indices(
+    dataset: Stage2VisionDataset,
+    max_samples: int | None = None,
+    *,
+    seed: int = 42,
+) -> list[int]:
+    """Select deterministic cross-set stratified sample indices covering all sets evenly.
+
+    Groups dataset indices by `set_id`, deterministically shuffles steps within each set
+    using a per-set CRC32 seed (independent of Python hash randomization), and interleaves
+    round-robin across all sets so any prefix of length `N` spans `min(N, num_sets)` unique
+    sets evenly before drawing an additional step from any set.
+    """
+    by_set: dict[str, list[tuple[int, int]]] = {}
+    for idx, base_idx in enumerate(dataset.valid_indices):
+        rec = dataset.base.steps[base_idx]
+        sid = str(rec.get("set_id", ""))
+        step_i = int(rec.get("child_step", 0))
+        by_set.setdefault(sid, []).append((step_i, idx))
+
+    if not by_set:
+        return []
+
+    set_ids = sorted(by_set.keys())
+    per_set_queues: list[list[int]] = []
+    for sid in set_ids:
+        entries = sorted(by_set[sid])
+        set_seed = (int(seed) * 1000003 + zlib.crc32(sid.encode("utf-8"))) & 0xFFFFFFFF
+        perm = np.random.default_rng(set_seed).permutation(len(entries))
+        per_set_queues.append([entries[int(p)][1] for p in perm])
+
+    set_order = np.random.default_rng(int(seed) & 0xFFFFFFFF).permutation(len(per_set_queues))
+    ordered_queues = [per_set_queues[int(i)] for i in set_order]
+
+    limit = len(dataset) if max_samples is None else min(len(dataset), max(0, int(max_samples)))
+    selected: list[int] = []
+    round_i = 0
+    while len(selected) < limit:
+        progressed = False
+        for q in ordered_queues:
+            if round_i < len(q):
+                selected.append(q[round_i])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        round_i += 1
+    return selected
 
 
 class ThreadedBatchPrefetcher:
@@ -860,11 +971,12 @@ def evaluate_stage2_loader(
     num_loops: int = 2,
     prefix: str = "val",
     force_no_image: bool = False,
+    target_override_mode: str | None = None,
     early_step_max: int = 10,
     use_thread_prefetch: bool = False,
     max_batches: int | None = None,
 ) -> dict[str, float]:
-    """Evaluate Stage 2 model on decision accuracy + 2D-3D projection MAE/vis + early-step breakdown."""
+    """Evaluate Stage 2 model on decision accuracy + Remaining BoW + Novel Part Acc + 2D-3D metrics."""
     model = trainer.model
     was_train = model.training
     model.eval()
@@ -884,9 +996,12 @@ def evaluate_stage2_loader(
     early_vocab1 = 0.0
     early_pair1 = 0.0
     early_color = 0.0
-    bow_hit1 = 0.0
-    bow_hit5 = 0.0
-    bow_hit_total = 0.0
+    rem_bow_hit1 = 0.0
+    rem_bow_hit5 = 0.0
+    rem_bow_total = 0.0
+    novel_vocab1 = 0.0
+    novel_vocab5 = 0.0
+    novel_total = 0.0
 
     proj_uv_abs_sum = 0.0
     proj_uv_count = 0.0
@@ -920,6 +1035,14 @@ def evaluate_stage2_loader(
     if force_no_image and ds_target is not None and hasattr(ds_target, "skip_images"):
         prev_skip_images = bool(ds_target.skip_images)
         ds_target.skip_images = True
+    prev_override_mode: str | None = None
+    if (
+        target_override_mode is not None
+        and ds_target is not None
+        and hasattr(ds_target, "target_override_mode")
+    ):
+        prev_override_mode = str(ds_target.target_override_mode)
+        ds_target.target_override_mode = str(target_override_mode)
 
     started = time.perf_counter()
     limit = len(loader) if max_batches is None else min(len(loader), max_batches)
@@ -999,6 +1122,8 @@ def evaluate_stage2_loader(
             t_puv = None if force_no_image else _to_device(batch.get("target_proj_uv"), dev)
             t_pvis = None if force_no_image else _to_device(batch.get("target_proj_vis"), dev)
             t_vbow_eval = _to_device(batch.get("target_vis_bow"), dev)
+            t_rem_bow_eval = _to_device(batch.get("target_rem_bow"), dev)
+            t_is_novel_eval = _to_device(batch.get("target_is_novel"), dev)
             t_vvalid_eval = _to_device(batch.get("target_vis_labels_valid"), dev)
             t_vbow = None if force_no_image else t_vbow_eval
             t_vcol = None if force_no_image else _to_device(batch.get("target_vis_color_hist"), dev)
@@ -1056,21 +1181,30 @@ def evaluate_stage2_loader(
                     vocab_top1 += float(v_ok[is_pos].sum().item())
                     k5 = min(5, act.vocab_logits.shape[-1])
                     top5_all = act.vocab_logits.topk(k5, dim=-1).indices
-                    vocab_top5 += float((top5_all[is_pos] == t_vocab[is_pos].unsqueeze(-1)).any(dim=-1).sum().item())
+                    v_ok5 = (top5_all == t_vocab.unsqueeze(-1)).any(dim=-1)
+                    vocab_top5 += float(v_ok5[is_pos].sum().item())
+
                     if (
-                        t_vbow_eval is not None
-                        and t_vbow_eval.shape[-1] == act.vocab_logits.shape[-1]
+                        t_rem_bow_eval is not None
+                        and t_rem_bow_eval.shape[-1] == act.vocab_logits.shape[-1]
                     ):
-                        bow_mask = is_pos
+                        rem_mask = is_pos
                         if t_vvalid_eval is not None:
-                            bow_mask = bow_mask & t_vvalid_eval.to(device=dev, dtype=torch.bool)
-                        if bool(bow_mask.any()):
-                            tb_sub = t_vbow_eval[bow_mask].float() > 0.5
-                            p1_sub = pred_v1[bow_mask].unsqueeze(-1)
-                            p5_sub = top5_all[bow_mask]
-                            bow_hit1 += float(tb_sub.gather(1, p1_sub).squeeze(-1).sum().item())
-                            bow_hit5 += float(tb_sub.gather(1, p5_sub).any(dim=-1).sum().item())
-                            bow_hit_total += float(bow_mask.sum().item())
+                            rem_mask = rem_mask & t_vvalid_eval.to(device=dev, dtype=torch.bool)
+                        if bool(rem_mask.any()):
+                            rb_sub = t_rem_bow_eval[rem_mask].float() > 0.5
+                            p1_sub = pred_v1[rem_mask].unsqueeze(-1)
+                            p5_sub = top5_all[rem_mask]
+                            rem_bow_hit1 += float(rb_sub.gather(1, p1_sub).squeeze(-1).sum().item())
+                            rem_bow_hit5 += float(rb_sub.gather(1, p5_sub).any(dim=-1).sum().item())
+                            rem_bow_total += float(rem_mask.sum().item())
+
+                    if t_is_novel_eval is not None:
+                        novel_mask = is_pos & t_is_novel_eval.to(device=dev, dtype=torch.bool)
+                        if bool(novel_mask.any()):
+                            novel_vocab1 += float(v_ok[novel_mask].sum().item())
+                            novel_vocab5 += float(v_ok5[novel_mask].sum().item())
+                            novel_total += float(novel_mask.sum().item())
 
                 c_ok = None
                 if t_color is not None:
@@ -1160,6 +1294,8 @@ def evaluate_stage2_loader(
             am._last_local_to_vis_attn = None
         if prev_skip_images is not None and ds_target is not None:
             ds_target.skip_images = prev_skip_images
+        if prev_override_mode is not None and ds_target is not None:
+            ds_target.target_override_mode = prev_override_mode
         if was_train:
             model.train()
 
@@ -1175,9 +1311,13 @@ def evaluate_stage2_loader(
         out[f"{prefix}_early_vocab_top1"] = early_vocab1 / early_total
         out[f"{prefix}_early_pair_top1"] = early_pair1 / early_total
         out[f"{prefix}_early_color_acc"] = early_color / early_total
-    if bow_hit_total > 0.0:
-        out[f"{prefix}_pred_in_target_bow_top1"] = bow_hit1 / bow_hit_total
-        out[f"{prefix}_pred_in_target_bow_top5"] = bow_hit5 / bow_hit_total
+    if rem_bow_total > 0.0:
+        out[f"{prefix}_rem_bow_top1"] = rem_bow_hit1 / rem_bow_total
+        out[f"{prefix}_rem_bow_top5"] = rem_bow_hit5 / rem_bow_total
+    if novel_total > 0.0:
+        out[f"{prefix}_novel_vocab_top1"] = novel_vocab1 / novel_total
+        out[f"{prefix}_novel_vocab_top5"] = novel_vocab5 / novel_total
+        out[f"{prefix}_novel_frac"] = novel_total / max(pos_total, 1.0)
     if proj_uv_count > 0.0:
         out[f"{prefix}_proj_uv_mae"] = proj_uv_abs_sum / proj_uv_count
     if proj_vis_count > 0.0:
@@ -1211,6 +1351,8 @@ def evaluate_stage2_visual_lift(
     part_bank: Stage1PartBank | None = None,
     views_meta: dict[str, dict[str, Any]] | None = None,
     cache_images_ram: bool = False,
+    stratified: bool = True,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Compare RGB controls at fixed target cameras, on matched held-out steps."""
     if split == "train" or (max_batches is not None and max_batches < 1):
@@ -1234,7 +1376,12 @@ def evaluate_stage2_visual_lift(
     if not len(ds):
         raise ValueError("No held-out steps with cached images")
     count = len(ds) if max_batches is None else min(len(ds), max_batches * batch_size)
-    indices = range(count)
+    indices: Sequence[int] = (
+        select_stratified_stage2_indices(ds, max_samples=count, seed=int(seed))
+        if stratified
+        else list(range(count))
+    )
+    unique_sets = len({str(ds.base.steps[ds.valid_indices[i]]["set_id"]) for i in indices})
 
     def _run(mode: str, subset: Sequence[int] = indices, force_no_image: bool = False) -> dict[str, float]:
         if not len(subset):
@@ -1245,7 +1392,9 @@ def evaluate_stage2_visual_lift(
         return evaluate_stage2_loader(trainer, loader, num_loops=num_loops,
                                       prefix=mode, force_no_image=force_no_image)
 
-    random_indices = list(indices) if len(ds._split_set_ids) > 1 else []
+    random_indices = [
+        i for i in indices if ds._pick_distractor_set(str(ds.base.steps[ds.valid_indices[i]]["set_id"]), i, False) is not None
+    ] if len(ds._split_set_ids) > 1 else []
     matched_sets = {sid for sid in ds._split_set_ids if ds._pick_distractor_set(sid, 0, True) is not None}
     palette_indices = [
         i for i in indices if str(ds.base.steps[ds.valid_indices[i]]["set_id"]) in matched_sets
@@ -1270,9 +1419,14 @@ def evaluate_stage2_visual_lift(
         "no_image": res_none,
         "camera_only": res_camera,
         "control_coverage": {
-            "steps": count, "random_wrong_steps": len(random_indices),
+            "steps": len(indices),
+            "unique_sets": unique_sets,
+            "total_sets": len(ds._split_set_ids),
+            "stratified": bool(stratified),
+            "seed": int(seed),
+            "random_wrong_steps": len(random_indices),
             "same_palette_steps": len(palette_indices),
-            "same_palette_fraction": len(palette_indices) / count,
+            "same_palette_fraction": len(palette_indices) / max(len(indices), 1),
         },
         "same_palette_matched_true": matched_true,
         "random_wrong_target": res_rand,
@@ -1289,6 +1443,18 @@ def evaluate_stage2_visual_lift(
             "focus_acc_vs_geom_broken": _lift("focus_acc", res_geom, "geom_broken"),
             "early_vocab_top1_vs_no_image": _lift("early_vocab_top1", res_none, "true"),
             "early_vocab_top1_vs_geom_broken": _lift("early_vocab_top1", res_geom, "geom_broken"),
+            "rem_bow_top1_vs_no_image": _lift("rem_bow_top1", res_none, "true"),
+            "rem_bow_top1_vs_random_wrong": _lift("rem_bow_top1", res_rand, "random_wrong"),
+            "rem_bow_top1_vs_same_palette_wrong": _lift("rem_bow_top1", res_pal, "same_palette_wrong"),
+            "rem_bow_top1_vs_geom_broken": _lift("rem_bow_top1", res_geom, "geom_broken"),
+            "novel_vocab_top1_vs_no_image": _lift("novel_vocab_top1", res_none, "true"),
+            "novel_vocab_top1_vs_random_wrong": _lift("novel_vocab_top1", res_rand, "random_wrong"),
+            "novel_vocab_top1_vs_same_palette_wrong": _lift("novel_vocab_top1", res_pal, "same_palette_wrong"),
+            "novel_vocab_top1_vs_geom_broken": _lift("novel_vocab_top1", res_geom, "geom_broken"),
+            "color_acc_vs_no_image": _lift("color_acc", res_none, "true"),
+            "color_acc_vs_random_wrong": _lift("color_acc", res_rand, "random_wrong"),
+            "early_color_acc_vs_no_image": _lift("early_color_acc", res_none, "true"),
+            "early_color_acc_vs_random_wrong": _lift("early_color_acc", res_rand, "random_wrong"),
         },
     }
 
@@ -1515,6 +1681,7 @@ def fit_stage2(
     initial_best_score: float = -float("inf"),
     selection: dict[str, Any] | None = None,
     max_noimg_drop: float = 0.02,
+    eval_wrong_image: bool = True,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Run two-phase Stage 2A Vision SFT (Phase 1 adapter warmup -> Phase 2 discriminative-LR joint)."""
@@ -1683,22 +1850,61 @@ def fit_stage2(
             trainer, val_loader, use_thread_prefetch=use_thread_prefetch, num_loops=num_loops, prefix="val_noimg",
             force_no_image=True, max_batches=val_max_batches
         ))
+        val_ds_unwrapped = _unwrap_stage2_dataset(val_loader)
+        can_eval_wrong_img = (
+            bool(eval_wrong_image)
+            and val_ds_unwrapped is not None
+            and len(val_ds_unwrapped._split_set_ids) > 1
+            and all(
+                val_ds_unwrapped._pick_distractor_set(sid, 0, False) is not None
+                for sid in val_ds_unwrapped._split_set_ids
+            )
+        )
+        if can_eval_wrong_img:
+            val_summary.update(
+                evaluate_stage2_loader(
+                    trainer,
+                    val_loader,
+                    use_thread_prefetch=use_thread_prefetch,
+                    num_loops=num_loops,
+                    prefix="val_wrong_img",
+                    target_override_mode="random_wrong",
+                    max_batches=val_max_batches,
+                )
+            )
         for key, base in selection["baseline"].items():
             val_summary[f"baseline_noimg_{key}"] = base
             val_summary[f"val_lift_{key}"] = val_summary[f"val_{key}"] - val_summary[f"val_noimg_{key}"]
         for diag_key in (
+            "focus_acc",
+            "vocab_top1",
+            "pair_top1",
             "color_acc",
             "early_color_acc",
             "vocab_top5",
             "early_focus_acc",
             "early_vocab_top1",
-            "pred_in_target_bow_top1",
-            "pred_in_target_bow_top5",
+            "rem_bow_top1",
+            "rem_bow_top5",
+            "novel_vocab_top1",
+            "novel_vocab_top5",
             "local_to_vis_attn",
         ):
-            if f"val_{diag_key}" in val_summary and f"val_noimg_{diag_key}" in val_summary:
+            if (
+                f"val_lift_{diag_key}" not in val_summary
+                and f"val_{diag_key}" in val_summary
+                and f"val_noimg_{diag_key}" in val_summary
+            ):
                 val_summary[f"val_lift_{diag_key}"] = (
                     val_summary[f"val_{diag_key}"] - val_summary[f"val_noimg_{diag_key}"]
+                )
+            if (
+                diag_key != "local_to_vis_attn"
+                and f"val_{diag_key}" in val_summary
+                and f"val_wrong_img_{diag_key}" in val_summary
+            ):
+                val_summary[f"val_wrong_img_lift_{diag_key}"] = (
+                    val_summary[f"val_{diag_key}"] - val_summary[f"val_wrong_img_{diag_key}"]
                 )
         visual, score, retained = _selection_scores(val_summary, selection["baseline"], max_noimg_drop)
         visual_improved = visual > selection["best_visual"]

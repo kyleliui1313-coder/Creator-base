@@ -11,7 +11,14 @@ from creator_base.config import Creator2Config
 from creator_base.inference.ort_backend import ORTCreator2Backend
 from creator_base.models.creator2 import Creator2Model
 from creator_base.train.muon import MuonAdamW
-from creator_base.train.stage2 import evaluate_stage2_loader, fit_stage2
+from creator_base.train.stage2 import (
+    Stage2VisionDataset,
+    collate_stage2_batch,
+    evaluate_stage2_loader,
+    evaluate_stage2_visual_lift,
+    fit_stage2,
+    select_stratified_stage2_indices,
+)
 from creator_base.train.stages import Stage2VisionSFTTrainer, StageTrainConfig
 
 
@@ -32,6 +39,9 @@ def _make_tiny_stage2_batch(
     bow = torch.zeros(batch_size, vocab_size, dtype=torch.float32)
     bow[:, 1] = 1.0
     bow[:, 3] = 1.0
+    rem_bow = torch.zeros(batch_size, vocab_size, dtype=torch.float32)
+    rem_bow[:, 1] = 1.0
+    is_novel = torch.ones(batch_size, dtype=torch.bool)
     col_hist = torch.zeros(batch_size, 8, dtype=torch.float32)
     col_hist[:, 0] = 1.0
 
@@ -75,6 +85,8 @@ def _make_tiny_stage2_batch(
         "target_proj_uv": torch.zeros(batch_size, local_len, 2),
         "target_proj_vis": torch.full((batch_size, local_len), -1.0),
         "target_vis_bow": bow,
+        "target_rem_bow": rem_bow,
+        "target_is_novel": is_novel,
         "target_vis_color_hist": col_hist,
         "target_vis_bbox_mm": torch.full((batch_size, 3), 40.0),
         "target_vis_labels_valid": torch.ones(batch_size, dtype=torch.bool),
@@ -276,14 +288,17 @@ def test_legacy_pre_pr32_ckpt_and_order_invariant_bow_eval_and_opt_step_lr(tmp_p
     assert trainer.load_stage1_checkpoint(s1_ckpt, preserve_vision_backbone=True)["loaded_stage1"]
     trainer.load_checkpoint(s2_ckpt, restore_training_state=True, reset_optimizer=True)
 
-    # Verify evaluate_stage2_loader logs early_color_acc & pred_in_target_bow on both visual and noimg
+    # Verify evaluate_stage2_loader logs early_color_acc, rem_bow, and novel_vocab on both visual and noimg
     batches = [_make_tiny_stage2_batch(cfg) for _ in range(4)]
     ev_vis = evaluate_stage2_loader(trainer, batches, num_loops=1, prefix="val", force_no_image=False)
     ev_no = evaluate_stage2_loader(trainer, batches, num_loops=1, prefix="val_noimg", force_no_image=True)
     for pref, ev in (("val", ev_vis), ("val_noimg", ev_no)):
         assert f"{pref}_early_color_acc" in ev
-        assert f"{pref}_pred_in_target_bow_top1" in ev
-        assert f"{pref}_pred_in_target_bow_top5" in ev
+        assert f"{pref}_rem_bow_top1" in ev
+        assert f"{pref}_rem_bow_top5" in ev
+        assert f"{pref}_novel_vocab_top1" in ev
+        assert f"{pref}_novel_vocab_top5" in ev
+        assert f"{pref}_novel_frac" in ev
 
     # Verify optimizer-step LR schedule + lift logging in fit_stage2 with grad_accum_steps=4
     trainer_run = Stage2VisionSFTTrainer(
@@ -305,5 +320,309 @@ def test_legacy_pre_pr32_ckpt_and_order_invariant_bow_eval_and_opt_step_lr(tmp_p
     )
     assert len(hist) == 2
     assert "val_lift_early_color_acc" in hist[-1]
-    assert "val_lift_pred_in_target_bow_top1" in hist[-1]
-    assert "val_lift_pred_in_target_bow_top5" in hist[-1]
+    assert "val_lift_rem_bow_top1" in hist[-1]
+    assert "val_lift_rem_bow_top5" in hist[-1]
+    assert "val_lift_novel_vocab_top1" in hist[-1]
+    assert "val_lift_novel_vocab_top5" in hist[-1]
+
+
+def test_engine_secondary_focus_passes_vision_tokens() -> None:
+    """PR #32 review P0: closed-loop Tier-2 focus search (f_rank >= 1) must forward vision_tokens."""
+    from creator_base.context.multiscale_window import AssemblyPartState
+    from creator_base.geometry.mesh_io import make_brick_mesh
+    from creator_base.inference.engine import Creator2AssemblyEngine
+    from creator_base.vocab.dynamic_vocab import DynamicPartVocab
+
+    torch.manual_seed(0)
+    cfg = Creator2Config()
+    cfg.vision.image_size = 64
+    model = Creator2Model(cfg, include_aux_heads=False).eval()
+    with torch.no_grad():
+        model.heads.vocab_color.vis_xattn.out_proj.weight.normal_(0.0, 0.2)
+
+    vocab = DynamicPartVocab(model.mesh2token)
+    vocab.register_mesh("3001_brick_2x4", make_brick_mesh(2, 4, 3, name="3001_brick_2x4"))
+    vocab.register_mesh("3003_brick_2x2", make_brick_mesh(2, 2, 3, name="3003_brick_2x2"))
+    engine = Creator2AssemblyEngine(model=model, vocab=vocab, device="cpu")
+
+    e0 = vocab.get_by_index(0)
+    e1 = vocab.get_by_index(1)
+    p0 = engine._make_part_state(
+        entry=e0,
+        instance_id=0,
+        pos_mm=np.array([0.0, 4.8, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        color_role=0,
+        color_hex="#D01012",
+        step_placed=0,
+        grounded=True,
+        subassembly_id="main",
+    )
+    p1 = engine._make_part_state(
+        entry=e1,
+        instance_id=1,
+        pos_mm=np.array([0.0, 14.4, 0.0], dtype=np.float32),
+        quat_xyzw=np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        color_role=1,
+        color_hex="#1B2A34",
+        step_placed=1,
+        grounded=False,
+        subassembly_id="main",
+    )
+    parts: list[AssemblyPartState] = [p0, p1]
+
+    # Spy on direct vocab_color calls from engine._get_focus_bundle(f_rank >= 1)
+    recorded_vis_tokens: list[torch.Tensor | None] = []
+    orig_vc_forward = model.heads.vocab_color.forward
+
+    def _spy_vc(summary_token, focus_feat, e_vocab=None, vision_tokens=None):
+        recorded_vis_tokens.append(vision_tokens)
+        return orig_vc_forward(
+            summary_token, focus_feat, e_vocab=e_vocab, vision_tokens=vision_tokens
+        )
+
+    model.heads.vocab_color.forward = _spy_vc  # type: ignore[method-assign]
+    # Force all placement checks invalid so Tier-2 definitely visits f_rank == 1
+    orig_check = engine.verifier.check_placement
+
+    class _FailCheck:
+        valid = False
+        grounded = False
+        support_indices: list[int] = []
+        reason = "forced_tier2"
+
+    engine.verifier.check_placement = lambda *a, **kw: _FailCheck()  # type: ignore[method-assign]
+    try:
+        ref_img = torch.randn(1, 3, 64, 64)
+        pyr = model.vision_stem.encode_pyramid(ref_img)
+        engine.step_build(
+            parts,
+            step_id=2,
+            cached_pyramid=pyr,
+            num_loops=1,
+            top_f_focus=2,
+            top_k_candidates=1,
+            top_p_pairs=1,
+            top_a_angles=1,
+            adaptive_search=False,
+            allow_fallback=False,
+            force_op="ADD",
+        )
+    finally:
+        model.heads.vocab_color.forward = orig_vc_forward  # type: ignore[method-assign]
+        engine.verifier.check_placement = orig_check  # type: ignore[method-assign]
+
+    # Call 0 came from forward_step (f_rank == 0); Call 1 must come from _get_focus_bundle(f_rank == 1)
+    assert len(recorded_vis_tokens) >= 2
+    for vt in recorded_vis_tokens:
+        assert vt is not None
+        assert vt.shape == (1, cfg.backbone.num_vision_tokens, cfg.backbone.d_model)
+
+
+def test_remaining_bow_novel_part_wrong_image_lift_and_stratified_sampling(tmp_path: Path) -> None:
+    """PR #32 review P0/P1: Remaining BoW defeats repeat-last loophole, Novel Part Acc,
+    Wrong Image Lift in fit_stage2, and deterministic cross-set stratified sampling."""
+    from functools import partial
+    from torch.utils.data import DataLoader
+    from creator_base.geometry.mesh_io import make_brick_mesh
+    from creator_base.train.stage1 import Stage1PartBank, Stage1SequenceDataset
+    from creator_base.vision.renderer import save_rgb_jpeg
+
+    cfg = Creator2Config()
+    cfg.vision.image_size = 64
+    d = cfg.backbone.d_model
+    n_a = cfg.heads.num_anchors
+
+    # Build tiny 4-part Stage1PartBank
+    part_ids = ["part_a", "part_b", "part_c", "part_d"]
+    entries = []
+    for pid in part_ids:
+        mesh = make_brick_mesh(2, 2, 3, name=pid)
+        entries.append(
+            {
+                "part_id": pid,
+                "bbox_size_mm": np.array([16.0, 9.6, 16.0], dtype=np.float32),
+                "centroid_mm": np.zeros(3, dtype=np.float32),
+                "obb_center_offset_mm": np.zeros(3, dtype=np.float32),
+                "port_pos_mm": torch.zeros(n_a, 3),
+                "port_normal": torch.tensor([0.0, 1.0, 0.0]).view(1, 3).expand(n_a, 3).clone(),
+                "port_type_logits": torch.zeros(n_a, cfg.heads.anchor_num_types),
+                "port_feat": torch.zeros(n_a, cfg.heads.anchor_feat_dim),
+                "port_mask": torch.ones(n_a, dtype=torch.bool),
+                "port_kind": np.zeros(n_a, dtype=np.int64),
+                "n_active_ports": n_a,
+            }
+        )
+    bank = Stage1PartBank(
+        part_ids=part_ids,
+        e_vocab=torch.randn(len(part_ids), d),
+        entries=entries,
+    )
+    s1_dir = tmp_path / "s1"
+    s1_dir.mkdir(parents=True, exist_ok=True)
+    bank.save(s1_dir / "part_bank.pt")
+
+    vis_dir = tmp_path / "vis"
+    vis_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create 4 val sets, each with sequence [0, 0, 1, 2]:
+    # - step 1: prior=[0], child=0 (NOT novel; 0 still remaining because total has 2 of 0)
+    # - step 2: prior=[0, 0], child=1 (NOVEL; 0 is EXHAUSTED so 0 is NOT in rem_bow!)
+    # - step 3: prior=[0, 0, 1], child=2 (NOVEL; neither 0 nor 1 is in rem_bow!)
+    val_steps = []
+    views_meta: dict[str, dict] = {}
+    set_ids = ["set_01", "set_02", "set_03", "set_04"]
+    seq = [0, 0, 1, 2]
+    for s_idx, sid in enumerate(set_ids):
+        rel = f"images/{sid}/view_0.jpg"
+        rgb = np.full((64, 64, 3), 40 + s_idx * 50, dtype=np.uint8)
+        save_rgb_jpeg(rgb, vis_dir / rel, quality=90)
+        positions = np.array([[0.0, 4.8 + k * 9.6, 0.0] for k in range(len(seq))], dtype=np.float32)
+        views_meta[sid] = {
+            "split": "val",
+            "image_relpaths": [rel],
+            "camera_params": np.zeros((1, 16), dtype=np.float32),
+            "part_pos_mm": positions,
+            "part_vocab_idx": np.array(seq, dtype=np.int32),
+            "part_color_role": np.array([s_idx % 8] * len(seq), dtype=np.uint8),
+            "part_uv": np.zeros((1, len(seq), 2), dtype=np.float16),
+            "part_vis": np.ones((1, len(seq)), dtype=np.uint8),
+            "dominant_color_role": s_idx % 8,
+            "dominant_ldraw_color_id": 4,
+            "num_parts": len(seq),
+        }
+        for step_k in range(1, len(seq)):
+            val_steps.append(
+                {
+                    "set_id": sid,
+                    "prior_vocab_idx": np.array(seq[:step_k], dtype=np.int64),
+                    "prior_pos_mm": positions[:step_k].copy(),
+                    "prior_quat_xyzw": np.tile(np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32), (step_k, 1)),
+                    "prior_color_role": np.array([s_idx % 8] * step_k, dtype=np.int64),
+                    "prior_step": np.arange(step_k, dtype=np.int64),
+                    "focus_idx_in_prior": step_k - 1,
+                    "child_vocab_idx": int(seq[step_k]),
+                    "child_pos_mm": positions[step_k].copy(),
+                    "child_quat_xyzw": np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                    "child_color_role": int(s_idx % 8),
+                    "child_step": int(step_k),
+                    "parent_port_idx": 0,
+                    "child_port_idx": 0,
+                    "world_normal_dot": -1.0,
+                    "target_cos_sin": np.array([1.0, 0.0], dtype=np.float32),
+                    "target_delta_mm": np.zeros(3, dtype=np.float32),
+                    "mtp_ops": np.array([0, 0], dtype=np.int64),
+                    "mtp_colors": np.array([s_idx % 8, s_idx % 8], dtype=np.int64),
+                    "mtp_vocab": np.array([seq[step_k], seq[step_k]], dtype=np.int64),
+                }
+            )
+    torch.save(val_steps, s1_dir / "steps_val.pt")
+    torch.save(views_meta, vis_dir / "views_meta.pt")
+
+    ds = Stage2VisionDataset(
+        s1_dir, vis_dir, split="val", num_views=1, image_size=64,
+        part_bank=bank, views_meta=views_meta, max_local_parts=8, hard_neg_prob=0.0,
+    )
+    # 1) Remaining BoW + Novel Part checks on set_01 (indices 0, 1, 2 -> steps 1, 2, 3)
+    it1 = ds[0]  # step 1: prior=[0], child=0 -> 0 still remaining, NOT novel
+    it2 = ds[1]  # step 2: prior=[0, 0], child=1 -> 0 exhausted! NOVEL!
+    it3 = ds[2]  # step 3: prior=[0, 0, 1], child=2 -> 0 & 1 exhausted! NOVEL!
+    assert bool(it1["target_rem_bow"][0].item() > 0.5)
+    assert not bool(it1["target_is_novel"].item())
+    # Repeat-last policy at step 2 predicts part 0 -> MUST score 0 on Remaining BoW!
+    assert float(it2["target_rem_bow"][0].item()) == 0.0
+    assert float(it2["target_rem_bow"][1].item()) == 1.0
+    assert float(it2["target_rem_bow"][2].item()) == 1.0
+    assert bool(it2["target_is_novel"].item())
+    # Repeat-last policy at step 3 predicts part 1 -> MUST score 0 on Remaining BoW!
+    assert float(it3["target_rem_bow"][0].item()) == 0.0
+    assert float(it3["target_rem_bow"][1].item()) == 0.0
+    assert float(it3["target_rem_bow"][2].item()) == 1.0
+    assert bool(it3["target_is_novel"].item())
+
+    # 2) skip_images=True must still emit identical target_rem_bow & target_is_novel
+    ds.skip_images = True
+    it2_noimg = ds[1]
+    ds.skip_images = False
+    assert torch.equal(it2_noimg["target_rem_bow"], it2["target_rem_bow"])
+    assert torch.equal(it2_noimg["target_is_novel"], it2["target_is_novel"])
+    assert bool(it2_noimg["target_vis_labels_valid"].item())
+
+    # 3) Cross-set stratified sampling covers all 4/4 sets within 4 samples & is prefix-consistent
+    idx4 = select_stratified_stage2_indices(ds, max_samples=4, seed=42)
+    idx8 = select_stratified_stage2_indices(ds, max_samples=8, seed=42)
+    assert len(idx4) == 4
+    assert idx8[:4] == idx4
+    assert idx4 == select_stratified_stage2_indices(ds, max_samples=4, seed=42)
+    sets_in_4 = {str(ds.base.steps[ds.valid_indices[i]]["set_id"]) for i in idx4}
+    assert len(sets_in_4) == 4
+
+    # 4) fit_stage2 with real Stage2VisionDataset logs val_wrong_img_* and val_wrong_img_lift_*
+    collate_fn = partial(collate_stage2_batch, e_vocab=bank.e_vocab)
+    val_loader = DataLoader(
+        torch.utils.data.Subset(ds, idx4), batch_size=2, shuffle=False, num_workers=0, collate_fn=collate_fn
+    )
+    trainer = Stage2VisionSFTTrainer(
+        Creator2Model(cfg, include_aux_heads=True),
+        cfg=StageTrainConfig(device="cpu", fp16=False, grad_accum_steps=1, vis_aux_weight=0.5),
+        adapter_warmup=True,
+        freeze_backbone=True,
+    )
+    hist = fit_stage2(
+        trainer,
+        train_loader_v4=val_loader,
+        val_loader=val_loader,
+        warmup_epochs=1,
+        joint_epochs=0,
+        num_loops=1,
+        warmup_lr_steps=1,
+        eval_wrong_image=True,
+        out_dir=tmp_path / "run_wrong_img",
+    )
+    row = hist[-1]
+    for key in (
+        "val_rem_bow_top1",
+        "val_noimg_rem_bow_top1",
+        "val_wrong_img_rem_bow_top1",
+        "val_lift_rem_bow_top1",
+        "val_wrong_img_lift_rem_bow_top1",
+        "val_novel_vocab_top1",
+        "val_noimg_novel_vocab_top1",
+        "val_wrong_img_novel_vocab_top1",
+        "val_lift_novel_vocab_top1",
+        "val_wrong_img_lift_novel_vocab_top1",
+        "val_wrong_img_lift_vocab_top1",
+        "val_wrong_img_lift_color_acc",
+    ):
+        assert key in row, f"Missing expected Stage 2 metric {key}"
+
+    # 5) evaluate_stage2_visual_lift uses stratified sampling by default and reports all new lifts
+    lift = evaluate_stage2_visual_lift(
+        trainer,
+        s1_dir,
+        vis_dir,
+        split="val",
+        num_views=1,
+        image_size=64,
+        batch_size=2,
+        max_local_parts=8,
+        num_loops=1,
+        max_batches=2,
+        part_bank=bank,
+        views_meta=views_meta,
+        stratified=True,
+        seed=42,
+    )
+    assert lift["control_coverage"]["steps"] == 4
+    assert lift["control_coverage"]["unique_sets"] == 4
+    assert lift["control_coverage"]["total_sets"] == 4
+    assert lift["control_coverage"]["stratified"] is True
+    for key in (
+        "rem_bow_top1_vs_no_image",
+        "rem_bow_top1_vs_random_wrong",
+        "novel_vocab_top1_vs_no_image",
+        "novel_vocab_top1_vs_random_wrong",
+        "color_acc_vs_random_wrong",
+    ):
+        assert lift["visual_lift"][key] is not None
+

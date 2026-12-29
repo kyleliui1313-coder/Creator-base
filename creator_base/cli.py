@@ -40,6 +40,7 @@ from creator_base.train.stage2 import (
     evaluate_stage2_visual_lift,
     fit_stage2,
     prepare_stage2_vision_cache,
+    select_stratified_stage2_indices,
     validate_stage2_vision_aux_labels,
 )
 from creator_base.train.stages import (
@@ -717,18 +718,41 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         budget = cache_mib * 1024**2
         shared_train_base.enable_context_cache(budget * 4 // 5)
         val_ds.base.enable_context_cache(budget // 5)
+    val_stratified = bool(getattr(args, "val_stratified", True))
+    val_seed = int(getattr(args, "val_seed", 42))
+    val_eval_ds: Any = val_ds
+    val_unique_sets = len(val_ds._split_set_ids)
+    if len(val_ds) > 0:
+        val_limit = (
+            int(args.val_max_batches) * int(args.batch_size)
+            if args.val_max_batches is not None
+            else None
+        )
+        if val_stratified:
+            val_indices = select_stratified_stage2_indices(val_ds, max_samples=val_limit, seed=val_seed)
+            val_unique_sets = len(
+                {str(val_ds.base.steps[val_ds.valid_indices[i]]["set_id"]) for i in val_indices}
+            )
+            val_eval_ds = torch.utils.data.Subset(val_ds, val_indices)
+        elif val_limit is not None:
+            val_indices = list(range(min(len(val_ds), val_limit)))
+            val_unique_sets = len(
+                {str(val_ds.base.steps[val_ds.valid_indices[i]]["set_id"]) for i in val_indices}
+            )
     print(f"[Stage 2A] train={len(train_ds_v4)} val={len(val_ds)} "
+          f"val_eval={len(val_eval_ds)} ({val_unique_sets}/{len(val_ds._split_set_ids)} sets, "
+          f"stratified={val_stratified}, seed={val_seed}) "
           f"context_cache={cache_mib} MiB image_cache={shared_img_cache is not None} "
           f"workers={args.num_workers}", flush=True)
     val_loader = (
         DataLoader(
-            val_ds,
+            val_eval_ds,
             batch_size=args.batch_size,
             shuffle=False,
             num_workers=args.num_workers,
             collate_fn=collate_fn,
         )
-        if len(val_ds) > 0
+        if len(val_eval_ds) > 0
         else None
     )
 
@@ -761,6 +785,7 @@ def cmd_train_stage2(args: argparse.Namespace) -> None:
         initial_best_score=initial_best_score,
         selection=rep["selection"] if args.resume else None,
         max_noimg_drop=args.max_noimg_drop,
+        eval_wrong_image=bool(getattr(args, "eval_wrong_image", True)),
     )
     for row in history:
         print(json.dumps(row))
@@ -789,6 +814,8 @@ def cmd_eval_stage2_visual_lift(args: argparse.Namespace) -> None:
         num_loops=args.num_loops,
         max_batches=args.max_batches,
         cache_images_ram=bool(getattr(args, "cache_images_ram", False)),
+        stratified=bool(getattr(args, "stratified", True)),
+        seed=int(getattr(args, "seed", 42)),
     )
     out = {"checkpoint_load": rep, **res}
     if args.out_json:
@@ -1286,6 +1313,24 @@ def main() -> None:
         help="Optional cap on training batches per epoch (for rapid A/B visual lift verification)",
     )
     p_ts2.add_argument("--val-max-batches", type=int, default=None)
+    p_ts2.add_argument(
+        "--val-stratified",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use deterministic cross-set stratified validation sampling covering all val sets evenly (default: True)",
+    )
+    p_ts2.add_argument(
+        "--val-seed",
+        type=int,
+        default=42,
+        help="Deterministic seed for cross-set stratified validation sampling (default: 42)",
+    )
+    p_ts2.add_argument(
+        "--eval-wrong-image",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Evaluate matched wrong-image distractor pass each epoch to log val_wrong_img_lift_* (default: True)",
+    )
 
     p_ev2 = sub.add_parser(
         "eval-stage2-visual-lift",
@@ -1302,6 +1347,13 @@ def main() -> None:
     p_ev2.add_argument("--max-local-parts", type=int, default=32)
     p_ev2.add_argument("--num-loops", type=int, default=2)
     p_ev2.add_argument("--max-batches", type=int, default=None)
+    p_ev2.add_argument(
+        "--stratified",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use deterministic cross-set stratified sampling matching train-stage2 --val-stratified (default: True)",
+    )
+    p_ev2.add_argument("--seed", type=int, default=42)
     p_ev2.add_argument("--vision-chunk-size", type=int, default=4)
     p_ev2.add_argument(
         "--cache-images-ram",

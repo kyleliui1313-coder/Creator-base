@@ -1351,7 +1351,10 @@ class Creator2AssemblyEngine:
                 c_hex_f = color_hex
             else:
                 _, v_lg_f, c_lg_f = self.model.heads.vocab_color(
-                    out.backbone.summary_token, f_feat_f, e_vocab=e_vocab
+                    out.backbone.summary_token,
+                    f_feat_f,
+                    e_vocab=e_vocab,
+                    vision_tokens=out.backbone.vision_tokens,
                 )
                 v_indices_f = self._select_vocab_candidates(
                     v_lg_f[0],
