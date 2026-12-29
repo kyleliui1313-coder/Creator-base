@@ -39,10 +39,10 @@ def test_sdpa_parity_partial_and_all_masked_rows() -> None:
     assert float((y_man - y_sdpa).abs().max()) < 1e-5
 
 
-def test_ort_manifest_v4_quant_policy_fingerprint_and_dynamic_macro_zero(tmp_path: Path) -> None:
-    """GPT #4 + Exp 12 regression: manifest v4 binds quant_policy and L_macro=0 matches PyTorch FP32 < 1e-4."""
+def test_ort_manifest_v5_quant_policy_fingerprint_and_dynamic_macro_zero(tmp_path: Path) -> None:
+    """GPT #4 + Exp 12 regression: manifest v5 binds quant_policy and L_macro=0 matches PyTorch FP32 < 1e-4."""
     torch.manual_seed(11)
-    assert _EXPORT_MANIFEST_VERSION == 4
+    assert _EXPORT_MANIFEST_VERSION == 5
     cfg = Creator2Config()
     model = Creator2Model(cfg).eval()
 
@@ -55,11 +55,11 @@ def test_ort_manifest_v4_quant_policy_fingerprint_and_dynamic_macro_zero(tmp_pat
     assert fp_a != fp_b
 
     ort_fp32 = ORTCreator2Backend.from_model(
-        model, tmp_path / "ort_v4", precision="fp32", local_parts_export_len=8, reuse_existing=False
+        model, tmp_path / "ort_v5", precision="fp32", local_parts_export_len=8, reuse_existing=False
     )
     assert ort_fp32._supports_dynamic_macro
-    manifest = json.loads((tmp_path / "ort_v4" / "fp32" / "export_manifest.json").read_text(encoding="utf8"))
-    assert manifest["version"] == 4
+    manifest = json.loads((tmp_path / "ort_v5" / "fp32" / "export_manifest.json").read_text(encoding="utf8"))
+    assert manifest["version"] == 5
     assert manifest["quant_policy"] == "fp32"
 
     d = cfg.backbone.d_model
@@ -112,3 +112,57 @@ def test_training_perf_monitor_tracks_grad_norm_data_wait_throughput_and_mfu() -
     assert s["samples_per_sec"] > 0.0
     assert s["grad_norm_mean"] > 0.0
     assert s["est_mfu"] > 0.0
+
+
+def test_stage1_cli_context_cache_and_fp16_bf16_validation(monkeypatch, tmp_path: Path) -> None:
+    """Regression: cmd_train_stage1 uses enable_context_cache (no TypeError) and rejects --fp16 + --bf16."""
+    from types import SimpleNamespace
+    import pytest
+
+    from creator_base import cli
+    from creator_base.train.stages import Stage2VisionSFTTrainer, StageTrainConfig
+
+    # Stage2VisionSFTTrainer must always initialize last_grad_norm before any step runs.
+    cfg = Creator2Config()
+    s2 = Stage2VisionSFTTrainer(Creator2Model(cfg), StageTrainConfig(device="cpu"))
+    assert s2.last_grad_norm is None
+
+    # Reject simultaneous --fp16 and --bf16 cleanly
+    bad_args = SimpleNamespace(
+        fp16=True, bf16=True, device="cpu", config=None, data_dir=str(tmp_path), out_dir=str(tmp_path),
+        epochs=1, batch_size=2, grad_accum_steps=1, muon_lr=1e-3, adamw_lr=1e-4, num_loops=1,
+        max_local_parts=8, hard_neg_prob=0.0, freeze_mesh2token=True, gradient_checkpointing=False,
+        context_cache_mib=0, num_workers=0, init_stage0b=None, resume=None, seed=42,
+    )
+    with pytest.raises(ValueError, match="fp16|bf16"):
+        cli.cmd_train_stage1(bad_args)
+
+    # Verify enable_context_cache receives 4:1 train/val split and dataset ctor gets no context_cache_mib kwarg
+    cache_calls: list[tuple[str, int]] = []
+
+    class _FakeBank:
+        e_vocab = torch.zeros(4, cfg.backbone.d_model)
+
+        @classmethod
+        def load(cls, _path):
+            return cls()
+
+    class _FakeDS:
+        def __init__(self, data_dir, split="train", part_bank=None, max_local_parts=32, hard_neg_prob=0.25):
+            self.split = split
+            self.part_bank = part_bank
+
+        def __len__(self) -> int:
+            return 1
+
+        def enable_context_cache(self, budget_bytes: int) -> None:
+            cache_calls.append((self.split, int(budget_bytes)))
+
+    monkeypatch.setattr(cli, "Stage1PartBank", _FakeBank)
+    monkeypatch.setattr(cli, "Stage1SequenceDataset", _FakeDS)
+    monkeypatch.setattr(cli, "fit_stage1", lambda *a, **kw: [])
+
+    good_args = SimpleNamespace(**{**vars(bad_args), "fp16": False, "bf16": False, "context_cache_mib": 100})
+    cli.cmd_train_stage1(good_args)
+    assert cache_calls == [("train", 80 * 1024**2), ("val", 20 * 1024**2)]
+

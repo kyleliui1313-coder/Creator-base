@@ -48,13 +48,11 @@ def detect_gpu_peak_tflops(device: torch.device | str) -> float | None:
 
 
 def compute_grad_norm(model: nn.Module) -> float:
-    """Compute exact L2 gradient norm across all trainable parameters with active gradients."""
-    total_sq = 0.0
-    for p in model.parameters():
-        if p.grad is not None:
-            g = p.grad.detach()
-            total_sq += float(torch.sum(g.float() * g.float()).item())
-    return float(total_sq ** 0.5)
+    """Compute exact L2 gradient norm across all parameters with active gradients (single host sync)."""
+    norms = [p.grad.detach().float().norm(2) for p in model.parameters() if p.grad is not None]
+    if not norms:
+        return 0.0
+    return float(torch.linalg.vector_norm(torch.stack(norms)).item())
 
 
 def estimate_step_flops(

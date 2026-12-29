@@ -149,6 +149,7 @@ class MuonAdamW:
             if adamw_groups
             else None
         )
+        self.last_grad_norm: float | None = None
 
     def _partition_named_params(
         self,
@@ -372,6 +373,7 @@ class MuonAdamW:
                 scaler.unscale_(opt)
             norms = torch.stack([p.grad.detach().float().norm(2) for p in active_params])
             total_norm = torch.linalg.vector_norm(norms)
+            self.last_grad_norm = float(total_norm.item())
             if not bool(torch.isfinite(total_norm)):
                 # Skip BOTH sub-optimizers atomically and back off GradScaler without poisoning grads
                 cur_scale = float(scaler.get_scale())
@@ -384,7 +386,8 @@ class MuonAdamW:
             scaler.update()
             return True
 
-        torch.nn.utils.clip_grad_norm_(active_params, max_grad_norm)
+        total_norm = torch.nn.utils.clip_grad_norm_(active_params, max_grad_norm)
+        self.last_grad_norm = float(total_norm.item())
         for opt in active_opts:
             opt.step()
         return True

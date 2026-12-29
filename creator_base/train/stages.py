@@ -474,15 +474,8 @@ class Stage1MicrostructureTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
-            from creator_base.train.telemetry import compute_grad_norm
-
-            raw_gn = compute_grad_norm(self.model)
-            if self.scaler is not None:
-                scale = max(float(self.scaler.get_scale()), 1.0)
-                self.last_grad_norm = raw_gn / scale
-            else:
-                self.last_grad_norm = raw_gn
             self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
+            self.last_grad_norm = self.optimizer.last_grad_norm
             self.optimizer.zero_grad()
         return bd
 
@@ -595,6 +588,7 @@ class Stage2VisionSFTTrainer:
         use_scaler = bool(self.cfg.fp16 and not self.cfg.bf16 and self.device.type == "cuda")
         self.scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         self._accum_step = 0
+        self.last_grad_norm: float | None = None
         self.optimizer.zero_grad()
 
     def _apply_frozen_backbone_mask(self) -> None:
@@ -1241,15 +1235,8 @@ class Stage2VisionSFTTrainer:
 
         self._accum_step += 1
         if self._accum_step % accum == 0:
-            from creator_base.train.telemetry import compute_grad_norm
-
-            raw_gn = compute_grad_norm(self.model)
-            if self.scaler is not None:
-                scale = max(float(self.scaler.get_scale()), 1.0)
-                self.last_grad_norm = raw_gn / scale
-            else:
-                self.last_grad_norm = raw_gn
             self.optimizer.clip_and_step(self.cfg.max_grad_norm, scaler=self.scaler)
+            self.last_grad_norm = self.optimizer.last_grad_norm
             self.optimizer.zero_grad()
         return bd
 
