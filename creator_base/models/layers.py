@@ -67,7 +67,9 @@ class MultiHeadAttentionQKNorm(nn.Module):
 
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
+        self.dropout_p = float(dropout)
         self.dropout = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        self.use_sdpa: bool = True
         # Eval-only zero-overhead diagnostic probe (disabled during training & ONNX export)
         self._record_attn_vis_len: int = 0
         self._record_attn_local_offset: int = 0
@@ -99,6 +101,33 @@ class MultiHeadAttentionQKNorm(nn.Module):
 
         q = self.q_norm(q)
         k = self.k_norm(k)
+
+        use_sdpa = (
+            self.use_sdpa
+            and not torch.jit.is_tracing()
+            and not torch.onnx.is_in_onnx_export()
+            and self._record_attn_vis_len == 0
+        )
+        if use_sdpa:
+            sdpa_mask: torch.Tensor | None = None
+            if attn_bias is not None:
+                sdpa_mask = attn_bias.to(dtype=q.dtype)
+                if key_padding_mask is not None:
+                    mask = key_padding_mask[:, None, None, :].to(dtype=torch.bool)
+                    sdpa_mask = sdpa_mask.masked_fill(~mask, -1e4)
+            elif key_padding_mask is not None:
+                mask = key_padding_mask[:, None, None, :].to(dtype=torch.bool)
+                sdpa_mask = torch.zeros((B, 1, 1, Lk), dtype=q.dtype, device=q.device).masked_fill(~mask, -1e4)
+            drop_p = self.dropout_p if self.training else 0.0
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=sdpa_mask, dropout_p=drop_p, scale=self.scale
+            )
+            if key_padding_mask is not None:
+                # Zero-sync exact match to explicit masked_fill(-1e4) on all-masked rows (uniform 1/Lk mean(v))
+                row_has_valid = key_padding_mask.to(dtype=torch.bool).any(dim=-1).view(B, 1, 1, 1)
+                out = torch.where(row_has_valid, out, v.mean(dim=-2, keepdim=True).expand_as(out))
+            out = out.transpose(1, 2).contiguous().view(B, Lq, self.dim)
+            return self.o_proj(out)
 
         scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
         if attn_bias is not None:

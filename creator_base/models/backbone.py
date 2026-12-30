@@ -303,13 +303,24 @@ class RecurrentUnifiedBackbone(nn.Module):
         n_mode = self.cfg.num_mode_style_tokens
         n_macro = macro_e_part.shape[1]
         n_local = local_e_part.shape[1]
-        local_offset = n_vis + n_mode + n_macro
+        skip_empty_macro = (
+            n_macro > 0
+            and macro_mask.device.type == "cpu"
+            and not self.training
+            and not torch.is_grad_enabled()
+            and not torch.jit.is_tracing()
+            and not torch.onnx.is_in_onnx_export()
+            and not any(b.attn._record_attn_vis_len > 0 for b in (*self.prelude, *self.core, *self.coda))
+            and not bool(macro_mask.any())
+        )
+        eff_macro_n = 0 if skip_empty_macro else n_macro
+        local_offset = n_vis + n_mode + eff_macro_n
 
         seq, full_mask = self.assemble_input_sequence(
             vision_tokens=vision_tokens,
-            macro_e_part=macro_e_part,
-            macro_meta=macro_meta,
-            macro_mask=macro_mask,
+            macro_e_part=macro_e_part[:, :eff_macro_n],
+            macro_meta=macro_meta[:, :eff_macro_n],
+            macro_mask=macro_mask[:, :eff_macro_n],
             local_e_part=local_e_part,
             local_meta=local_meta,
             local_mask=local_mask,
@@ -355,12 +366,17 @@ class RecurrentUnifiedBackbone(nn.Module):
 
         vis_out = h[:, :n_vis]
         mode_out = h[:, n_vis : n_vis + n_mode]
-        macro_out = h[:, n_vis + n_mode : local_offset]
         local_out = h[:, local_offset : local_offset + n_local]
+        if skip_empty_macro:
+            macro_out = h.new_zeros((h.shape[0], n_macro, h.shape[-1]))
+            full_tokens = torch.cat([vis_out, mode_out, macro_out, local_out], dim=1)
+        else:
+            macro_out = h[:, n_vis + n_mode : local_offset]
+            full_tokens = h
         summary_token = mode_out.mean(dim=1)
 
         return BackboneOutput(
-            full_tokens=h,
+            full_tokens=full_tokens,
             vision_tokens=vis_out,
             mode_tokens=mode_out,
             macro_tokens=macro_out,
