@@ -1258,6 +1258,17 @@ class Stage2VisionSFTTrainer:
         return bd
 
 
+def ranked_proposal_logp(logits: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    """Plackett-Luce likelihood of ordered draws, including rejected candidates."""
+    remaining = logits.float()
+    terms = []
+    for index in order.long().unbind(dim=1):
+        col = index[:, None]
+        terms.append(remaining.log_softmax(-1).gather(1, col).squeeze(1))
+        remaining = remaining.scatter(1, col, float("-inf"))
+    return torch.stack(terms, dim=1).sum(1)
+
+
 class Stage3RLVRGRPOTrainer:
     """Stage 3: Deterministic 0.05 mm PhysicsVerifier GRPO Self-Play + Final 5% QAT."""
 
@@ -1324,11 +1335,8 @@ class Stage3RLVRGRPOTrainer:
     ) -> torch.Tensor:
         """Compute joint action log-prob with exact padding masks and optional sampling-transform alignment.
 
-        When `op_forced`, `color_deterministic`, `focus_allowed_mask`, `vocab_temperature`, or
-        `vocab_logit_bias` are supplied (e.g. from `collect_grpo_rollout_group`), the returned
-        log-prob reflects the exact pre-rejection sampling proposal distribution rather than raw
-        unmasked/untempered logits (deterministic heads such as forced ADD or argmax color have
-        exact behavior probability 1.0 -> log-prob 0.0).
+        For explicit categorical action batches only. Verified search uses
+        ranked_proposal_logp because acceptance is not a categorical draw.
         """
         f_logits = actions.focus_logits
         if focus_allowed_mask is not None:
@@ -1384,12 +1392,15 @@ class Stage3RLVRGRPOTrainer:
         sample_weights: torch.Tensor | None = None,
     ) -> LossBreakdown:
         """Run one GRPO update on a group of G verified rollouts (full action distribution + vision)."""
-        self.model.train()
+        order = _to_device(group_batch.get("proposal_order"), self.device)
+        # Replay the collector's soft focus and dropout-free distribution, with gradients.
+        was_training = self.model.training
+        self.model.train(order is None)
         self.optimizer.zero_grad()
 
         eff_num_loops = int(num_loops if num_loops is not None else group_batch.get("num_loops", 2))
-        chosen_op = _to_device(group_batch["chosen_op"], self.device)
-        chosen_focus = _to_device(group_batch["chosen_focus"], self.device)
+        chosen_op = _to_device(group_batch.get("chosen_op"), self.device)
+        chosen_focus = _to_device(group_batch.get("chosen_focus"), self.device)
         chosen_vocab = _to_device(group_batch.get("chosen_vocab"), self.device)
         chosen_color = _to_device(group_batch.get("chosen_color"), self.device)
         chosen_pair = _to_device(group_batch.get("chosen_pair"), self.device)
@@ -1416,6 +1427,7 @@ class Stage3RLVRGRPOTrainer:
             e_vocab=_to_device(group_batch["e_vocab"], self.device),
             images=_to_device(group_batch.get("images"), self.device),
             camera_params=_to_device(group_batch.get("camera_params"), self.device),
+            mode_id=_to_device(group_batch.get("mode_id"), self.device),
             focus_index=chosen_focus,
             parent_anchors=_to_device(group_batch.get("parent_anchors"), self.device),
             child_anchors=_to_device(group_batch.get("child_anchors"), self.device),
@@ -1441,7 +1453,7 @@ class Stage3RLVRGRPOTrainer:
 
         saved_fp = self._fake_quantize_weights(self.model) if self.qat_enabled else []
         try:
-            with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
+            with _make_autocast(self.device, order is None and self.cfg.fp16, bf16=order is None and self.cfg.bf16):
                 out = self.model.forward_step(
                     **common_kwargs,
                     gradient_checkpointing=self.cfg.gradient_checkpointing,
@@ -1449,8 +1461,15 @@ class Stage3RLVRGRPOTrainer:
                 with torch.no_grad():
                     ref_out = self.ref_model.forward_step(**common_kwargs)
 
-                cur_logp = self._compute_joint_action_logp(out.actions, **logp_kwargs)
-                ref_logp = self._compute_joint_action_logp(ref_out.actions, **logp_kwargs)
+                def logp(actions):
+                    if order is None:
+                        return self._compute_joint_action_logp(actions, **logp_kwargs)
+                    return ranked_proposal_logp(
+                        (actions.vocab_logits.float() + vocab_logit_bias) / vocab_temp, order
+                    )
+
+                cur_logp = logp(out.actions)
+                ref_logp = logp(ref_out.actions)
 
                 bd = grpo_policy_loss(
                     log_probs=cur_logp,
@@ -1468,6 +1487,8 @@ class Stage3RLVRGRPOTrainer:
             else:
                 bd.total.backward()
         finally:
+            if order is not None:
+                self.model.train(was_training)
             # Restore FP32 master weights before optimizer step (STE for QAT)
             with torch.no_grad():
                 for w, fp_data in saved_fp:

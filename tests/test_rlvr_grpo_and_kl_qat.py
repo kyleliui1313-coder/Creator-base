@@ -413,14 +413,19 @@ def test_grpo_deterministic_color_prob_and_equal_trajectory_weighting() -> None:
         _UnequalLenEngine(), seed, group_size=2, num_steps=4, num_loops=1, max_transitions_per_episode=4
     )
     assert grp is not None
-    assert grp.num_transitions == 5
+    assert grp.num_transitions == 6
+    assert grp.episode_steps == [1, 4]
+    assert grp.batch["proposal_order"].shape == (6, 8)
+    assert all(len(set(row)) == 8 for row in grp.batch["proposal_order"].tolist())
+    # Replay includes the unsuccessful final proposal of episode 0.
+    assert torch.isfinite(grp.old_log_probs).all()
     assert grp.sample_weights is not None
-    # Episode 0 (1 transition) weight = 0.5; Episode 1 (4 transitions) weights = [0.125]*4 (sum = 0.5)
-    assert abs(float(grp.sample_weights[0]) - 0.5) < 1e-6
-    assert abs(float(grp.sample_weights[1:].sum()) - 0.5) < 1e-6
+    # Episode 0 (one success plus one rejected slate) total weight = 0.5; Episode 1 (4 transitions) weights = [0.125]*4 (sum = 0.5)
+    assert abs(float(grp.sample_weights[:2].sum()) - 0.5) < 1e-6
+    assert abs(float(grp.sample_weights[2:].sum()) - 0.5) < 1e-6
 
     # Verify exact 1:1 trajectory gradient balance in grpo_policy_loss:
-    lp = torch.zeros(5, requires_grad=True)
+    lp = torch.zeros(6, requires_grad=True)
     bd_loss = grpo_policy_loss(
         log_probs=lp,
         old_log_probs=lp.detach().clone(),
@@ -434,8 +439,8 @@ def test_grpo_deterministic_color_prob_and_equal_trajectory_weighting() -> None:
     assert abs(float(bd_loss.terms["grpo_policy"])) < 1e-6
     bd_loss.total.backward()
     assert lp.grad is not None
-    # Total gradient magnitude on short episode (idx 0) equals sum of gradient magnitudes on long episode (idx 1..4)
-    assert abs(float(lp.grad[0].abs()) - float(lp.grad[1:].abs().sum())) < 1e-6
+    # Total gradient magnitude on short episode (idx 0..1) equals sum of gradient magnitudes on long episode (idx 2..5)
+    assert abs(float(lp.grad[:2].abs().sum()) - float(lp.grad[2:].abs().sum())) < 1e-6
 
     # Verify color_head receives ZERO gradient during grpo_update_step when color_deterministic=True
     grpo = Stage3RLVRGRPOTrainer(model, cfg=StageTrainConfig(device="cpu", muon_lr=1e-4, adamw_lr=1e-4))
@@ -447,3 +452,49 @@ def test_grpo_deterministic_color_prob_and_equal_trajectory_weighting() -> None:
     assert col_grad is None or float(col_grad.abs().max()) == 0.0
 
 
+
+
+def test_ranked_order_probability_includes_rejected_first_draw():
+    from creator_base.train.stages import ranked_proposal_logp
+    from creator_base.train.rlvr import _draw_order
+
+    scores = torch.tensor([[0.5, 0.3, 0.2]]).log().requires_grad_()
+    orders = torch.tensor([[0, 1], [2, 1]])
+    lp = ranked_proposal_logp(scores.expand(2, -1), orders)
+    # Same accepted second choice, different rejected first proposals.
+    torch.testing.assert_close(lp.exp(), torch.tensor([0.5 * 0.3 / 0.5, 0.2 * 0.3 / 0.8]))
+    lp.sum().backward()
+    assert torch.isfinite(scores.grad).all() and scores.grad.abs().sum() > 0
+    draws = _draw_order(scores.detach().expand(4096, -1), 2, torch.Generator().manual_seed(42))
+    assert (draws[:, 0] != draws[:, 1]).all()
+    freq = (draws == orders[0]).all(1).float().mean()
+    assert abs(freq.item() - 0.3) < 0.035
+
+
+def test_aligned_visual_goal_distinguishes_missing_geometry(monkeypatch):
+    import numpy as np
+    from creator_base.train.rlvr import VisualGoal
+    from creator_base.vision import metrics
+    from creator_base.vision.renderer import build_canonical_cameras
+
+    cams = build_canonical_cameras(np.zeros(3), np.ones(3), width=64, height=64)
+    ref = np.full((64, 64, 3), 240, dtype=np.uint8)
+    ref[16:48, 16:48] = 0
+    goal = VisualGoal([ref], cams[:1])
+    imgs, params = goal.inputs()
+    assert imgs.shape == (1, 1, 3, 64, 64) and params.shape == (1, 1, 16)
+    monkeypatch.setattr(metrics, "render_assembly_states", lambda *args: [ref])
+    assert goal.score([], None) > 0.99
+    monkeypatch.setattr(metrics, "render_assembly_states", lambda *args: [np.full_like(ref, 240)])
+    assert goal.score([], None) == 0.0
+
+
+def test_visual_bonus_cannot_override_physical_gate():
+    from types import SimpleNamespace
+    from creator_base.train.rlvr import _visual_bonus
+
+    goal = SimpleNamespace(score=lambda parts, vocab: 0.75)
+    for clear, connected in [(False, True), (True, False), (False, False), (True, True)]:
+        metrics = SimpleNamespace(zero_penetration=clear, single_connected=connected)
+        bonus = _visual_bonus(goal, [], None, metrics, 0.5, 2.0)
+        assert bonus == (0.5 if clear and connected else 0.0)

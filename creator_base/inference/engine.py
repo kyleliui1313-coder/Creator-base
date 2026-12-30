@@ -823,6 +823,7 @@ class Creator2AssemblyEngine:
         vocab_repeat_window: int = 8,
         vocab_temperature: float = 0.0,
         rng: torch.Generator | None = None,
+        proposal_order: tuple[int, ...] | None = None,
         max_model_candidates: int | None = None,
     ) -> tuple[AssemblyActionIR | None, tuple[float, float, float]]:
         """Execute a single verified decision step supporting ADD/MERGE/REPLACE/DELETE/FOLD."""
@@ -1215,7 +1216,13 @@ class Creator2AssemblyEngine:
             search_tiers = [(0, f_base, k_base, p_base, a_base)]
 
         top_focus_slots = torch.topk(local_focus_logits, k=f_max).indices.cpu().tolist()
-        top_vocab_0_full = self._select_vocab_candidates(
+        # Use the same sampled slate on every focus and every retry during RLVR.
+        if proposal_order is not None and (
+            len(proposal_order) != k_max or len(set(proposal_order)) != k_max
+            or any(v < 0 or v >= n_vocab_avail for v in proposal_order)
+        ):
+            raise ValueError("Invalid ranked proposal")
+        top_vocab_0_full = list(proposal_order) if proposal_order is not None else self._select_vocab_candidates(
             vocab_logits,
             k=k_max,
             parts=parts,
@@ -1360,7 +1367,7 @@ class Creator2AssemblyEngine:
                     e_vocab=e_vocab,
                     vision_tokens=out.backbone.vision_tokens,
                 )
-                v_indices_f = self._select_vocab_candidates(
+                v_indices_f = top_vocab_0_full if proposal_order is not None else self._select_vocab_candidates(
                     v_lg_f[0],
                     k=k_max,
                     parts=parts,
