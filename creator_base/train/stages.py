@@ -158,6 +158,9 @@ class StageTrainConfig:
     vision_drop_prob: float = 0.35   # 30%-40% random vision drop for blind-box mode
     color_meta_drop_prob: float = 0.0  # Drop local_meta[:,0:8] color one-hots on image-present steps only
     qat_final_fraction: float = 0.05 # final 5% steps of Stage 3 run QAT
+    stochastic_recurrence: bool = False
+    recurrence_probs: tuple[float, float, float, float] = (0.15, 0.35, 0.30, 0.20)
+    deep_supervision_weight: float = 0.0
 
 
 class Stage0Mesh2TokenTrainer:
@@ -417,12 +420,18 @@ class Stage1MicrostructureTrainer:
         self.model.vision_stem.eval()
         if self.cfg.freeze_mesh2token:
             self.model.mesh2token.eval()
+        eff_loops = int(num_loops)
+        if self.cfg.stochastic_recurrence:
+            max_r = int(self.model.cfg.backbone.max_recurrence)
+            probs = torch.tensor(self.cfg.recurrence_probs[:max_r], dtype=torch.float32)
+            probs = probs / probs.sum().clamp_min(1e-6)
+            eff_loops = int(torch.multinomial(probs, num_samples=1).item()) + 1
         accum = max(1, int(self.cfg.grad_accum_steps))
         local_mask = _to_device(batch["local_mask"], self.device)
 
         with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
             e_vocab = _resolve_live_vocab(self.model, batch, self.device)
-            step_out = self.model.forward_step(
+            common_step_kwargs = dict(
                 macro_e_part=_to_device(batch["macro_e_part"], self.device),
                 macro_meta=_to_device(batch["macro_meta"], self.device),
                 macro_mask=_to_device(batch["macro_mask"], self.device),
@@ -434,7 +443,6 @@ class Stage1MicrostructureTrainer:
                 local_contact_types=_to_device(batch.get("local_contact_types"), self.device),
                 e_vocab=e_vocab,
                 images=None,  # vision-free microstructure pretraining
-                num_loops=num_loops,
                 focus_index=_to_device(batch["target_focus_idx"], self.device),
                 parent_anchors=_to_device(batch.get("parent_anchors"), self.device),
                 child_anchors=_to_device(batch.get("child_anchors"), self.device),
@@ -444,9 +452,9 @@ class Stage1MicrostructureTrainer:
                 candidate_delta_mm=_to_device(batch.get("candidate_delta_mm"), self.device),
                 gradient_checkpointing=self.cfg.gradient_checkpointing,
             )
+            step_out = self.model.forward_step(**common_step_kwargs, num_loops=eff_loops)
 
-            bd = assembly_decision_loss(
-                actions=step_out.actions,
+            loss_kwargs = dict(
                 target_focus_idx=_to_device(batch["target_focus_idx"], self.device),
                 target_op=_to_device(batch["target_op"], self.device),
                 target_vocab_idx=_to_device(batch.get("target_vocab_idx"), self.device),
@@ -465,6 +473,15 @@ class Stage1MicrostructureTrainer:
                 parent_anchor_mask=_to_device(batch.get("parent_anchor_mask"), self.device),
                 child_anchor_mask=_to_device(batch.get("child_anchor_mask"), self.device),
             )
+            bd = assembly_decision_loss(actions=step_out.actions, **loss_kwargs)
+            bd.terms["num_loops"] = float(eff_loops)
+
+            ds_w = float(self.cfg.deep_supervision_weight)
+            if ds_w > 0.0 and eff_loops > 1:
+                out_r1 = self.model.forward_step(**common_step_kwargs, num_loops=1)
+                bd_r1 = assembly_decision_loss(actions=out_r1.actions, **loss_kwargs)
+                bd.total = bd.total + ds_w * bd_r1.total
+                bd.terms["deep_sup_r1"] = float(bd_r1.total.detach().item())
             scaled_loss = bd.total / float(accum)
 
         if self.scaler is not None:
