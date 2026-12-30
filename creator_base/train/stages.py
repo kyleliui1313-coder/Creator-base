@@ -1294,14 +1294,17 @@ class Stage3RLVRGRPOTrainer:
         *,
         focus_allowed_mask: torch.Tensor | None = None,
         op_forced: bool = False,
+        color_deterministic: bool = False,
         vocab_temperature: float = 1.0,
         vocab_logit_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute joint action log-prob with exact padding masks and optional sampling-transform alignment.
 
-        When `op_forced`, `focus_allowed_mask`, `vocab_temperature`, or `vocab_logit_bias` are supplied
-        (e.g. from `collect_grpo_rollout_group`), the returned log-prob reflects the exact pre-rejection
-        sampling proposal distribution rather than raw unmasked/untempered logits.
+        When `op_forced`, `color_deterministic`, `focus_allowed_mask`, `vocab_temperature`, or
+        `vocab_logit_bias` are supplied (e.g. from `collect_grpo_rollout_group`), the returned
+        log-prob reflects the exact pre-rejection sampling proposal distribution rather than raw
+        unmasked/untempered logits (deterministic heads such as forced ADD or argmax color have
+        exact behavior probability 1.0 -> log-prob 0.0).
         """
         f_logits = actions.focus_logits
         if focus_allowed_mask is not None:
@@ -1318,7 +1321,7 @@ class Stage3RLVRGRPOTrainer:
             if abs(temp - 1.0) > 1e-6:
                 v_logits = v_logits / temp
             logp = logp + F.log_softmax(v_logits, dim=-1).gather(1, chosen_vocab[:, None]).squeeze(1)
-        if chosen_color is not None:
+        if chosen_color is not None and not color_deterministic:
             logp = logp + F.log_softmax(actions.color_logits, dim=-1).gather(1, chosen_color[:, None]).squeeze(1)
         if chosen_pair is not None and actions.contact is not None:
             pl = actions.contact.pair_logits
@@ -1354,6 +1357,7 @@ class Stage3RLVRGRPOTrainer:
         num_loops: int | None = None,
         *,
         advantages: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
     ) -> LossBreakdown:
         """Run one GRPO update on a group of G verified rollouts (full action distribution + vision)."""
         self.model.train()
@@ -1371,7 +1375,9 @@ class Stage3RLVRGRPOTrainer:
         focus_allowed_mask = _to_device(group_batch.get("focus_allowed_mask"), self.device)
         vocab_logit_bias = _to_device(group_batch.get("vocab_logit_bias"), self.device)
         op_forced = bool(group_batch.get("op_forced", False))
+        color_deterministic = bool(group_batch.get("color_deterministic", False))
         vocab_temp = float(group_batch.get("vocab_temperature", 1.0))
+        eff_sample_weights = sample_weights if sample_weights is not None else group_batch.get("sample_weights")
 
         common_kwargs = dict(
             macro_e_part=_to_device(group_batch["macro_e_part"], self.device),
@@ -1404,6 +1410,7 @@ class Stage3RLVRGRPOTrainer:
             child_anchor_mask=ca_mask,
             focus_allowed_mask=focus_allowed_mask,
             op_forced=op_forced,
+            color_deterministic=color_deterministic,
             vocab_temperature=vocab_temp,
             vocab_logit_bias=vocab_logit_bias,
         )
@@ -1430,6 +1437,7 @@ class Stage3RLVRGRPOTrainer:
                     critic_target=_to_device(group_batch.get("critic_target"), self.device),
                     precomputed_advantages=_to_device(advantages, self.device) if advantages is not None else None,
                     critic_mask=_to_device(group_batch.get("critic_mask"), self.device),
+                    sample_weights=_to_device(eff_sample_weights, self.device) if eff_sample_weights is not None else None,
                 )
             if self.scaler is not None:
                 self.scaler.scale(bd.total).backward()

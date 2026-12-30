@@ -103,6 +103,7 @@ class RLVRGroupBatch:
     episode_scores: list[float]
     episode_steps: list[int]
     num_transitions: int
+    sample_weights: torch.Tensor | None = None
 
 
 def _collate_rlvr_records(
@@ -114,8 +115,10 @@ def _collate_rlvr_records(
     max_local_parts: int,
     *,
     op_forced: bool = True,
+    color_deterministic: bool = False,
     vocab_temperature: float = 1.0,
     blind_box_critic_mask: bool = True,
+    sample_weights_per_record: list[float] | None = None,
 ) -> RLVRGroupBatch:
     """Pad variable-length local windows & port tables into one aligned GRPO batch."""
     G = len(records)
@@ -192,6 +195,11 @@ def _collate_rlvr_records(
         if blind_box_critic_mask
         else torch.ones(G, 3, dtype=torch.float32)
     )
+    sw_tensor = (
+        torch.tensor(sample_weights_per_record, dtype=torch.float32)
+        if sample_weights_per_record is not None
+        else torch.full((G,), 1.0 / float(max(G, 1)), dtype=torch.float32)
+    )
 
     batch: dict[str, Any] = {
         "macro_e_part": torch.stack([r.macro_e_part for r in records], dim=0),
@@ -218,7 +226,9 @@ def _collate_rlvr_records(
         "chosen_angle_mode": torch.tensor([r.chosen_angle_mode for r in records], dtype=torch.long),
         "critic_target": torch.tensor(critic_targets, dtype=torch.float32),
         "critic_mask": critic_mask,
+        "sample_weights": sw_tensor,
         "op_forced": bool(op_forced),
+        "color_deterministic": bool(color_deterministic),
         "vocab_temperature": float(vocab_temperature),
         "num_loops": int(records[0].used_num_loops),
     }
@@ -237,6 +247,7 @@ def _collate_rlvr_records(
         episode_scores=[],
         episode_steps=[],
         num_transitions=G,
+        sample_weights=sw_tensor,
     )
 
 
@@ -269,194 +280,206 @@ def collect_grpo_rollout_group(
     ep_steps: list[int] = []
     ep_critic_targets: list[list[float]] = []
 
-    for g in range(max(2, int(group_size))):
-        parts: list[AssemblyPartState] = [copy.deepcopy(seed_part)]
-        engine.verifier._cg_adj = None
-        engine.verifier._cg_sigs = None
-        occupied_ports: set[tuple[int, int]] = set()
-        failed_actions: set[tuple] = set()
-        rng = torch.Generator(device=engine.device).manual_seed(int(base_seed) + g * 997)
+    orig_queue = getattr(engine, "action_queue", None)
+    try:
+        for g in range(max(2, int(group_size))):
+            if orig_queue is not None:
+                from creator_base.ir.action_ir import AsyncAssemblyQueue
 
-        ep_recs: list[RLVRStepRecord] = []
-        n_supports: list[int] = []
-        steps_ok = 0
+                engine.action_queue = AsyncAssemblyQueue()
+            parts: list[AssemblyPartState] = [copy.deepcopy(seed_part)]
+            engine.verifier._cg_adj = None
+            engine.verifier._cg_sigs = None
+            occupied_ports: set[tuple[int, int]] = set()
+            failed_actions: set[tuple] = set()
+            rng = torch.Generator(device=engine.device).manual_seed(int(base_seed) + g * 997)
 
-        for step_id in range(1, int(num_steps) + 1):
-            adj = engine.verifier.sync_contact_graph(parts)
-            eff_loc = max(1, min(len(parts), max_loc_cfg))
-            ctx = build_multiscale_context(
-                parts=parts,
-                e_vocab=e_vocab,
-                adjacency=adj,
-                focus_idx=len(parts) - 1,
-                max_local_parts=eff_loc,
-                num_global_blocks=n_macro,
-                current_step=step_id,
-                device=engine.device,
-            )
-            # Capture exact repeat-penalty logit bias BEFORE placement (matching engine._select_vocab_candidates)
-            v_bias = torch.zeros(V, dtype=torch.float32)
-            if float(vocab_repeat_penalty) > 0.0 and len(parts) > 0 and int(vocab_repeat_window) > 0:
-                recent = parts[-int(vocab_repeat_window) :]
-                for rp in recent:
-                    if 0 <= int(rp.vocab_index) < V:
-                        v_bias[int(rp.vocab_index)] -= float(vocab_repeat_penalty)
+            ep_recs: list[RLVRStepRecord] = []
+            n_supports: list[int] = []
+            steps_ok = 0
 
-            ir, _ = engine.step_build(
-                parts=parts,
-                step_id=step_id,
-                num_loops=num_loops,
-                top_f_focus=top_f_focus,
-                allow_fallback=False,
-                prefer_model_pose=True,
-                force_op="ADD",
-                occupied_ports=occupied_ports,
-                failed_actions=failed_actions,
-                adaptive_search=True,
-                require_compatible_contact=True,
-                enable_compliance_settling=False,
-                top_a_angles=1,
-                adaptive_max_angles=4,
-                vocab_repeat_penalty=vocab_repeat_penalty,
-                vocab_repeat_window=vocab_repeat_window,
-                vocab_temperature=float(vocab_temperature),
-                rng=rng,
-                max_model_candidates=max_model_candidates,
-            )
-            if ir is None:
-                break
-            steps_ok += 1
-            n_supports.append(int(ir.n_support))
-            diag = engine.last_step_diagnostics
-            pa_i = diag.get("accepted_parent_port_idx")
-            ca_i = diag.get("accepted_child_port_idx")
-            if pa_i is None or ca_i is None:
-                continue
-
-            placed_part = parts[-1]
-            acc_parent_inst = diag.get("accepted_parent_instance_id")
-            parent_local_slot: int | None = None
-            if acc_parent_inst is not None:
-                for l_i, g_i in enumerate(ctx.local_indices):
-                    if int(parts[int(g_i)].instance_id) == int(acc_parent_inst):
-                        parent_local_slot = int(l_i)
-                        break
-            if parent_local_slot is None:
-                continue
-            parent_scene_idx = int(ctx.local_indices[parent_local_slot])
-            parent_vidx = int(parts[parent_scene_idx].vocab_index)
-            child_vidx = int(placed_part.vocab_index)
-            p_anc = engine._pack_anchors(parent_vidx)
-            c_anc = engine._pack_anchors(child_vidx)
-            if int(pa_i) >= int(p_anc["pos_mm"].shape[1]) or int(ca_i) >= int(c_anc["pos_mm"].shape[1]):
-                continue
-
-            chosen_focus = n_macro + parent_local_slot
-            chosen_color = int(placed_part.color_role) % 8
-            n_c = int(c_anc["pos_mm"].shape[1])
-            chosen_pair = int(pa_i) * n_c + int(ca_i)
-
-            out_beh = engine.model.forward_step(
-                macro_e_part=ctx.macro_e_part,
-                macro_meta=ctx.macro_meta,
-                macro_mask=ctx.macro_mask,
-                local_e_part=ctx.local_e_part,
-                local_meta=ctx.local_meta,
-                local_pos_mm=ctx.local_pos_mm,
-                local_quat_xyzw=ctx.local_quat_xyzw,
-                local_mask=ctx.local_mask,
-                local_contact_types=ctx.local_contact_types,
-                e_vocab=e_vocab,
-                num_loops=num_loops,
-                focus_index=torch.tensor([chosen_focus], dtype=torch.long, device=engine.device),
-                parent_anchors=p_anc,
-                child_anchors=c_anc,
-                parent_anchor_idx=torch.tensor([int(pa_i)], dtype=torch.long, device=engine.device),
-                child_anchor_idx=torch.tensor([int(ca_i)], dtype=torch.long, device=engine.device),
-            )
-
-            # Build exact allowed focus mask (top_f_focus local slots, always including realized chosen_focus)
-            n_loc_cur = int(ctx.local_e_part.shape[1])
-            f_allowed = torch.zeros(n_macro + n_loc_cur, dtype=torch.bool)
-            loc_scores = out_beh.actions.focus_logits[0, n_macro : n_macro + len(ctx.local_indices)].detach().cpu()
-            k_f = min(max(1, int(top_f_focus)), len(ctx.local_indices))
-            top_f_idx = torch.topk(loc_scores, k=k_f).indices.tolist()
-            for sl in top_f_idx:
-                f_allowed[n_macro + int(sl)] = True
-            f_allowed[chosen_focus] = True
-
-            if out_beh.actions.contact is not None and out_beh.actions.contact.angle_mode_logits is not None:
-                a_rank = int(diag.get("accepted_angle_rank") or 0)
-                top_modes = out_beh.actions.contact.angle_mode_logits[0].topk(
-                    min(5, out_beh.actions.contact.angle_mode_logits.shape[-1])
-                ).indices.tolist()
-                chosen_am = int(top_modes[min(a_rank, len(top_modes) - 1)])
-            else:
-                chosen_am = 0
-
-            common_act = dict(
-                chosen_focus=torch.tensor([chosen_focus], dtype=torch.long, device=engine.device),
-                chosen_op=torch.tensor([0], dtype=torch.long, device=engine.device),
-                chosen_vocab=torch.tensor([child_vidx], dtype=torch.long, device=engine.device),
-                chosen_color=torch.tensor([chosen_color], dtype=torch.long, device=engine.device),
-                chosen_pair=torch.tensor([chosen_pair], dtype=torch.long, device=engine.device),
-                chosen_angle_mode=torch.tensor([chosen_am], dtype=torch.long, device=engine.device),
-            )
-            # 1. Exact pre-rejection behavior proposal log-prob (matches force_op, top_f, temp & repeat penalty!)
-            beh_lp = Stage3RLVRGRPOTrainer._compute_joint_action_logp(
-                out_beh.actions,
-                **common_act,
-                focus_allowed_mask=f_allowed.unsqueeze(0).to(engine.device),
-                op_forced=True,
-                vocab_temperature=eff_temp,
-                vocab_logit_bias=v_bias.unsqueeze(0).to(engine.device),
-            )
-            # 2. Raw unmasked/untempered policy log-prob (for diagnostics / off-policy ratio tracking)
-            raw_lp = Stage3RLVRGRPOTrainer._compute_joint_action_logp(out_beh.actions, **common_act)
-            rej_cnt = max(0, int(diag.get("model_candidates_tried", 1)) - 1)
-
-            ep_recs.append(
-                RLVRStepRecord(
-                    macro_e_part=ctx.macro_e_part[0].detach().cpu(),
-                    macro_meta=ctx.macro_meta[0].detach().cpu(),
-                    macro_mask=ctx.macro_mask[0].detach().cpu(),
-                    local_e_part=ctx.local_e_part[0].detach().cpu(),
-                    local_meta=ctx.local_meta[0].detach().cpu(),
-                    local_pos_mm=ctx.local_pos_mm[0].detach().cpu(),
-                    local_quat_xyzw=ctx.local_quat_xyzw[0].detach().cpu(),
-                    local_mask=ctx.local_mask[0].detach().cpu(),
-                    local_contact_types=ctx.local_contact_types[0].detach().cpu(),
-                    parent_anchors={k: v[0].detach().cpu() for k, v in p_anc.items()},
-                    child_anchors={k: v[0].detach().cpu() for k, v in c_anc.items()},
-                    chosen_focus=chosen_focus,
-                    chosen_op=0,
-                    chosen_vocab=child_vidx,
-                    chosen_color=chosen_color,
-                    chosen_pair=chosen_pair,
-                    chosen_angle_mode=chosen_am,
-                    parent_anchor_idx=int(pa_i),
-                    child_anchor_idx=int(ca_i),
-                    old_log_prob=float(beh_lp[0].item()),
-                    raw_policy_log_prob=float(raw_lp[0].item()),
-                    focus_allowed_mask=f_allowed,
-                    vocab_logit_bias=v_bias,
-                    rejection_count=rej_cnt,
-                    used_num_loops=int(num_loops),
+            for step_id in range(1, int(num_steps) + 1):
+                adj = engine.verifier.sync_contact_graph(parts)
+                eff_loc = max(1, min(len(parts), max_loc_cfg))
+                ctx = build_multiscale_context(
+                    parts=parts,
+                    e_vocab=e_vocab,
+                    adjacency=adj,
+                    focus_idx=len(parts) - 1,
+                    max_local_parts=eff_loc,
+                    num_global_blocks=n_macro,
+                    current_step=step_id,
+                    device=engine.device,
                 )
-            )
+                # Capture exact repeat-penalty logit bias BEFORE placement (matching engine._select_vocab_candidates)
+                v_bias = torch.zeros(V, dtype=torch.float32)
+                if float(vocab_repeat_penalty) > 0.0 and len(parts) > 0 and int(vocab_repeat_window) > 0:
+                    recent = parts[-int(vocab_repeat_window) :]
+                    for rp in recent:
+                        if 0 <= int(rp.vocab_index) < V:
+                            v_bias[int(rp.vocab_index)] -= float(vocab_repeat_penalty)
 
-        metrics = engine.verifier.evaluate_assembly(parts)
-        mean_sup = float(np.mean(n_supports)) if n_supports else 0.0
-        ep_score = _score_rlvr_trajectory(parts, steps_ok, int(num_steps), metrics, mean_n_support=mean_sup)
-        ep_scores.append(ep_score)
-        ep_steps.append(steps_ok)
-        ep_critic_targets.append([float(metrics.stability_score), float(metrics.parsimony_score), 0.0])
+                ir, _ = engine.step_build(
+                    parts=parts,
+                    step_id=step_id,
+                    num_loops=num_loops,
+                    top_f_focus=top_f_focus,
+                    allow_fallback=False,
+                    prefer_model_pose=True,
+                    force_op="ADD",
+                    occupied_ports=occupied_ports,
+                    failed_actions=failed_actions,
+                    adaptive_search=True,
+                    require_compatible_contact=True,
+                    enable_compliance_settling=False,
+                    top_a_angles=1,
+                    adaptive_max_angles=4,
+                    vocab_repeat_penalty=vocab_repeat_penalty,
+                    vocab_repeat_window=vocab_repeat_window,
+                    vocab_temperature=float(vocab_temperature),
+                    rng=rng,
+                    max_model_candidates=max_model_candidates,
+                )
+                if ir is None:
+                    break
+                steps_ok += 1
+                n_supports.append(int(ir.n_support))
+                diag = engine.last_step_diagnostics
+                pa_i = diag.get("accepted_parent_port_idx")
+                ca_i = diag.get("accepted_child_port_idx")
+                if pa_i is None or ca_i is None:
+                    continue
 
-        if ep_recs:
-            keep = ep_recs[-max(1, int(max_transitions_per_episode)) :]
-            ep_records_list.append(keep)
-        else:
-            ep_records_list.append([])
+                placed_part = parts[-1]
+                acc_parent_inst = diag.get("accepted_parent_instance_id")
+                parent_local_slot: int | None = None
+                if acc_parent_inst is not None:
+                    for l_i, g_i in enumerate(ctx.local_indices):
+                        if int(parts[int(g_i)].instance_id) == int(acc_parent_inst):
+                            parent_local_slot = int(l_i)
+                            break
+                if parent_local_slot is None:
+                    continue
+                parent_scene_idx = int(ctx.local_indices[parent_local_slot])
+                parent_vidx = int(parts[parent_scene_idx].vocab_index)
+                child_vidx = int(placed_part.vocab_index)
+                p_anc = engine._pack_anchors(parent_vidx)
+                c_anc = engine._pack_anchors(child_vidx)
+                if int(pa_i) >= int(p_anc["pos_mm"].shape[1]) or int(ca_i) >= int(c_anc["pos_mm"].shape[1]):
+                    continue
+
+                chosen_focus = n_macro + parent_local_slot
+                chosen_color = int(placed_part.color_role) % 8
+                n_c = int(c_anc["pos_mm"].shape[1])
+                chosen_pair = int(pa_i) * n_c + int(ca_i)
+
+                out_beh = engine.model.forward_step(
+                    macro_e_part=ctx.macro_e_part,
+                    macro_meta=ctx.macro_meta,
+                    macro_mask=ctx.macro_mask,
+                    local_e_part=ctx.local_e_part,
+                    local_meta=ctx.local_meta,
+                    local_pos_mm=ctx.local_pos_mm,
+                    local_quat_xyzw=ctx.local_quat_xyzw,
+                    local_mask=ctx.local_mask,
+                    local_contact_types=ctx.local_contact_types,
+                    e_vocab=e_vocab,
+                    num_loops=num_loops,
+                    focus_index=torch.tensor([chosen_focus], dtype=torch.long, device=engine.device),
+                    parent_anchors=p_anc,
+                    child_anchors=c_anc,
+                    parent_anchor_idx=torch.tensor([int(pa_i)], dtype=torch.long, device=engine.device),
+                    child_anchor_idx=torch.tensor([int(ca_i)], dtype=torch.long, device=engine.device),
+                )
+
+                # Build exact allowed focus mask (top_f_focus local slots, always including realized chosen_focus)
+                n_loc_cur = int(ctx.local_e_part.shape[1])
+                f_allowed = torch.zeros(n_macro + n_loc_cur, dtype=torch.bool)
+                loc_scores = out_beh.actions.focus_logits[0, n_macro : n_macro + len(ctx.local_indices)].detach().cpu()
+                k_f = min(max(1, int(top_f_focus)), len(ctx.local_indices))
+                top_f_idx = torch.topk(loc_scores, k=k_f).indices.tolist()
+                for sl in top_f_idx:
+                    f_allowed[n_macro + int(sl)] = True
+                f_allowed[chosen_focus] = True
+
+                if out_beh.actions.contact is not None and out_beh.actions.contact.angle_mode_logits is not None:
+                    a_rank = int(diag.get("accepted_angle_rank") or 0)
+                    top_modes = out_beh.actions.contact.angle_mode_logits[0].topk(
+                        min(5, out_beh.actions.contact.angle_mode_logits.shape[-1])
+                    ).indices.tolist()
+                    chosen_am = int(top_modes[min(a_rank, len(top_modes) - 1)])
+                else:
+                    chosen_am = 0
+
+                common_act = dict(
+                    chosen_focus=torch.tensor([chosen_focus], dtype=torch.long, device=engine.device),
+                    chosen_op=torch.tensor([0], dtype=torch.long, device=engine.device),
+                    chosen_vocab=torch.tensor([child_vidx], dtype=torch.long, device=engine.device),
+                    chosen_color=torch.tensor([chosen_color], dtype=torch.long, device=engine.device),
+                    chosen_pair=torch.tensor([chosen_pair], dtype=torch.long, device=engine.device),
+                    chosen_angle_mode=torch.tensor([chosen_am], dtype=torch.long, device=engine.device),
+                )
+                # 1. Exact pre-rejection behavior proposal log-prob:
+                #    matches force_op="ADD", deterministic argmax color (prob=1.0 -> logp=0.0),
+                #    top_f focus mask, vocab_temperature, and repeat penalty.
+                beh_lp = Stage3RLVRGRPOTrainer._compute_joint_action_logp(
+                    out_beh.actions,
+                    **common_act,
+                    focus_allowed_mask=f_allowed.unsqueeze(0).to(engine.device),
+                    op_forced=True,
+                    color_deterministic=True,
+                    vocab_temperature=eff_temp,
+                    vocab_logit_bias=v_bias.unsqueeze(0).to(engine.device),
+                )
+                # 2. Raw unmasked/untempered policy log-prob (for diagnostics / off-policy ratio tracking)
+                raw_lp = Stage3RLVRGRPOTrainer._compute_joint_action_logp(out_beh.actions, **common_act)
+                rej_cnt = max(0, int(diag.get("model_candidates_tried", 1)) - 1)
+
+                ep_recs.append(
+                    RLVRStepRecord(
+                        macro_e_part=ctx.macro_e_part[0].detach().cpu(),
+                        macro_meta=ctx.macro_meta[0].detach().cpu(),
+                        macro_mask=ctx.macro_mask[0].detach().cpu(),
+                        local_e_part=ctx.local_e_part[0].detach().cpu(),
+                        local_meta=ctx.local_meta[0].detach().cpu(),
+                        local_pos_mm=ctx.local_pos_mm[0].detach().cpu(),
+                        local_quat_xyzw=ctx.local_quat_xyzw[0].detach().cpu(),
+                        local_mask=ctx.local_mask[0].detach().cpu(),
+                        local_contact_types=ctx.local_contact_types[0].detach().cpu(),
+                        parent_anchors={k: v[0].detach().cpu() for k, v in p_anc.items()},
+                        child_anchors={k: v[0].detach().cpu() for k, v in c_anc.items()},
+                        chosen_focus=chosen_focus,
+                        chosen_op=0,
+                        chosen_vocab=child_vidx,
+                        chosen_color=chosen_color,
+                        chosen_pair=chosen_pair,
+                        chosen_angle_mode=chosen_am,
+                        parent_anchor_idx=int(pa_i),
+                        child_anchor_idx=int(ca_i),
+                        old_log_prob=float(beh_lp[0].item()),
+                        raw_policy_log_prob=float(raw_lp[0].item()),
+                        focus_allowed_mask=f_allowed,
+                        vocab_logit_bias=v_bias,
+                        rejection_count=rej_cnt,
+                        used_num_loops=int(num_loops),
+                    )
+                )
+
+            metrics = engine.verifier.evaluate_assembly(parts)
+            mean_sup = float(np.mean(n_supports)) if n_supports else 0.0
+            ep_score = _score_rlvr_trajectory(parts, steps_ok, int(num_steps), metrics, mean_n_support=mean_sup)
+            ep_scores.append(ep_score)
+            ep_steps.append(steps_ok)
+            ep_critic_targets.append([float(metrics.stability_score), float(metrics.parsimony_score), 0.0])
+
+            if ep_recs:
+                keep = ep_recs[-max(1, int(max_transitions_per_episode)) :]
+                ep_records_list.append(keep)
+            else:
+                ep_records_list.append([])
+    finally:
+        if orig_queue is not None:
+            engine.action_queue = orig_queue
 
     # Require at least 2 episodes with recorded transitions so a lone surviving episode cannot
     # produce an all-positive, contrast-free advantage batch when all other episodes fail at step 1.
@@ -472,16 +495,22 @@ def collect_grpo_rollout_group(
     else:
         ep_advs = ((ep_arr - float(ep_arr.mean())) / raw_std).tolist()
 
+    # Equal total weight 1 / active_episodes per active trajectory regardless of step count.
     all_records: list[RLVRStepRecord] = []
     all_rewards: list[float] = []
     all_advs: list[float] = []
     all_critic_targets: list[list[float]] = []
+    all_weights: list[float] = []
     for recs, sc, adv, ct in zip(ep_records_list, ep_scores, ep_advs, ep_critic_targets):
+        if not recs:
+            continue
+        w_step = 1.0 / float(active_episodes * len(recs))
         for r in recs:
             all_records.append(r)
             all_rewards.append(float(sc))
             all_advs.append(float(adv))
             all_critic_targets.append(list(ct))
+            all_weights.append(w_step)
 
     if len(all_records) < 2:
         return None
@@ -493,8 +522,10 @@ def collect_grpo_rollout_group(
         e_vocab=e_vocab,
         max_local_parts=max_loc_cfg,
         op_forced=True,
+        color_deterministic=True,
         vocab_temperature=eff_temp,
         blind_box_critic_mask=True,
+        sample_weights_per_record=all_weights,
     )
     grp.episode_scores = ep_scores
     grp.episode_steps = ep_steps

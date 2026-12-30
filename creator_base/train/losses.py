@@ -790,6 +790,7 @@ def grpo_policy_loss(
     kl_beta: float = 0.04,
     precomputed_advantages: torch.Tensor | None = None,
     critic_mask: torch.Tensor | None = None,
+    sample_weights: torch.Tensor | None = None,
 ) -> LossBreakdown:
     """Stage 3 RLVR Group Relative Policy Optimization (GRPO) loss on deterministic Verifier rewards.
 
@@ -800,8 +801,15 @@ def grpo_policy_loss(
         rewards:                [G] deterministic PhysicsVerifier RLVR scalar rewards
         precomputed_advantages: Optional [G] episode-level normalized advantages (avoids length bias)
         critic_mask:            Optional [..., 3] mask (e.g. [1, 1, 0] to protect Stage 2 visual dim)
+        sample_weights:         Optional [G] non-negative per-transition weights (e.g. 1 / (M * T_m))
+                                so each active episode contributes equal total weight regardless of length
     """
-    mean_r = rewards.mean()
+    sw: torch.Tensor | None = None
+    if sample_weights is not None:
+        sw = sample_weights.to(device=log_probs.device, dtype=log_probs.dtype).clamp_min(0.0).detach()
+        sw = sw / sw.sum().clamp_min(1e-8)
+
+    mean_r = (rewards * sw).sum() if sw is not None else rewards.mean()
     if precomputed_advantages is not None:
         advantages = precomputed_advantages.to(device=log_probs.device, dtype=log_probs.dtype).detach()
     else:
@@ -811,11 +819,18 @@ def grpo_policy_loss(
     ratio = torch.exp((log_probs - old_log_probs.detach()).clamp(-20.0, 20.0))
     surr1 = ratio * advantages
     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * advantages
-    policy_loss = -torch.min(surr1, surr2).mean()
+    per_policy = -torch.min(surr1, surr2)
 
     # Exact low-variance Schulman KL approximation (clamped against exp overflow)
     log_ratio_ref = (ref_log_probs.detach() - log_probs).clamp(-20.0, 20.0)
-    kl = (torch.exp(log_ratio_ref) - log_ratio_ref - 1.0).mean()
+    per_kl = torch.exp(log_ratio_ref) - log_ratio_ref - 1.0
+
+    if sw is not None:
+        policy_loss = (per_policy * sw).sum()
+        kl = (per_kl * sw).sum()
+    else:
+        policy_loss = per_policy.mean()
+        kl = per_kl.mean()
 
     total = policy_loss + kl_beta * kl
     terms = {
@@ -828,9 +843,13 @@ def grpo_policy_loss(
         sq_err = (critic_pred.float() - critic_target.float()).pow(2)
         if critic_mask is not None:
             cm = critic_mask.to(device=sq_err.device, dtype=sq_err.dtype)
-            c_loss = (sq_err * cm).sum() / cm.sum().clamp_min(1.0)
         else:
-            c_loss = sq_err.mean()
+            cm = torch.ones_like(sq_err)
+        if sw is not None:
+            cw = cm * sw.float().unsqueeze(-1)
+            c_loss = (sq_err * cw).sum() / cw.sum().clamp_min(1e-8)
+        else:
+            c_loss = (sq_err * cm).sum() / cm.sum().clamp_min(1.0)
         total = total + 0.5 * c_loss.to(dtype=total.dtype)
         terms["critic_mse"] = float(c_loss.detach().item())
 

@@ -290,6 +290,160 @@ def test_collect_grpo_rejects_single_surviving_episode_and_applies_step1_repeat_
     )
     assert grp_two is not None
     assert grp_two.batch["num_loops"] == 1
+    assert grp_two.batch["color_deterministic"] is True
     assert float(grp_two.batch["vocab_logit_bias"][0, 1]) == -0.5
     assert float(grp_two.advantages.abs().max()) == 0.0  # identical episode scores -> exact zero advantages
+
+
+def test_grpo_deterministic_color_prob_and_equal_trajectory_weighting() -> None:
+    """Deterministic argmax color must contribute logp=0 (prob=100%, zero color grad),
+    and unequal-length episodes must receive equal total trajectory gradient weight."""
+    import numpy as np
+    from creator_base.context.multiscale_window import AssemblyPartState
+    from creator_base.train.losses import grpo_policy_loss
+    from creator_base.train.rlvr import collect_grpo_rollout_group
+    from creator_base.verifier.physics_verifier import AssemblyMetrics
+
+    torch.manual_seed(41)
+    cfg = Creator2Config()
+    model = Creator2Model(cfg).eval()
+    d = cfg.backbone.d_model
+    n_macro = cfg.backbone.num_global_blocks
+
+    # 1. Exact deterministic-color check on the 73.11% vs 100% softmax counterexample:
+    #    logits = [1, 0, -1e4, ...] => softmax[0] = 0.7311, yet deterministic argmax has prob 1.0 (logp=0).
+    fake_actions = type(
+        "FakeActions",
+        (),
+        {
+            "focus_logits": torch.zeros(1, n_macro + 2),
+            "op_logits": torch.zeros(1, 5),
+            "vocab_logits": torch.zeros(1, 8),
+            "color_logits": torch.tensor([[1.0, 0.0, -1e4, -1e4, -1e4, -1e4, -1e4, -1e4]]),
+            "contact": None,
+        },
+    )()
+    lp_det = Stage3RLVRGRPOTrainer._compute_joint_action_logp(
+        fake_actions,
+        chosen_focus=torch.tensor([n_macro]),
+        chosen_op=torch.tensor([0]),
+        chosen_vocab=torch.tensor([0]),
+        chosen_color=torch.tensor([0]),
+        op_forced=True,
+        color_deterministic=True,
+    )
+    lp_no_color = Stage3RLVRGRPOTrainer._compute_joint_action_logp(
+        fake_actions,
+        chosen_focus=torch.tensor([n_macro]),
+        chosen_op=torch.tensor([0]),
+        chosen_vocab=torch.tensor([0]),
+        chosen_color=None,
+        op_forced=True,
+    )
+    lp_soft = Stage3RLVRGRPOTrainer._compute_joint_action_logp(
+        fake_actions,
+        chosen_focus=torch.tensor([n_macro]),
+        chosen_op=torch.tensor([0]),
+        chosen_vocab=torch.tensor([0]),
+        chosen_color=torch.tensor([0]),
+        op_forced=True,
+        color_deterministic=False,
+    )
+    # color_deterministic=True adds exact 0.0 (exp(0)=100%), while softmax would subtract ~0.3133 (73.11%)
+    assert abs(float(lp_det[0]) - float(lp_no_color[0])) < 1e-6
+    assert abs(float(torch.exp(lp_soft[0] - lp_det[0])) - 0.7310586) < 1e-4
+
+    # 2. Unequal-length episodes (1 step vs 4 steps) via collect_grpo_rollout_group & grpo_policy_loss:
+    class _FakeVocab:
+        e_vocab = torch.randn(8, d)
+
+    class _FakeVerifier:
+        _cg_adj = None
+        _cg_sigs = None
+
+        def sync_contact_graph(self, parts):
+            return {i: [] for i in range(len(parts))}
+
+        def evaluate_assembly(self, parts):
+            return AssemblyMetrics(True, 0.0, 1, True, 0.9, 0.8, len(parts))
+
+    ep_lens = [1, 4]
+    ep_idx = {"i": -1}
+
+    class _UnequalLenEngine:
+        def __init__(self) -> None:
+            self.model = model
+            self.vocab = _FakeVocab()
+            self.verifier = _FakeVerifier()
+            self.device = torch.device("cpu")
+            self.last_step_diagnostics: dict = {}
+
+        def _pack_anchors(self, _vidx: int):
+            return {
+                "pos_mm": torch.zeros(1, 4, 3),
+                "normal": torch.tensor([0.0, 1.0, 0.0]).view(1, 1, 3).expand(1, 4, 3).clone(),
+                "type_logits": torch.zeros(1, 4, 6),
+                "feat": torch.zeros(1, 4, 64),
+            }
+
+        def step_build(self, *, parts, step_id, **kwargs):
+            if step_id == 1:
+                ep_idx["i"] += 1
+            if step_id > ep_lens[ep_idx["i"]]:
+                return None, (0.5, 0.5, 0.0)
+            parts.append(
+                AssemblyPartState(
+                    step_id, "3001.dat", 2,
+                    np.array([step_id * 8.0, 4.0, 0.0], dtype=np.float32),
+                    np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32),
+                    np.array([8.0, 9.6, 8.0], dtype=np.float32),
+                )
+            )
+            self.last_step_diagnostics = {
+                "accepted_parent_port_idx": 0,
+                "accepted_child_port_idx": 0,
+                "accepted_parent_instance_id": 0,
+                "accepted_angle_rank": 0,
+                "model_candidates_tried": 1,
+            }
+            return type("IR", (), {"n_support": 1})(), (0.9, 0.8, 0.0)
+
+    seed = AssemblyPartState(0, "3001.dat", 1, np.zeros(3, dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([8.0, 9.6, 8.0], dtype=np.float32))
+    grp = collect_grpo_rollout_group(
+        _UnequalLenEngine(), seed, group_size=2, num_steps=4, num_loops=1, max_transitions_per_episode=4
+    )
+    assert grp is not None
+    assert grp.num_transitions == 5
+    assert grp.sample_weights is not None
+    # Episode 0 (1 transition) weight = 0.5; Episode 1 (4 transitions) weights = [0.125]*4 (sum = 0.5)
+    assert abs(float(grp.sample_weights[0]) - 0.5) < 1e-6
+    assert abs(float(grp.sample_weights[1:].sum()) - 0.5) < 1e-6
+
+    # Verify exact 1:1 trajectory gradient balance in grpo_policy_loss:
+    lp = torch.zeros(5, requires_grad=True)
+    bd_loss = grpo_policy_loss(
+        log_probs=lp,
+        old_log_probs=lp.detach().clone(),
+        ref_log_probs=lp.detach().clone(),
+        rewards=grp.rewards,
+        precomputed_advantages=grp.advantages,
+        sample_weights=grp.sample_weights,
+    )
+    # At ratio=1 with symmetric episode advantages (-1, +1) and equal episode weights (0.5, 0.5),
+    # policy_loss is exact 0.0 (unbiased!) instead of -0.6!
+    assert abs(float(bd_loss.terms["grpo_policy"])) < 1e-6
+    bd_loss.total.backward()
+    assert lp.grad is not None
+    # Total gradient magnitude on short episode (idx 0) equals sum of gradient magnitudes on long episode (idx 1..4)
+    assert abs(float(lp.grad[0].abs()) - float(lp.grad[1:].abs().sum())) < 1e-6
+
+    # Verify color_head receives ZERO gradient during grpo_update_step when color_deterministic=True
+    grpo = Stage3RLVRGRPOTrainer(model, cfg=StageTrainConfig(device="cpu", muon_lr=1e-4, adamw_lr=1e-4))
+    bd_step = grpo.grpo_update_step(
+        grp.batch, rewards=grp.rewards, old_log_probs=grp.old_log_probs, advantages=grp.advantages
+    )
+    assert abs(float(bd_step.terms["grpo_policy"])) < 1e-4
+    col_grad = model.heads.vocab_color.color_head.weight.grad
+    assert col_grad is None or float(col_grad.abs().max()) == 0.0
+
 
