@@ -97,6 +97,82 @@ def test_adaptive_and_kickstart_enforce_strict_matched_candidate_budget() -> Non
     assert res_k.strict_success and res_k.r1_accepts == 1 and res_k.r2_escalations == 1
     assert all(nl == 2 and b == 64 for sid, nl, b in seen_calls if sid > 2)
 
+    # Budget=1 edge case: when max_model_candidates=1, NEVER escalate to a 2nd pass (>1 candidate)
+    seen_calls.clear()
+    res_b1 = run_adaptive_recurrence_rollout(
+        _FakeEngine(), seed, num_steps=4, fast_cand_budget=4, max_model_candidates=1, max_consecutive_stalls=2
+    )
+    assert res_b1.r2_escalations == 0
+    per_step_b1: dict[int, int] = {}
+    for sid, _nl, b in seen_calls:
+        per_step_b1[sid] = per_step_b1.get(sid, 0) + b
+    assert per_step_b1 and all(tot <= 1 for tot in per_step_b1.values())
+
+
+def test_beam_and_best_of_n_isolate_action_queue_and_beam_times_final_verify() -> None:
+    """Pruned beam / losing Best-of-N branches must never pollute engine.action_queue,
+    and beam search wall_seconds must include final evaluate_assembly() duration."""
+    import time
+
+    from creator_base.inference.search import run_best_of_n_verified_rollout
+    from creator_base.ir.action_ir import AsyncAssemblyQueue
+
+    q0 = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+    class _SlowVerifyVerifier:
+        _cg_adj = None
+        _cg_sigs = None
+
+        def evaluate_assembly(self, parts):
+            time.sleep(0.025)
+            # Favor branches where EVERY placed part is "winner.dat"
+            is_winner = bool(parts[1:]) and all(p.part_id == "winner.dat" for p in parts[1:])
+            return AssemblyMetrics(True, 0.0, 1, True, 1.0 if is_winner else 0.1, 0.8, len(parts))
+
+    class _QueueTrackingEngine:
+        device = torch.device("cpu")
+        verifier = _SlowVerifyVerifier()
+        last_step_diagnostics: dict = {"model_candidates_tried": 1}
+
+        def __init__(self) -> None:
+            self.action_queue = AsyncAssemblyQueue()
+
+        def step_build(self, *, parts, step_id, vocab_temperature, **kwargs):
+            tag = "winner.dat" if vocab_temperature == 0.0 else "pruned.dat"
+            x = step_id * 8.0 if tag == "winner.dat" else step_id * 16.0
+            parts.append(
+                AssemblyPartState(
+                    step_id, tag, 0 if tag == "winner.dat" else 1,
+                    np.array([x, 4.0, 0.0], dtype=np.float32),
+                    q0.copy(),
+                    np.array([8.0, 9.6, 8.0], dtype=np.float32),
+                )
+            )
+            ir = type("IR", (), {"n_support": 2 if tag == "winner.dat" else 1, "part_id": tag, "step_id": step_id})()
+            self.action_queue.push(ir)
+            return ir, (1.0, 1.0, 1.0)
+
+    seed = AssemblyPartState(0, "seed.dat", 0, np.zeros(3, dtype=np.float32), q0.copy(), np.array([8.0, 9.6, 8.0], dtype=np.float32))
+
+    # Beam search: 2+4=6 candidate expansions across 2 steps -> only winning branch's 2 actions in engine.action_queue
+    eng_beam = _QueueTrackingEngine()
+    res_beam = run_verifier_beam_search(eng_beam, seed, beam_width=2, branch_factor=2, num_steps=2, vocab_temperature=0.35)
+    assert res_beam.strict_success
+    assert res_beam.wall_seconds >= 0.025
+    assert len(eng_beam.action_queue.history) == 2
+    assert [act.part_id for act in eng_beam.action_queue.history] == [p.part_id for p in res_beam.parts[1:]]
+    assert [act.step_id for act in eng_beam.action_queue.history] == [1, 2]
+
+    # Best-of-N: 3 rollouts (6 total step_builds) -> only winning rollout's 2 actions in engine.action_queue
+    eng_bon = _QueueTrackingEngine()
+    best_bon, all_bon = run_best_of_n_verified_rollout(
+        eng_bon, seed, num_rollouts=3, num_steps=2, vocab_temperature=0.35, include_greedy_anchor=True
+    )
+    assert len(all_bon) == 3 and best_bon.strict_success
+    assert len(eng_bon.action_queue.history) == 2
+    assert [act.part_id for act in eng_bon.action_queue.history] == [p.part_id for p in best_bon.parts[1:]]
+    assert all(act.part_id == "winner.dat" for act in eng_bon.action_queue.history)
+
 
 def test_beam_search_dedup_preserves_distinct_orientations_and_histories() -> None:
     """Beam search deduplication must distinguish 90-deg rotated poses & distinct parent histories,

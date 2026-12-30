@@ -303,8 +303,8 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         muon_lr=args.muon_lr,
         adamw_lr=args.adamw_lr,
         freeze_mesh2token=args.freeze_mesh2token,
-        stochastic_recurrence=args.stochastic_recurrence,
-        deep_supervision_weight=args.deep_supervision_weight,
+        stochastic_recurrence=bool(getattr(args, "stochastic_recurrence", False)),
+        deep_supervision_weight=float(getattr(args, "deep_supervision_weight", 0.0)),
     )
     trainer = Stage1MicrostructureTrainer(model, s1_cfg)
     if args.init_stage0b:
@@ -315,14 +315,15 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         print(f"Resumed Stage 1 checkpoint: {json.dumps(rep)}")
 
     shared_bank = Stage1PartBank.load(Path(args.data_dir) / "part_bank.pt")
-    train_ds = Stage1SequenceDataset(
-        args.data_dir,
-        split="train",
-        part_bank=shared_bank,
-        max_local_parts=args.max_local_parts,
-        hard_neg_prob=args.hard_neg_prob,
-        yaw_aug=args.yaw_aug,
-    )
+    train_ds_kwargs: dict[str, object] = {
+        "split": "train",
+        "part_bank": shared_bank,
+        "max_local_parts": args.max_local_parts,
+        "hard_neg_prob": args.hard_neg_prob,
+    }
+    if bool(getattr(args, "yaw_aug", False)):
+        train_ds_kwargs["yaw_aug"] = True
+    train_ds = Stage1SequenceDataset(args.data_dir, **train_ds_kwargs)
     val_ds = Stage1SequenceDataset(
         args.data_dir,
         split="val",

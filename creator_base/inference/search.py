@@ -9,7 +9,7 @@ multi-support stability, parsimony, and part diversity) — zero heuristics or p
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Sequence
 
@@ -18,7 +18,19 @@ import torch
 
 from creator_base.context.multiscale_window import AssemblyPartState
 from creator_base.inference.engine import Creator2AssemblyEngine
+from creator_base.ir.action_ir import AsyncAssemblyQueue
 from creator_base.verifier.physics_verifier import AssemblyMetrics, PhysicsVerifier
+
+
+def _repopulate_action_queue(queue_obj: Any, actions: Sequence[Any]) -> None:
+    """Replace an engine's action_queue contents with ONLY the winning trajectory's actions."""
+    if queue_obj is None:
+        return
+    if hasattr(queue_obj, "clear"):
+        queue_obj.clear()
+    if hasattr(queue_obj, "push"):
+        for act in actions:
+            queue_obj.push(act)
 
 
 @dataclass
@@ -38,6 +50,7 @@ class VerifiedTrajectoryResult:
     rollout_seed: int
     r1_accepts: int = 0
     r2_escalations: int = 0
+    actions: list[Any] = field(default_factory=list)
 
     @property
     def is_physically_valid(self) -> bool:
@@ -126,40 +139,54 @@ def run_single_verified_rollout(
     stalls = 0
     total_cands = 0
     n_supports: list[int] = []
+    actions: list[Any] = []
 
-    for step_id in range(1, int(num_steps) + 1):
-        ir, _ = engine.step_build(
-            parts=parts,
-            step_id=step_id,
-            num_loops=num_loops,
-            top_f_focus=top_f_focus,
-            allow_fallback=False,
-            prefer_model_pose=True,
-            force_op="ADD",
-            occupied_ports=occupied_ports,
-            failed_actions=failed_actions,
-            adaptive_search=True,
-            require_compatible_contact=True,
-            enable_compliance_settling=False,
-            top_a_angles=top_a_angles,
-            adaptive_max_angles=adaptive_max_angles,
-            vocab_repeat_penalty=vocab_repeat_penalty,
-            vocab_repeat_window=vocab_repeat_window,
-            vocab_temperature=vocab_temperature,
-            rng=rng,
-            max_model_candidates=max_model_candidates,
-        )
-        diag = engine.last_step_diagnostics
-        total_cands += int(diag.get("model_candidates_tried", 0))
-        if ir is not None:
-            steps_ok += 1
-            stalls = 0
-            n_supports.append(int(ir.n_support))
-        else:
-            stalls += 1
-            if bool(diag.get("budget_exhausted", False)) or stalls >= max_consecutive_stalls:
-                break
+    orig_queue = getattr(engine, "action_queue", None)
+    try:
+        for step_id in range(1, int(num_steps) + 1):
+            scratch_queue = AsyncAssemblyQueue() if orig_queue is not None else None
+            if scratch_queue is not None:
+                engine.action_queue = scratch_queue
+            ir, _ = engine.step_build(
+                parts=parts,
+                step_id=step_id,
+                num_loops=num_loops,
+                top_f_focus=top_f_focus,
+                allow_fallback=False,
+                prefer_model_pose=True,
+                force_op="ADD",
+                occupied_ports=occupied_ports,
+                failed_actions=failed_actions,
+                adaptive_search=True,
+                require_compatible_contact=True,
+                enable_compliance_settling=False,
+                top_a_angles=top_a_angles,
+                adaptive_max_angles=adaptive_max_angles,
+                vocab_repeat_penalty=vocab_repeat_penalty,
+                vocab_repeat_window=vocab_repeat_window,
+                vocab_temperature=vocab_temperature,
+                rng=rng,
+                max_model_candidates=max_model_candidates,
+            )
+            diag = engine.last_step_diagnostics
+            total_cands += int(diag.get("model_candidates_tried", 0))
+            if ir is not None:
+                steps_ok += 1
+                stalls = 0
+                n_supports.append(int(ir.n_support))
+                if scratch_queue is not None and scratch_queue.history:
+                    actions.extend(scratch_queue.history)
+                else:
+                    actions.append(ir)
+            else:
+                stalls += 1
+                if bool(diag.get("budget_exhausted", False)) or stalls >= max_consecutive_stalls:
+                    break
+    finally:
+        if orig_queue is not None:
+            engine.action_queue = orig_queue
 
+    _repopulate_action_queue(orig_queue, actions)
     metrics = engine.verifier.evaluate_assembly(parts)
     mean_sup = float(np.mean(n_supports)) if n_supports else 0.0
     score, uniq, span = compute_trajectory_score(
@@ -177,6 +204,7 @@ def run_single_verified_rollout(
         wall_seconds=float(perf_counter() - t0),
         composite_score=score,
         rollout_seed=int(rollout_seed),
+        actions=actions,
     )
 
 
@@ -205,27 +233,36 @@ def run_best_of_n_verified_rollout(
     """
     n_runs = max(1, int(num_rollouts))
     candidates: list[VerifiedTrajectoryResult] = []
-    for k in range(n_runs):
-        use_temp = 0.0 if (include_greedy_anchor and k == 0 and n_runs >= 2) else float(vocab_temperature)
-        res = run_single_verified_rollout(
-            engine,
-            seed_part,
-            num_steps=num_steps,
-            num_loops=num_loops,
-            top_f_focus=top_f_focus,
-            vocab_temperature=use_temp,
-            vocab_repeat_penalty=vocab_repeat_penalty,
-            vocab_repeat_window=vocab_repeat_window,
-            top_a_angles=top_a_angles,
-            adaptive_max_angles=adaptive_max_angles,
-            max_model_candidates=max_model_candidates,
-            rollout_seed=int(base_seed) + k * 997,
-        )
-        candidates.append(res)
+    orig_queue = getattr(engine, "action_queue", None)
+    try:
+        for k in range(n_runs):
+            if orig_queue is not None:
+                engine.action_queue = AsyncAssemblyQueue()
+            use_temp = 0.0 if (include_greedy_anchor and k == 0 and n_runs >= 2) else float(vocab_temperature)
+            res = run_single_verified_rollout(
+                engine,
+                seed_part,
+                num_steps=num_steps,
+                num_loops=num_loops,
+                top_f_focus=top_f_focus,
+                vocab_temperature=use_temp,
+                vocab_repeat_penalty=vocab_repeat_penalty,
+                vocab_repeat_window=vocab_repeat_window,
+                top_a_angles=top_a_angles,
+                adaptive_max_angles=adaptive_max_angles,
+                max_model_candidates=max_model_candidates,
+                rollout_seed=int(base_seed) + k * 997,
+            )
+            candidates.append(res)
+    finally:
+        if orig_queue is not None:
+            engine.action_queue = orig_queue
+
     best = max(
         candidates,
         key=lambda r: (r.is_physically_valid, r.strict_success, r.steps_succeeded, r.composite_score),
     )
+    _repopulate_action_queue(orig_queue, best.actions)
     return best, candidates
 
 
@@ -238,6 +275,7 @@ class _BeamBranch:
     n_supports: list[int]
     total_candidates_tried: int
     cum_score: float
+    actions: list[Any] = field(default_factory=list)
 
 
 def _canonical_part_pose_key(part: AssemblyPartState) -> tuple:
@@ -291,87 +329,101 @@ def run_verifier_beam_search(
             n_supports=[],
             total_candidates_tried=0,
             cum_score=0.0,
+            actions=[],
         )
     ]
     total_cands_all = 0
+    orig_queue = getattr(engine, "action_queue", None)
 
-    for step_id in range(1, int(num_steps) + 1):
-        next_pool: list[_BeamBranch] = []
-        seen_signatures: set[tuple] = set()
+    try:
+        for step_id in range(1, int(num_steps) + 1):
+            next_pool: list[_BeamBranch] = []
+            seen_signatures: set[tuple] = set()
 
-        for b_idx, br in enumerate(beam):
-            for k in range(B_fac):
-                parts_c = copy.deepcopy(br.parts)
-                occ_c = set(br.occupied_ports)
-                fail_c = set(br.failed_actions)
-                engine.verifier._cg_adj = None
-                engine.verifier._cg_sigs = None
-                use_temp = 0.0 if k == 0 else float(vocab_temperature)
-                rng = torch.Generator(device=engine.device).manual_seed(
-                    int(base_seed) + step_id * 1009 + b_idx * 97 + k * 17
-                )
-                ir, _ = engine.step_build(
-                    parts=parts_c,
-                    step_id=step_id,
-                    num_loops=num_loops,
-                    top_f_focus=top_f_focus,
-                    allow_fallback=False,
-                    prefer_model_pose=True,
-                    force_op="ADD",
-                    occupied_ports=occ_c,
-                    failed_actions=fail_c,
-                    adaptive_search=True,
-                    require_compatible_contact=True,
-                    enable_compliance_settling=False,
-                    top_a_angles=1,
-                    adaptive_max_angles=4,
-                    vocab_repeat_penalty=vocab_repeat_penalty,
-                    vocab_repeat_window=vocab_repeat_window,
-                    vocab_temperature=use_temp,
-                    rng=rng,
-                    max_model_candidates=max_model_candidates,
-                )
-                cands = int(engine.last_step_diagnostics.get("model_candidates_tried", 0))
-                total_cands_all += cands
-                if ir is None:
-                    continue
-                # Deduplicate on the full placed assembly geometry (part_id, pos, sign-canonical quat)
-                # so distinct orientations or distinct parent histories are never collapsed.
-                sig = tuple(sorted(_canonical_part_pose_key(p) for p in parts_c[1:]))
-                if sig in seen_signatures:
-                    continue
-                seen_signatures.add(sig)
-
-                sups = br.n_supports + [int(ir.n_support)]
-                uniq = len({p.part_id for p in parts_c[1:]})
-                pts = np.stack([p.pos_mm for p in parts_c], axis=0)
-                span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
-                # Fast incremental branch score (multi-support + diversity + 3D extent)
-                br_score = (
-                    float(br.steps_succeeded + 1)
-                    + 0.35 * float(np.mean(sups))
-                    + 0.25 * float(uniq)
-                    + 0.004 * span
-                )
-                next_pool.append(
-                    _BeamBranch(
+            for b_idx, br in enumerate(beam):
+                for k in range(B_fac):
+                    parts_c = copy.deepcopy(br.parts)
+                    occ_c = set(br.occupied_ports)
+                    fail_c = set(br.failed_actions)
+                    engine.verifier._cg_adj = None
+                    engine.verifier._cg_sigs = None
+                    use_temp = 0.0 if k == 0 else float(vocab_temperature)
+                    rng = torch.Generator(device=engine.device).manual_seed(
+                        int(base_seed) + step_id * 1009 + b_idx * 97 + k * 17
+                    )
+                    scratch_queue = AsyncAssemblyQueue() if orig_queue is not None else None
+                    if scratch_queue is not None:
+                        engine.action_queue = scratch_queue
+                    ir, _ = engine.step_build(
                         parts=parts_c,
+                        step_id=step_id,
+                        num_loops=num_loops,
+                        top_f_focus=top_f_focus,
+                        allow_fallback=False,
+                        prefer_model_pose=True,
+                        force_op="ADD",
                         occupied_ports=occ_c,
                         failed_actions=fail_c,
-                        steps_succeeded=br.steps_succeeded + 1,
-                        n_supports=sups,
-                        total_candidates_tried=br.total_candidates_tried + cands,
-                        cum_score=br_score,
+                        adaptive_search=True,
+                        require_compatible_contact=True,
+                        enable_compliance_settling=False,
+                        top_a_angles=1,
+                        adaptive_max_angles=4,
+                        vocab_repeat_penalty=vocab_repeat_penalty,
+                        vocab_repeat_window=vocab_repeat_window,
+                        vocab_temperature=use_temp,
+                        rng=rng,
+                        max_model_candidates=max_model_candidates,
                     )
-                )
-        if not next_pool:
-            break
-        next_pool.sort(key=lambda b: b.cum_score, reverse=True)
-        beam = next_pool[:W]
+                    cands = int(engine.last_step_diagnostics.get("model_candidates_tried", 0))
+                    total_cands_all += cands
+                    if ir is None:
+                        continue
+                    # Deduplicate on the full placed assembly geometry (part_id, pos, sign-canonical quat)
+                    # so distinct orientations or distinct parent histories are never collapsed.
+                    sig = tuple(sorted(_canonical_part_pose_key(p) for p in parts_c[1:]))
+                    if sig in seen_signatures:
+                        continue
+                    seen_signatures.add(sig)
+
+                    step_actions = (
+                        list(scratch_queue.history)
+                        if (scratch_queue is not None and scratch_queue.history)
+                        else [ir]
+                    )
+                    sups = br.n_supports + [int(ir.n_support)]
+                    uniq = len({p.part_id for p in parts_c[1:]})
+                    pts = np.stack([p.pos_mm for p in parts_c], axis=0)
+                    span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+                    # Fast incremental branch score (multi-support + diversity + 3D extent)
+                    br_score = (
+                        float(br.steps_succeeded + 1)
+                        + 0.35 * float(np.mean(sups))
+                        + 0.25 * float(uniq)
+                        + 0.004 * span
+                    )
+                    next_pool.append(
+                        _BeamBranch(
+                            parts=parts_c,
+                            occupied_ports=occ_c,
+                            failed_actions=fail_c,
+                            steps_succeeded=br.steps_succeeded + 1,
+                            n_supports=sups,
+                            total_candidates_tried=br.total_candidates_tried + cands,
+                            cum_score=br_score,
+                            actions=br.actions + step_actions,
+                        )
+                    )
+            if not next_pool:
+                break
+            next_pool.sort(key=lambda b: b.cum_score, reverse=True)
+            beam = next_pool[:W]
+    finally:
+        if orig_queue is not None:
+            engine.action_queue = orig_queue
 
     # Final exact PhysicsVerifier evaluation across surviving beam branches
     best_res: VerifiedTrajectoryResult | None = None
-    elapsed = float(perf_counter() - t0)
     for idx, br in enumerate(beam):
         m = engine.verifier.evaluate_assembly(br.parts)
         mean_sup = float(np.mean(br.n_supports)) if br.n_supports else 0.0
@@ -387,9 +439,10 @@ def run_verifier_beam_search(
             bbox_span_mm=span,
             mean_n_support=mean_sup,
             total_candidates_tried=total_cands_all,
-            wall_seconds=elapsed,
+            wall_seconds=0.0,
             composite_score=sc,
             rollout_seed=int(base_seed) + idx,
+            actions=list(br.actions),
         )
         if best_res is None or (
             res.is_physically_valid,
@@ -405,6 +458,9 @@ def run_verifier_beam_search(
             best_res = res
 
     assert best_res is not None
+    # Measure wall_seconds AFTER final evaluate_assembly across surviving beam branches.
+    best_res.wall_seconds = float(perf_counter() - t0)
+    _repopulate_action_queue(orig_queue, best_res.actions)
     return best_res
 
 
@@ -431,8 +487,8 @@ def run_adaptive_recurrence_rollout(
 
     Strictly enforces total per-step candidate budget `<= max_model_candidates`:
       - When `kickstart_steps is None` (full adaptive): every step tries `fast_loops` with
-        `fast_cand_budget` candidates first; on failure, escalates to `deep_loops` with
-        `max(1, max_model_candidates - fast_cand_budget)` candidates.
+        `fast_b` candidates first; on failure (and only if remaining budget `deep_b > 0`),
+        escalates to `deep_loops` with `max_model_candidates - fast_b` candidates.
       - When `kickstart_steps = K` (e.g. `Kickstart_K4`): runs adaptive `R=1 -> R=2` only on
         steps `1..K` to diversify the initial scaffold, then pure `deep_loops` (`max_model_candidates`)
         on steps `K+1..num_steps` with zero extra forward passes.
@@ -446,8 +502,12 @@ def run_adaptive_recurrence_rollout(
     rng = torch.Generator(device=engine.device).manual_seed(int(rollout_seed))
 
     total_budget = max(1, int(max_model_candidates))
-    fast_b = max(1, min(int(fast_cand_budget), total_budget - 1)) if total_budget >= 2 else 1
-    deep_b = max(1, total_budget - fast_b)
+    if total_budget >= 2:
+        fast_b = max(1, min(int(fast_cand_budget), total_budget - 1))
+        deep_b = total_budget - fast_b
+    else:
+        fast_b = 1
+        deep_b = 0
 
     steps_ok = 0
     r1_accepts = 0
@@ -455,50 +515,72 @@ def run_adaptive_recurrence_rollout(
     stalls = 0
     total_cands = 0
     n_supports: list[int] = []
+    actions: list[Any] = []
 
-    for step_id in range(1, int(num_steps) + 1):
-        use_fast = kickstart_steps is None or step_id <= int(kickstart_steps)
-        schedule = [(int(fast_loops), fast_b), (int(deep_loops), deep_b)] if use_fast else [(int(deep_loops), total_budget)]
+    orig_queue = getattr(engine, "action_queue", None)
+    try:
+        for step_id in range(1, int(num_steps) + 1):
+            use_fast = kickstart_steps is None or step_id <= int(kickstart_steps)
+            if use_fast:
+                schedule = [(int(fast_loops), fast_b)]
+                if deep_b > 0:
+                    schedule.append((int(deep_loops), deep_b))
+            else:
+                schedule = [(int(deep_loops), total_budget)]
 
-        ir = None
-        for pass_idx, (r_loops, cand_b) in enumerate(schedule):
-            if use_fast and pass_idx > 0:
-                r2_escalations += 1
-            ir, _ = engine.step_build(
-                parts=parts,
-                step_id=step_id,
-                num_loops=r_loops,
-                top_f_focus=top_f_focus,
-                allow_fallback=False,
-                prefer_model_pose=True,
-                force_op="ADD",
-                occupied_ports=occupied_ports,
-                failed_actions=failed_actions,
-                adaptive_search=True,
-                require_compatible_contact=True,
-                enable_compliance_settling=False,
-                top_a_angles=top_a_angles,
-                adaptive_max_angles=adaptive_max_angles,
-                vocab_repeat_penalty=vocab_repeat_penalty,
-                vocab_repeat_window=vocab_repeat_window,
-                vocab_temperature=vocab_temperature,
-                rng=rng,
-                max_model_candidates=cand_b,
-            )
-            total_cands += int(engine.last_step_diagnostics.get("model_candidates_tried", 0))
+            ir = None
+            accepted_actions: list[Any] = []
+            for pass_idx, (r_loops, cand_b) in enumerate(schedule):
+                if use_fast and pass_idx > 0:
+                    r2_escalations += 1
+                scratch_queue = AsyncAssemblyQueue() if orig_queue is not None else None
+                if scratch_queue is not None:
+                    engine.action_queue = scratch_queue
+                ir, _ = engine.step_build(
+                    parts=parts,
+                    step_id=step_id,
+                    num_loops=r_loops,
+                    top_f_focus=top_f_focus,
+                    allow_fallback=False,
+                    prefer_model_pose=True,
+                    force_op="ADD",
+                    occupied_ports=occupied_ports,
+                    failed_actions=failed_actions,
+                    adaptive_search=True,
+                    require_compatible_contact=True,
+                    enable_compliance_settling=False,
+                    top_a_angles=top_a_angles,
+                    adaptive_max_angles=adaptive_max_angles,
+                    vocab_repeat_penalty=vocab_repeat_penalty,
+                    vocab_repeat_window=vocab_repeat_window,
+                    vocab_temperature=vocab_temperature,
+                    rng=rng,
+                    max_model_candidates=cand_b,
+                )
+                total_cands += int(engine.last_step_diagnostics.get("model_candidates_tried", 0))
+                if ir is not None:
+                    if use_fast and pass_idx == 0:
+                        r1_accepts += 1
+                    accepted_actions = (
+                        list(scratch_queue.history)
+                        if (scratch_queue is not None and scratch_queue.history)
+                        else [ir]
+                    )
+                    break
             if ir is not None:
-                if use_fast and pass_idx == 0:
-                    r1_accepts += 1
-                break
-        if ir is not None:
-            steps_ok += 1
-            stalls = 0
-            n_supports.append(int(ir.n_support))
-        else:
-            stalls += 1
-            if stalls >= max(1, int(max_consecutive_stalls)):
-                break
+                steps_ok += 1
+                stalls = 0
+                n_supports.append(int(ir.n_support))
+                actions.extend(accepted_actions)
+            else:
+                stalls += 1
+                if stalls >= max(1, int(max_consecutive_stalls)):
+                    break
+    finally:
+        if orig_queue is not None:
+            engine.action_queue = orig_queue
 
+    _repopulate_action_queue(orig_queue, actions)
     metrics = engine.verifier.evaluate_assembly(parts)
     mean_sup = float(np.mean(n_supports)) if n_supports else 0.0
     score, uniq, span = compute_trajectory_score(
@@ -518,4 +600,5 @@ def run_adaptive_recurrence_rollout(
         rollout_seed=int(rollout_seed),
         r1_accepts=r1_accepts,
         r2_escalations=r2_escalations,
+        actions=actions,
     )
