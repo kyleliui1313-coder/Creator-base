@@ -877,7 +877,7 @@ class Creator2AssemblyEngine:
                 parts=[],
                 e_vocab=e_vocab,
                 adjacency={},
-                max_local_parts=self.model.cfg.backbone.max_local_parts,
+                max_local_parts=1,
                 num_global_blocks=self.model.cfg.backbone.num_global_blocks,
                 current_step=step_id,
                 device=self.device,
@@ -937,12 +937,13 @@ class Creator2AssemblyEngine:
             return ir, critic
 
         active_focus = focus_hint_idx if (focus_hint_idx is not None and 0 <= focus_hint_idx < len(parts)) else len(parts) - 1
+        eff_local_parts = max(1, min(len(parts), self.model.cfg.backbone.max_local_parts))
         ctx = build_multiscale_context(
             parts=parts,
             e_vocab=e_vocab,
             adjacency=adj,
             focus_idx=active_focus,
-            max_local_parts=self.model.cfg.backbone.max_local_parts,
+            max_local_parts=eff_local_parts,
             num_global_blocks=self.model.cfg.backbone.num_global_blocks,
             current_step=step_id,
             device=self.device,
@@ -982,7 +983,7 @@ class Creator2AssemblyEngine:
                     e_vocab=e_vocab,
                     adjacency=adj,
                     focus_idx=nearest_in_cl,
-                    max_local_parts=self.model.cfg.backbone.max_local_parts,
+                    max_local_parts=eff_local_parts,
                     num_global_blocks=n_macro,
                     current_step=step_id,
                     device=self.device,
@@ -1313,6 +1314,9 @@ class Creator2AssemblyEngine:
             diag["accepted_angle_rank"] = a_rank
             diag["accepted_parent_port_idx"] = parent_port_idx
             diag["accepted_child_port_idx"] = child_port_idx
+            diag["accepted_parent_instance_id"] = (
+                int(parent_part_ref.instance_id) if parent_part_ref is not None else None
+            )
             diag["accepted_parent_is_support"] = bool(parent_is_support)
             diag["accepted_pair_compatible"] = bool(pair_is_compatible)
             diag["occupied_marked_this_step"] = bool(marked_occ)
@@ -1693,12 +1697,13 @@ class Creator2AssemblyEngine:
 
         e_vocab = self.vocab.e_vocab.to(self.device)
         adj = self.verifier.sync_contact_graph(parts)
+        eff_local_parts = max(1, min(len(parts), self.model.cfg.backbone.max_local_parts))
         ctx = build_multiscale_context(
             parts=parts,
             e_vocab=e_vocab,
             adjacency=adj,
             focus_idx=len(parts) - 1,
-            max_local_parts=self.model.cfg.backbone.max_local_parts,
+            max_local_parts=eff_local_parts,
             num_global_blocks=self.model.cfg.backbone.num_global_blocks,
             current_step=start_step_id,
             device=self.device,

@@ -306,7 +306,7 @@ def _axial_mesh_gap(shaft, bore, rotation, offset, site, tolerance, report, *, e
     return min(radial, whole, end_gap if end_gap is not None else np.inf)
 
 
-def _evaluate(vocab, first, second, tolerance, info, *, exact_depth=False):
+def _evaluate(vocab, first, second, tolerance, info, *, exact_depth=False, fast_verdict_only=False):
     from .sections import shaft_compatible
 
     if vocab is None or vocab.connector is None:
@@ -330,44 +330,57 @@ def _evaluate(vocab, first, second, tolerance, info, *, exact_depth=False):
         offset = a.T @ (moving.pos_mm - origin.pos_mm)
         for male, female, candidates in [((1,), 2, studs), ((4, 5), 3, shafts)]:
             targets = [p for p in child.ports if p["role"] == female]
-            if not targets:
+            sources = [p for p in base.ports if p["role"] in male]
+            if not targets or not sources:
                 continue
-            positions = np.stack([p["point"] for p in targets]) @ rotation.T + offset
-            for port in base.ports:
-                if port["role"] not in male:
-                    continue
-                distances = np.linalg.norm(positions - port["point"], axis=1)
-                indices = np.flatnonzero(distances <= (0.35 if female == 2 else 0.5))
-                if not len(indices):
-                    indices = [np.argmin(distances)]
-                for i in indices:
-                    target = targets[i]
-                    dot = float(port["normal"] @ rotation @ target["normal"])
+            t_pos = np.stack([p["point"] for p in targets]) @ rotation.T + offset  # [Nt, 3]
+            s_pos = np.stack([p["point"] for p in sources])  # [Ns, 3]
+            # Vectorized pairwise squared distance matrix [Ns, Nt]
+            diff = s_pos[:, None, :] - t_pos[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            rad = 0.35 if female == 2 else 0.5
+            rad2 = rad * rad
+            hit_s, hit_t = np.nonzero(d2 <= rad2)
+            if len(hit_s):
+                s_nrm = np.stack([p["normal"] for p in sources])
+                t_nrm_rot = np.stack([p["normal"] for p in targets]) @ rotation.T
+                dots = np.einsum("ij,ij->i", s_nrm[hit_s], t_nrm_rot[hit_t])
+                dists = np.sqrt(d2[hit_s, hit_t])
+                for si, ti, d_val, dot_val in zip(hit_s.tolist(), hit_t.tolist(), dists.tolist(), dots.tolist()):
                     candidates.append(
-                        (float(distances[i]), dot, base, child, rotation, offset, port, target)
+                        (d_val, dot_val, base, child, rotation, offset, sources[si], targets[ti])
                     )
+            elif not fast_verdict_only:
+                # Only populate closest non-matching diagnostic port when caller wants full diagnostics
+                flat_min = int(np.argmin(d2))
+                si, ti = divmod(flat_min, len(targets))
+                dot_val = float(sources[si]["normal"] @ rotation @ targets[ti]["normal"])
+                candidates.append(
+                    (float(np.sqrt(d2[si, ti])), dot_val, base, child, rotation, offset, sources[si], targets[ti])
+                )
     studs.sort(key=lambda c: c[0])
     shafts.sort(key=lambda c: c[0])
-    if shafts:
-        dist, dot, *_, site, hole = shafts[0]
-        info.update(
-            closest_axial_dist_mm=dist,
-            closest_axial_angle_deg=float(np.degrees(np.arccos(min(abs(dot), 1.0)))),
-            closest_axial_roles=[int(site["role"]), int(hole["role"])],
-        )
-    if studs:
-        dist, dot, *_, site, socket = studs[0]
-        widths = torch.tensor([site["width"], socket["width"]], dtype=torch.float32)
-        info.update(
-            closest_stud_socket_dist_mm=dist,
-            closest_stud_socket_angle_deg=float(np.degrees(np.arccos(np.clip(-dot, -1.0, 1.0)))),
-            closest_stud_socket_width_metric=(
-                float(vocab.connector.metric(*widths).item()) if torch.isfinite(widths).all() else None
-            ),
-            closest_stud_socket_affinity=float(
-                vocab.connector.model.affinity(site["feature"], socket["feature"]).item()
-            ),
-        )
+    if not fast_verdict_only:
+        if shafts:
+            dist, dot, *_, site, hole = shafts[0]
+            info.update(
+                closest_axial_dist_mm=dist,
+                closest_axial_angle_deg=float(np.degrees(np.arccos(min(abs(dot), 1.0)))),
+                closest_axial_roles=[int(site["role"]), int(hole["role"])],
+            )
+        if studs:
+            dist, dot, *_, site, socket = studs[0]
+            widths = torch.tensor([site["width"], socket["width"]], dtype=torch.float32)
+            info.update(
+                closest_stud_socket_dist_mm=dist,
+                closest_stud_socket_angle_deg=float(np.degrees(np.arccos(np.clip(-dot, -1.0, 1.0)))),
+                closest_stud_socket_width_metric=(
+                    float(vocab.connector.metric(*widths).item()) if torch.isfinite(widths).all() else None
+                ),
+                closest_stud_socket_affinity=float(
+                    vocab.connector.model.affinity(site["feature"], socket["feature"]).item()
+                ),
+            )
     if not all(hasattr(x.mesh, "vertices") and hasattr(x.mesh, "faces") for x in (base, child)):
         return None
     info["has_axial_fine_check"] = True
@@ -426,7 +439,7 @@ def _evaluate(vocab, first, second, tolerance, info, *, exact_depth=False):
 
 
 @torch.no_grad()
-def inspect_mating_gap(vocab, first, second, tolerance, *, exact_depth=False):
+def inspect_mating_gap(vocab, first, second, tolerance, *, exact_depth=False, fast_verdict_only=False):
     """Run the same geometric decision as mating_gap, preserving its diagnostic evidence."""
     info = {
         "has_stud_socket_fine_check": True,
@@ -445,7 +458,9 @@ def inspect_mating_gap(vocab, first, second, tolerance, *, exact_depth=False):
         "axial_whole_gap_mm": None,
         "axial_shoulder_bracket_mm": None,
     }
-    gap = _evaluate(vocab, first, second, tolerance, info, exact_depth=exact_depth)
+    gap = _evaluate(
+        vocab, first, second, tolerance, info, exact_depth=exact_depth, fast_verdict_only=fast_verdict_only
+    )
     if gap is not None and not np.isfinite(gap):
         gap = None
     info["mesh_clearance_mm"] = gap
