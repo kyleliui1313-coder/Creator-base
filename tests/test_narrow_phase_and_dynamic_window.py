@@ -118,6 +118,58 @@ def test_rel_se3_cache_canonicalization_and_safety_guards(monkeypatch: pytest.Mo
         assert len(calls) == 2
 
 
+def test_rel_se3_cache_no_quantization_collision_across_discontinuity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two poses differing by 4e-6 mm across a 0 mm vs 2.0 mm discontinuity must NEVER share a cache entry."""
+    import sys
+    import types
+
+    def _step_inspect(v, p0, p1, tol, exact_depth=False, fast_verdict_only=True):
+        dx = float(p1.pos_mm[0] - p0.pos_mm[0])
+        if dx <= 8.0:
+            return {"mesh_clearance_mm": 0.0, "regime": "rigid", "method": "mesh", "selected_dist_mm": None}
+        return {"mesh_clearance_mm": -2.0, "regime": "illegal_penetration", "method": "mesh", "selected_dist_mm": None}
+
+    try:
+        import creator_base.connectors.contact as contact_mod
+        monkeypatch.setattr(contact_mod, "inspect_mating_gap", _step_inspect)
+    except ModuleNotFoundError:
+        stub = types.ModuleType("creator_base.connectors.contact")
+        stub.inspect_mating_gap = _step_inspect  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "creator_base.connectors.contact", stub)
+
+    class _FakeVocab:
+        connector = object()
+
+        def __len__(self) -> int:
+            return 2
+
+        def get_by_index(self, idx: int) -> SimpleNamespace:
+            return SimpleNamespace(mesh=object(), bbox_size_mm=np.array([16.0, 9.6, 16.0], dtype=np.float32))
+
+    vocab = _FakeVocab()
+    entries = [vocab.get_by_index(0), vocab.get_by_index(1)]
+    vocab.get_by_index = lambda i: entries[i]  # type: ignore[method-assign]
+
+    ver = PhysicsVerifier()
+    ver.bind_connector_vocab(vocab)  # type: ignore[arg-type]
+
+    a = AssemblyPartState(0, "a", 0, np.array([0.0, 0.0, 0.0], dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([16.0, 9.6, 16.0], dtype=np.float32))
+    b_safe = AssemblyPartState(1, "b", 1, np.array([8.0, 0.0, 0.0], dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([16.0, 9.6, 16.0], dtype=np.float32))
+    # 4e-6 mm shift would have collided under the old 1e-5 mm quantization bucket.
+    b_pen = AssemblyPartState(1, "b", 1, np.array([8.0 + 4e-6, 0.0, 0.0], dtype=np.float32), np.array([0, 0, 0, 1.0], dtype=np.float32), np.array([16.0, 9.6, 16.0], dtype=np.float32))
+    ba = part_to_obbs(a)
+
+    pen_safe, _, _ = ver._pair_gap(a, b_safe, ba, part_to_obbs(b_safe), exact_depth=True)
+    assert pen_safe == 0.0
+
+    # Must NOT hit b_safe's cached 0.0 mm result.
+    pen_cached, _, _ = ver._pair_gap(a, b_pen, ba, part_to_obbs(b_pen), exact_depth=True)
+    ver._mesh_gaps.clear()
+    pen_uncached, _, _ = ver._pair_gap(a, b_pen, ba, part_to_obbs(b_pen), exact_depth=True)
+    assert pen_cached == 2.0
+    assert pen_cached == pen_uncached
+
+
 def test_dynamic_local_window_and_empty_macro_skip_parity() -> None:
     """Dynamic L_local trimming + CPU skip_empty_macro match full padded L=64 reference < 1e-4."""
     torch.manual_seed(7)

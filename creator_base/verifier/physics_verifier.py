@@ -311,22 +311,32 @@ class PhysicsVerifier:
             ):
                 return pen, gap, False
 
-            # Relative-SE(3) invariant cache key in canonical (p0, p1) order:
-            # - Tight quantization (1e-6 rad, 1e-5 mm) keeps worst-case lever-arm tip error < 0.0003 mm
-            #   even on 256 mm baseplates, while hitting 100% of canonical LEGO relative poses.
-            # - Strictly NEVER caches compliant_press_fit, None/unresolved verdicts, near-gate stud poses,
-            #   or anything within max(5e-3 mm, 5 * lever_err) of the -tolerance boundary.
+            # Bit-exact relative-SE(3) invariant cache key in canonical (p0, p1) order:
+            # - Matches contact._evaluate's exact float64 (rotation, offset) inputs in both
+            #   directions with ZERO quantization, guaranteeing mathematically identical
+            #   cached vs. uncached verdicts even across sharp discontinuous mesh/gate steps.
+            # - Still reuses identical relative poses under exact rigid translations and (a, b)/(b, a) swaps.
+            # - Defense-in-depth: never caches compliant_press_fit, None/unresolved verdicts,
+            #   near-gate stud poses, or near-tolerance clearances.
             ea = vocab.get_by_index(a.vocab_index)
             eb = vocab.get_by_index(b.vocab_index)
             if (a.vocab_index, a.part_id) <= (b.vocab_index, b.part_id):
                 p0, p1, e0, e1 = a, b, ea, eb
             else:
                 p0, p1, e0, e1 = b, a, eb, ea
-            r0 = quat_to_rotmat_np(p0.quat_xyzw).astype(np.float64)
-            r1 = quat_to_rotmat_np(p1.quat_xyzw).astype(np.float64)
-            r_rel = r0.T @ r1
-            t_rel = r0.T @ (np.asarray(p1.pos_mm, dtype=np.float64) - np.asarray(p0.pos_mm, dtype=np.float64))
+            r0_raw = quat_to_rotmat_np(p0.quat_xyzw)
+            r1_raw = quat_to_rotmat_np(p1.quat_xyzw)
+            r0_f64 = r0_raw.astype(float)
+            r1_f64 = r1_raw.astype(float)
+            p0_pos = np.asarray(p0.pos_mm)
+            p1_pos = np.asarray(p1.pos_mm)
+            r_01 = r0_f64.T @ r1_raw
+            t_01 = r0_f64.T @ (p1_pos - p0_pos)
+            r_10 = r1_f64.T @ r0_raw
+            t_10 = r1_f64.T @ (p0_pos - p1_pos)
+            # Normalize IEEE-754 -0.0 to +0.0 before exact byte serialization.
             rel_key = (
+                id(vocab.connector),
                 p0.vocab_index,
                 p0.part_id,
                 id(e0),
@@ -335,15 +345,13 @@ class PhysicsVerifier:
                 p1.part_id,
                 id(e1),
                 id(e1.mesh),
-                tuple(np.rint(r_rel.ravel() * 1e6).astype(np.int64).tolist()),
-                tuple(np.rint(t_rel * 1e5).astype(np.int64).tolist()),
+                (r_01 + 0.0).tobytes(),
+                (t_01 + 0.0).tobytes(),
+                (r_10 + 0.0).tobytes(),
+                (t_10 + 0.0).tobytes(),
                 self.cfg.penetration_tolerance_mm,
             )
-            max_rad = 0.5 * max(
-                float(np.linalg.norm(e0.bbox_size_mm)),
-                float(np.linalg.norm(e1.bbox_size_mm)),
-            )
-            safe_margin = max(5e-3, 5.0 * (max_rad * 1e-6 + 2e-5))
+            safe_margin = 5e-3
 
             def _is_safe_to_cache(res_info: dict) -> bool:
                 cl_v = res_info["mesh_clearance_mm"]
@@ -356,47 +364,25 @@ class PhysicsVerifier:
                     return False
                 return True
 
-            exact_key = (*rel_key, True)
-            fast_key = (*rel_key, False)
-            if exact_depth:
-                info = self._mesh_gaps.get(exact_key)
-                if info is None:
-                    if len(self._mesh_gaps) >= 8192:
-                        self._mesh_gaps.clear()
-                    info = inspect_mating_gap(
-                        vocab,
-                        p0,
-                        p1,
-                        self.cfg.penetration_tolerance_mm,
-                        exact_depth=True,
-                        fast_verdict_only=True,
-                    )
-                    if _is_safe_to_cache(info):
-                        self._mesh_gaps[exact_key] = info
-                        self._mesh_gaps[fast_key] = info
-                else:
-                    from creator_base.rollout_trace import count as _trace_count
-
-                    _trace_count("rel_se3_pair_cache_hits")
+            cache_key = (*rel_key, bool(exact_depth))
+            info = self._mesh_gaps.get(cache_key)
+            if info is None:
+                if len(self._mesh_gaps) >= 8192:
+                    self._mesh_gaps.clear()
+                info = inspect_mating_gap(
+                    vocab,
+                    p0,
+                    p1,
+                    self.cfg.penetration_tolerance_mm,
+                    exact_depth=exact_depth,
+                    fast_verdict_only=True,
+                )
+                if _is_safe_to_cache(info):
+                    self._mesh_gaps[cache_key] = info
             else:
-                info = self._mesh_gaps.get(fast_key) or self._mesh_gaps.get(exact_key)
-                if info is None:
-                    if len(self._mesh_gaps) >= 8192:
-                        self._mesh_gaps.clear()
-                    info = inspect_mating_gap(
-                        vocab,
-                        p0,
-                        p1,
-                        self.cfg.penetration_tolerance_mm,
-                        exact_depth=False,
-                        fast_verdict_only=True,
-                    )
-                    if _is_safe_to_cache(info):
-                        self._mesh_gaps[fast_key] = info
-                else:
-                    from creator_base.rollout_trace import count as _trace_count
+                from creator_base.rollout_trace import count as _trace_count
 
-                    _trace_count("rel_se3_pair_cache_hits")
+                _trace_count("rel_se3_pair_cache_hits")
             clearance = info["mesh_clearance_mm"]
             if clearance is not None:
                 return max(0., -clearance), max(0., clearance), info["regime"] == "compliant_press_fit"
