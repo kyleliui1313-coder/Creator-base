@@ -1258,6 +1258,17 @@ class Stage2VisionSFTTrainer:
         return bd
 
 
+def ranked_proposal_logp(logits: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    """Plackett-Luce likelihood of ordered draws, including rejected candidates."""
+    remaining = logits.float()
+    terms = []
+    for index in order.long().unbind(dim=1):
+        col = index[:, None]
+        terms.append(remaining.log_softmax(-1).gather(1, col).squeeze(1))
+        remaining = remaining.scatter(1, col, float("-inf"))
+    return torch.stack(terms, dim=1).sum(1)
+
+
 class Stage3RLVRGRPOTrainer:
     """Stage 3: Deterministic 0.05 mm PhysicsVerifier GRPO Self-Play + Final 5% QAT."""
 
@@ -1292,14 +1303,15 @@ class Stage3RLVRGRPOTrainer:
 
     @staticmethod
     def _fake_quantize_weights(model: nn.Module) -> list[tuple[nn.Parameter, torch.Tensor]]:
-        """Straight-through fake INT8 quantization snapshot for QAT fine-tuning (Linear + Conv2d)."""
+        """Per-channel symmetric fake INT8 quantization snapshot for QAT fine-tuning (Linear, matching ORT MatMul/Gemm)."""
         saved: list[tuple[nn.Parameter, torch.Tensor]] = []
         with torch.no_grad():
             for m in model.modules():
-                if isinstance(m, (nn.Linear, nn.Conv2d)):
+                if isinstance(m, nn.Linear):
                     w = m.weight
                     saved.append((w, w.data.clone()))
-                    scale = w.abs().max().clamp_min(1e-6) / 127.0
+                    reduce_dims = tuple(range(1, w.ndim))
+                    scale = w.abs().amax(dim=reduce_dims, keepdim=True).clamp_min(1e-6) / 127.0
                     w.data.copy_(torch.clamp(torch.round(w / scale), -127, 127) * scale)
         return saved
 
@@ -1311,18 +1323,62 @@ class Stage3RLVRGRPOTrainer:
         chosen_vocab: torch.Tensor | None = None,
         chosen_color: torch.Tensor | None = None,
         chosen_pair: torch.Tensor | None = None,
+        chosen_angle_mode: torch.Tensor | None = None,
+        parent_anchor_mask: torch.Tensor | None = None,
+        child_anchor_mask: torch.Tensor | None = None,
+        *,
+        focus_allowed_mask: torch.Tensor | None = None,
+        op_forced: bool = False,
+        color_deterministic: bool = False,
+        vocab_temperature: float = 1.0,
+        vocab_logit_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        logp = (
-            F.log_softmax(actions.focus_logits, dim=-1).gather(1, chosen_focus[:, None]).squeeze(1)
-            + F.log_softmax(actions.op_logits, dim=-1).gather(1, chosen_op[:, None]).squeeze(1)
-        )
+        """Compute joint action log-prob with exact padding masks and optional sampling-transform alignment.
+
+        For explicit categorical action batches only. Verified search uses
+        ranked_proposal_logp because acceptance is not a categorical draw.
+        """
+        f_logits = actions.focus_logits
+        if focus_allowed_mask is not None:
+            fm = focus_allowed_mask.to(device=f_logits.device, dtype=torch.bool)
+            f_logits = f_logits.masked_fill(~fm, -1e4)
+        logp = F.log_softmax(f_logits, dim=-1).gather(1, chosen_focus[:, None]).squeeze(1)
+        if not op_forced:
+            logp = logp + F.log_softmax(actions.op_logits, dim=-1).gather(1, chosen_op[:, None]).squeeze(1)
         if chosen_vocab is not None and actions.vocab_logits is not None:
-            logp = logp + F.log_softmax(actions.vocab_logits, dim=-1).gather(1, chosen_vocab[:, None]).squeeze(1)
-        if chosen_color is not None:
+            v_logits = actions.vocab_logits
+            if vocab_logit_bias is not None:
+                v_logits = v_logits + vocab_logit_bias.to(device=v_logits.device, dtype=v_logits.dtype)
+            temp = max(float(vocab_temperature), 1e-4)
+            if abs(temp - 1.0) > 1e-6:
+                v_logits = v_logits / temp
+            logp = logp + F.log_softmax(v_logits, dim=-1).gather(1, chosen_vocab[:, None]).squeeze(1)
+        if chosen_color is not None and not color_deterministic:
             logp = logp + F.log_softmax(actions.color_logits, dim=-1).gather(1, chosen_color[:, None]).squeeze(1)
         if chosen_pair is not None and actions.contact is not None:
-            pair_flat = actions.contact.pair_logits.flatten(1)
+            pl = actions.contact.pair_logits
+            if parent_anchor_mask is not None or child_anchor_mask is not None:
+                pm = (
+                    parent_anchor_mask.to(device=pl.device, dtype=torch.bool)
+                    if parent_anchor_mask is not None
+                    else torch.ones(pl.shape[:2], dtype=torch.bool, device=pl.device)
+                )
+                cm = (
+                    child_anchor_mask.to(device=pl.device, dtype=torch.bool)
+                    if child_anchor_mask is not None
+                    else torch.ones((pl.shape[0], pl.shape[2]), dtype=torch.bool, device=pl.device)
+                )
+                pl = pl.masked_fill(~(pm.unsqueeze(2) & cm.unsqueeze(1)), -1e4)
+            pair_flat = pl.flatten(1)
             logp = logp + F.log_softmax(pair_flat, dim=-1).gather(1, chosen_pair[:, None]).squeeze(1)
+        if (
+            chosen_angle_mode is not None
+            and actions.contact is not None
+            and actions.contact.angle_mode_logits is not None
+        ):
+            logp = logp + F.log_softmax(actions.contact.angle_mode_logits, dim=-1).gather(
+                1, chosen_angle_mode[:, None]
+            ).squeeze(1)
         return logp
 
     def grpo_update_step(
@@ -1330,17 +1386,33 @@ class Stage3RLVRGRPOTrainer:
         group_batch: dict[str, Any],
         rewards: torch.Tensor,
         old_log_probs: torch.Tensor,
-        num_loops: int = 3,
+        num_loops: int | None = None,
+        *,
+        advantages: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
     ) -> LossBreakdown:
         """Run one GRPO update on a group of G verified rollouts (full action distribution + vision)."""
-        self.model.train()
+        order = _to_device(group_batch.get("proposal_order"), self.device)
+        # Replay the collector's soft focus and dropout-free distribution, with gradients.
+        was_training = self.model.training
+        self.model.train(order is None)
         self.optimizer.zero_grad()
 
-        chosen_op = _to_device(group_batch["chosen_op"], self.device)
-        chosen_focus = _to_device(group_batch["chosen_focus"], self.device)
+        eff_num_loops = int(num_loops if num_loops is not None else group_batch.get("num_loops", 2))
+        chosen_op = _to_device(group_batch.get("chosen_op"), self.device)
+        chosen_focus = _to_device(group_batch.get("chosen_focus"), self.device)
         chosen_vocab = _to_device(group_batch.get("chosen_vocab"), self.device)
         chosen_color = _to_device(group_batch.get("chosen_color"), self.device)
         chosen_pair = _to_device(group_batch.get("chosen_pair"), self.device)
+        chosen_angle_mode = _to_device(group_batch.get("chosen_angle_mode"), self.device)
+        pa_mask = _to_device(group_batch.get("parent_anchor_mask"), self.device)
+        ca_mask = _to_device(group_batch.get("child_anchor_mask"), self.device)
+        focus_allowed_mask = _to_device(group_batch.get("focus_allowed_mask"), self.device)
+        vocab_logit_bias = _to_device(group_batch.get("vocab_logit_bias"), self.device)
+        op_forced = bool(group_batch.get("op_forced", False))
+        color_deterministic = bool(group_batch.get("color_deterministic", False))
+        vocab_temp = float(group_batch.get("vocab_temperature", 1.0))
+        eff_sample_weights = sample_weights if sample_weights is not None else group_batch.get("sample_weights")
 
         common_kwargs = dict(
             macro_e_part=_to_device(group_batch["macro_e_part"], self.device),
@@ -1355,17 +1427,33 @@ class Stage3RLVRGRPOTrainer:
             e_vocab=_to_device(group_batch["e_vocab"], self.device),
             images=_to_device(group_batch.get("images"), self.device),
             camera_params=_to_device(group_batch.get("camera_params"), self.device),
+            mode_id=_to_device(group_batch.get("mode_id"), self.device),
             focus_index=chosen_focus,
             parent_anchors=_to_device(group_batch.get("parent_anchors"), self.device),
             child_anchors=_to_device(group_batch.get("child_anchors"), self.device),
             parent_anchor_idx=_to_device(group_batch.get("parent_anchor_idx"), self.device),
             child_anchor_idx=_to_device(group_batch.get("child_anchor_idx"), self.device),
-            num_loops=num_loops,
+            num_loops=eff_num_loops,
+        )
+        logp_kwargs = dict(
+            chosen_focus=chosen_focus,
+            chosen_op=chosen_op,
+            chosen_vocab=chosen_vocab,
+            chosen_color=chosen_color,
+            chosen_pair=chosen_pair,
+            chosen_angle_mode=chosen_angle_mode,
+            parent_anchor_mask=pa_mask,
+            child_anchor_mask=ca_mask,
+            focus_allowed_mask=focus_allowed_mask,
+            op_forced=op_forced,
+            color_deterministic=color_deterministic,
+            vocab_temperature=vocab_temp,
+            vocab_logit_bias=vocab_logit_bias,
         )
 
         saved_fp = self._fake_quantize_weights(self.model) if self.qat_enabled else []
         try:
-            with _make_autocast(self.device, self.cfg.fp16 or self.cfg.bf16, bf16=self.cfg.bf16):
+            with _make_autocast(self.device, order is None and self.cfg.fp16, bf16=order is None and self.cfg.bf16):
                 out = self.model.forward_step(
                     **common_kwargs,
                     gradient_checkpointing=self.cfg.gradient_checkpointing,
@@ -1373,12 +1461,15 @@ class Stage3RLVRGRPOTrainer:
                 with torch.no_grad():
                     ref_out = self.ref_model.forward_step(**common_kwargs)
 
-                cur_logp = self._compute_joint_action_logp(
-                    out.actions, chosen_focus, chosen_op, chosen_vocab, chosen_color, chosen_pair
-                )
-                ref_logp = self._compute_joint_action_logp(
-                    ref_out.actions, chosen_focus, chosen_op, chosen_vocab, chosen_color, chosen_pair
-                )
+                def logp(actions):
+                    if order is None:
+                        return self._compute_joint_action_logp(actions, **logp_kwargs)
+                    return ranked_proposal_logp(
+                        (actions.vocab_logits.float() + vocab_logit_bias) / vocab_temp, order
+                    )
+
+                cur_logp = logp(out.actions)
+                ref_logp = logp(ref_out.actions)
 
                 bd = grpo_policy_loss(
                     log_probs=cur_logp,
@@ -1387,12 +1478,17 @@ class Stage3RLVRGRPOTrainer:
                     rewards=_to_device(rewards, self.device),
                     critic_pred=out.actions.critic_scores,
                     critic_target=_to_device(group_batch.get("critic_target"), self.device),
+                    precomputed_advantages=_to_device(advantages, self.device) if advantages is not None else None,
+                    critic_mask=_to_device(group_batch.get("critic_mask"), self.device),
+                    sample_weights=_to_device(eff_sample_weights, self.device) if eff_sample_weights is not None else None,
                 )
             if self.scaler is not None:
                 self.scaler.scale(bd.total).backward()
             else:
                 bd.total.backward()
         finally:
+            if order is not None:
+                self.model.train(was_training)
             # Restore FP32 master weights before optimizer step (STE for QAT)
             with torch.no_grad():
                 for w, fp_data in saved_fp:
@@ -1403,6 +1499,167 @@ class Stage3RLVRGRPOTrainer:
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.max_grad_norm)
         self.optimizer.step(scaler=self.scaler)
         return bd
+
+
+def run_kl_anchored_per_channel_qat(
+    model: Creator2Model,
+    batches: list[dict[str, Any]],
+    *,
+    device: str = "cpu",
+    lr: float = 4e-5,
+    max_grad_norm: float = 1.0,
+    loop_schedule: tuple[int, ...] = (2, 2, 1),
+    freeze_mesh2token: bool = True,
+    freeze_vision_stem: bool = True,
+) -> dict[str, float]:
+    """Dedicated KL-anchored Per-Channel STE QAT pass producing an INT8-ready checkpoint.
+
+    Key design guarantees (addressing optimizer pollution & dual-precision conflict):
+      1. Deep-copies a frozen FP32 teacher from `model` BEFORE any parameter updates.
+      2. Allocates a brand-new `AdamW` optimizer with zero inherited momentum state.
+      3. Applies exact Straight-Through Estimator (STE) per-channel INT8 fake quantization on
+         `nn.Linear` layers (matching ORT `MatMul/Gemm`), restoring FP32 master weights BEFORE
+         gradient clipping and `optimizer.step()`.
+      4. Distills quantized action logits across all 6 decision heads + contact `delta_mm` + `critic`
+         to match the frozen FP32 teacher (keep the original FP32 checkpoint for FP32 serving).
+    """
+    from time import perf_counter
+
+    dev = torch.device(device)
+    model = model.to(dev)
+    was_training = model.training
+    orig_req_grad = {id(p): bool(p.requires_grad) for p in model.parameters()}
+    teacher = copy.deepcopy(model).eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    t0 = perf_counter()
+    kl_vals: list[float] = []
+    try:
+        if freeze_mesh2token:
+            for p in model.mesh2token.parameters():
+                p.requires_grad_(False)
+        if freeze_vision_stem:
+            for p in model.vision_stem.parameters():
+                p.requires_grad_(False)
+
+        trainable = [p for p in model.parameters() if p.requires_grad]
+        if not trainable or not batches:
+            return {"steps": 0.0, "kl_start": 0.0, "kl_end": 0.0, "seconds": 0.0}
+        opt = torch.optim.AdamW(trainable, lr=float(lr), weight_decay=0.0)
+
+        def _kl(student_logits: torch.Tensor, teacher_logits: torch.Tensor) -> torch.Tensor:
+            return F.kl_div(
+                F.log_softmax(student_logits, dim=-1),
+                F.softmax(teacher_logits, dim=-1),
+                reduction="batchmean",
+            )
+
+        for step_idx, batch in enumerate(batches):
+            num_loops = int(loop_schedule[step_idx % max(1, len(loop_schedule))])
+            kw = dict(
+                macro_e_part=_to_device(batch["macro_e_part"], dev),
+                macro_meta=_to_device(batch["macro_meta"], dev),
+                macro_mask=_to_device(batch["macro_mask"], dev),
+                local_e_part=_to_device(batch["local_e_part"], dev),
+                local_meta=_to_device(batch["local_meta"], dev),
+                local_pos_mm=_to_device(batch["local_pos_mm"], dev),
+                local_quat_xyzw=_to_device(batch["local_quat_xyzw"], dev),
+                local_mask=_to_device(batch["local_mask"], dev),
+                local_contact_types=_to_device(batch.get("local_contact_types"), dev),
+                e_vocab=_to_device(batch["e_vocab"], dev),
+                images=_to_device(batch.get("images"), dev),
+                current_images=_to_device(batch.get("current_images"), dev),
+                camera_params=_to_device(batch.get("camera_params"), dev),
+                current_camera_params=_to_device(batch.get("current_camera_params"), dev),
+                anchor_uv=_to_device(batch.get("anchor_uv"), dev),
+                current_anchor_uv=_to_device(batch.get("current_anchor_uv"), dev),
+                mode_id=_to_device(batch.get("mode_id"), dev),
+                style_latent=_to_device(batch.get("style_latent"), dev),
+                focus_index=_to_device(batch["target_focus_idx"], dev),
+                parent_anchors=_to_device(batch.get("parent_anchors"), dev),
+                child_anchors=_to_device(batch.get("child_anchors"), dev),
+                parent_anchor_idx=_to_device(batch.get("parent_anchor_idx"), dev),
+                child_anchor_idx=_to_device(batch.get("child_anchor_idx"), dev),
+                num_loops=num_loops,
+            )
+            pa_mask = _to_device(batch.get("parent_anchor_mask"), dev)
+            ca_mask = _to_device(batch.get("child_anchor_mask"), dev)
+            with torch.no_grad():
+                t_out = teacher.forward_step(**kw)
+
+            opt.zero_grad(set_to_none=True)
+            model.train()
+            if freeze_mesh2token:
+                model.mesh2token.eval()
+            if freeze_vision_stem:
+                model.vision_stem.eval()
+            saved = Stage3RLVRGRPOTrainer._fake_quantize_weights(model)
+            try:
+                s_out = model.forward_step(**kw)
+                ta, sa = t_out.actions, s_out.actions
+                loss = (
+                    _kl(sa.focus_logits, ta.focus_logits)
+                    + _kl(sa.op_logits, ta.op_logits)
+                    + _kl(sa.color_logits, ta.color_logits)
+                    + F.mse_loss(sa.critic_scores, ta.critic_scores)
+                )
+                if sa.vocab_logits is not None and ta.vocab_logits is not None:
+                    loss = loss + _kl(sa.vocab_logits, ta.vocab_logits)
+                if sa.contact is not None and ta.contact is not None:
+                    s_pl, t_pl = sa.contact.pair_logits, ta.contact.pair_logits
+                    if pa_mask is not None or ca_mask is not None:
+                        pm = (
+                            pa_mask.to(device=s_pl.device, dtype=torch.bool)
+                            if pa_mask is not None
+                            else torch.ones(s_pl.shape[:2], dtype=torch.bool, device=s_pl.device)
+                        )
+                        cm = (
+                            ca_mask.to(device=s_pl.device, dtype=torch.bool)
+                            if ca_mask is not None
+                            else torch.ones((s_pl.shape[0], s_pl.shape[2]), dtype=torch.bool, device=s_pl.device)
+                        )
+                        valid_pair = pm.unsqueeze(2) & cm.unsqueeze(1)
+                        s_pl = s_pl.masked_fill(~valid_pair, -1e4)
+                        t_pl = t_pl.masked_fill(~valid_pair, -1e4)
+                    loss = (
+                        loss
+                        + _kl(s_pl.flatten(1), t_pl.flatten(1))
+                        + 5.0 * F.mse_loss(sa.contact.delta_mm, ta.contact.delta_mm)
+                        + F.mse_loss(sa.contact.cos_sin, ta.contact.cos_sin)
+                        + F.binary_cross_entropy_with_logits(
+                            sa.contact.p_valid_logit,
+                            torch.sigmoid(ta.contact.p_valid_logit.detach()),
+                        )
+                    )
+                    if sa.contact.angle_mode_logits is not None and ta.contact.angle_mode_logits is not None:
+                        loss = loss + _kl(sa.contact.angle_mode_logits, ta.contact.angle_mode_logits)
+                    if sa.contact.zero_delta_logit is not None and ta.contact.zero_delta_logit is not None:
+                        loss = loss + F.binary_cross_entropy_with_logits(
+                            sa.contact.zero_delta_logit,
+                            torch.sigmoid(ta.contact.zero_delta_logit.detach()),
+                        )
+                loss.backward()
+            finally:
+                with torch.no_grad():
+                    for w, fp_d in saved:
+                        w.data.copy_(fp_d)
+
+            torch.nn.utils.clip_grad_norm_(trainable, float(max_grad_norm))
+            opt.step()
+            kl_vals.append(float(loss.detach().item()))
+    finally:
+        for p in model.parameters():
+            if id(p) in orig_req_grad:
+                p.requires_grad_(orig_req_grad[id(p)])
+        model.train(was_training)
+
+    return {
+        "steps": float(len(kl_vals)),
+        "kl_start": float(kl_vals[0]) if kl_vals else 0.0,
+        "kl_end": float(kl_vals[-1]) if kl_vals else 0.0,
+        "seconds": round(float(perf_counter() - t0), 3),
+    }
 
 
 class AuxGPUWorker:
