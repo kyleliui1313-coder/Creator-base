@@ -292,6 +292,9 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
     from functools import partial
     from torch.utils.data import DataLoader
 
+    if bool(args.fp16) and bool(args.bf16):
+        raise ValueError("Specify at most one of --fp16 or --bf16")
+
     cfg = Creator2Config.from_yaml(args.config) if args.config else Creator2Config()
     model = Creator2Model(cfg)
     s1_cfg = StageTrainConfig(
@@ -299,6 +302,7 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
         fp16=args.fp16,
+        bf16=args.bf16,
         gradient_checkpointing=args.gradient_checkpointing,
         muon_lr=args.muon_lr,
         adamw_lr=args.adamw_lr,
@@ -327,6 +331,13 @@ def cmd_train_stage1(args: argparse.Namespace) -> None:
         max_local_parts=args.max_local_parts,
         hard_neg_prob=args.hard_neg_prob,
     )
+    cache_mib = int(getattr(args, "context_cache_mib", 0))
+    if cache_mib < 0 or (cache_mib and args.num_workers != 0):
+        raise ValueError("Use nonnegative --context-cache-mib with --num-workers 0 to share cached contexts")
+    if cache_mib:
+        budget = cache_mib * 1024**2
+        train_ds.enable_context_cache(budget * 4 // 5)
+        val_ds.enable_context_cache(budget // 5)
     collate_fn = partial(collate_stage1_batch, e_vocab=train_ds.part_bank.e_vocab)
     train_loader = DataLoader(
         train_ds,
@@ -1005,7 +1016,9 @@ def main() -> None:
     )
     p_ts1.add_argument("--device", type=str, default="cuda")
     p_ts1.add_argument("--fp16", action="store_true")
+    p_ts1.add_argument("--bf16", action="store_true")
     p_ts1.add_argument("--gradient-checkpointing", action="store_true")
+    p_ts1.add_argument("--context-cache-mib", type=int, default=0)
     p_ts1.add_argument("--num-workers", type=int, default=0)
 
     p_r1 = sub.add_parser(
